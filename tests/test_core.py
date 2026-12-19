@@ -1345,6 +1345,12 @@ class DeviceExecTests(unittest.TestCase):
         from netpivot.services import device_exec as de
         self.assertEqual(de.validate_command("display version", read_only=True), "display version")
         self.assertEqual(de.validate_command("show version", role="maintainer"), "show version")
+        # 常见命令缩写兼容
+        for abbr in ("disp inter brief", "dis inter", "disp version", "sho ip int br", "ver", "scr 0 temporary"):
+            self.assertEqual(de.validate_command(abbr, role="maintainer"), abbr)
+        for unsafe in ("sav", "sys", "reb", "del flash:/x", "shutdown"):
+            with self.assertRaises(de.DeviceExecError, msg=unsafe):
+                de.validate_command(unsafe, role="maintainer")
         self.assertEqual(de.validate_command("ping 192.0.2.1", role="maintainer"), "ping 192.0.2.1")
         self.assertEqual(de.validate_command("system-view", role="admin"), "system-view")
         for bad in ("reboot", "reset saved-configuration", "save", "write memory", "delete flash:/x",

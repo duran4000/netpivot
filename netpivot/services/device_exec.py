@@ -33,14 +33,22 @@ DANGEROUS_COMMANDS: list[tuple[str, str]] = [
     (r"(^|\s)shutdown\s*$", "关闭接口/设备类命令"),
 ]
 
-# 维护人员 / 只读模式允许的查询类命令白名单
+# 维护人员 / 只读模式允许的查询类命令白名单（兼容华为/H3C/思科常见命令缩写，如 disp/dis、sho/sh）
 READONLY_ALLOW: list[str] = [
-    r"^(display|show|dis|sh)\b",
-    r"^(screen-length|terminal\s+length|terminal\s+width)\b",
-    r"^(ping|tracert|traceroute)\b",
+    r"^(display|displ|displa|disp|dis)\b",
+    r"^(show|sho|sh)\b",
+    r"^(screen-length|screen|scr)\b",
+    r"^(terminal\s+(length|width))\b",
+    r"^(ping|pin|pi)\b",
+    r"^(traceroute|tracert|trac|tra)\b",
     r"^(dir|pwd|more|help|\?)\b",
-    r"^(version|hostname|uname|whoami|ifconfig|netstat|arp\s+-a|route)\b",
-    r"^(cat|ls)\b",
+    r"^(version|vers|ver)\b",
+    r"^hostname\s*$",
+    r"^(uname|whoami|ifconfig|netstat|ls|ll)\b",
+    r"^arp\s+-a\s*$",
+    r"^route(?:\s+-n|\s+print)?\s*$",
+    r"^ip\s+(addr(?:ess)?|a|route|r)(?:\s+show)?\s*$",
+    r"^cat\s+\S+",
     r"^\?$",
 ]
 
@@ -75,7 +83,8 @@ def validate_command(command: str, *, read_only: bool = False, role: str = "admi
     only_read = bool(read_only) or role in READ_ONLY_ROLES or role != "admin"
     if only_read:
         if not any(re.search(pat, cmd, re.I) for pat in READONLY_ALLOW):
-            raise DeviceExecError("只读模式/维护人员仅允许执行查询类命令（如 display / show / ping / tracert）")
+            raise DeviceExecError(
+                "只读模式/维护人员仅允许执行查询类命令（支持常见缩写：disp/dis/display、sho/sh/show、ping、tracert、dir 等）")
     return cmd
 
 
