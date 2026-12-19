@@ -1,0 +1,156 @@
+"""设备名 / 端口名 / MAC 地址的归一化与展示缩写。"""
+from __future__ import annotations
+
+import re
+
+# 接口长名 -> 归一化前缀（按长度倒序，避免先匹配短串）
+_IFACE_PREFIX_RULES: list[tuple[str, str]] = [
+    ("hundredgigabitethernet", "hge"),
+    ("hundredgige", "hge"),
+    ("hundredgig", "hge"),
+    ("tengigabitethernet", "xge"),
+    ("ten-gigabitethernet", "xge"),
+    ("tengige", "xge"),
+    ("xgigabitethernet", "xge"),
+    ("fortygigabitethernet", "fge"),
+    ("fortygige", "fge"),
+    ("twentyfivegigabitethernet", "25ge"),
+    ("twentyfivegige", "25ge"),
+    ("gigabitethernet", "ge"),
+    ("fastethernet", "fe"),
+    ("ethernet", "eth"),
+    ("bridge-aggregation", "bagg"),
+    ("eth-trunk", "eth-trunk"),
+    ("port-channel", "po"),
+    ("vlan-interface", "vlan"),
+    ("vlanif", "vlan"),
+    ("loopback", "lo"),
+    ("inloopback", "inlo"),
+    ("null", "null"),
+]
+# 兼容带数字前缀的简写：10GE -> xge, 100GE -> hge, 40GE -> fge, 25GE -> 25ge
+_IFACE_NUM_RULES: list[tuple[str, str]] = [
+    ("100ge", "hge"),
+    ("40ge", "fge"),
+    ("25ge", "25ge"),
+    ("10ge", "xge"),
+]
+
+# 展示用缩写
+_DISPLAY_ABBREV: list[tuple[str, str]] = [
+    ("HundredGigabitEthernet", "HGE"),
+    ("HundredGigE", "HGE"),
+    ("Ten-GigabitEthernet", "XGE"),
+    ("XGigabitEthernet", "XGE"),
+    ("TenGigabitEthernet", "XGE"),
+    ("FortyGigabitEthernet", "FGE"),
+    ("FortyGigE", "FGE"),
+    ("TwentyFiveGigE", "25GE"),
+    ("GigabitEthernet", "GE"),
+    ("FastEthernet", "FE"),
+    ("Ethernet", "Eth"),
+    ("Bridge-Aggregation", "BAGG"),
+    ("Eth-Trunk", "Eth-Trunk"),
+    ("Port-Channel", "Po"),
+    ("Vlan-interface", "Vlan"),
+    ("Vlanif", "Vlan"),
+    ("LoopBack", "Lo"),
+    ("InLoopBack", "InLo"),
+    ("100GE", "HGE"),
+    ("40GE", "FGE"),
+    ("10GE", "XGE"),
+]
+_DISPLAY_ABBREV_SORTED = sorted(_DISPLAY_ABBREV, key=lambda x: len(x[0]), reverse=True)
+
+_IFACE_OWN_RE = re.compile(r"^[A-Za-z][A-Za-z0-9\-_]*\d+(?:/\d+)*(?:\.\d+)?$")
+
+
+def normalize_interface(name: str) -> str:
+    """接口名归一化：小写、去空格、长名缩写映射（用于跨来源比较）。"""
+    if not name:
+        return ""
+    s = re.sub(r"\s+", "", name.strip()).lower()
+    for prefix, repl in _IFACE_PREFIX_RULES:
+        if s.startswith(prefix):
+            rest = s[len(prefix):]
+            # 防止 "ethernet" 误伤 "eth-trunk" 等（前缀匹配已按长度倒序）
+            return repl + rest
+    for prefix, repl in _IFACE_NUM_RULES:
+        if s.startswith(prefix):
+            return repl + s[len(prefix):]
+    return s
+
+
+def display_port(name: str) -> str:
+    """展示用端口缩写（保留原大小写语义，仅替换前缀）。"""
+    if not name:
+        return ""
+    s = name.strip()
+    low = s.lower()
+    for full, abbr in _DISPLAY_ABBREV_SORTED:
+        if low.startswith(full.lower()):
+            return abbr + s[len(full):]
+    return s
+
+
+def look_like_interface(token: str) -> bool:
+    return bool(_IFACE_OWN_RE.match(token or "")) or bool(
+        re.match(r"^(?:NULL|Vlanif|Vlan|LoopBack|InLoopBack|MEth|Tunnel|Eth-Trunk|Bridge-Aggregation|Port-Channel)\d", token or "", re.I)
+    )
+
+
+def normalize_device_name(name: str) -> str:
+    """设备名归一化（用于匹配与稳定 ID）：去空白、小写、剥离域名后缀。"""
+    if not name:
+        return ""
+    s = name.strip().strip('"').strip("'")
+    s = re.sub(r"\s+", "", s)
+    s = s.rstrip(".")
+    low = s.lower()
+    if "." in low and not re.match(r"^\d+\.\d+\.\d+\.\d+$", low):
+        low = low.split(".")[0]
+    return low
+
+
+def normalize_mac(mac: str) -> str:
+    """把任意格式 MAC 归一化为 12 位小写十六进制。非法返回空串。"""
+    if not mac:
+        return ""
+    hexs = re.sub(r"[^0-9a-fA-F]", "", mac).lower()
+    if len(hexs) != 12:
+        return ""
+    return hexs
+
+
+def format_mac(normalized: str) -> str:
+    if len(normalized) == 12:
+        return f"{normalized[0:4]}-{normalized[4:8]}-{normalized[8:12]}"
+    return normalized
+
+
+def is_valid_ipv4(value: str) -> bool:
+    if not value:
+        return False
+    parts = value.strip().split(".")
+    if len(parts) != 4:
+        return False
+    for p in parts:
+        if not p.isdigit() or len(p) > 3 or int(p) > 255:
+            return False
+    return True
+
+
+def in_subnet(ip: str, network: str) -> bool:
+    """简单 IPv4 子网判定（network 形如 'a.b.c.d/len'）。"""
+    try:
+        ip_int = int.from_bytes(bytes(int(x) for x in ip.split(".")), "big")
+        if "/" in network:
+            base, plen = network.split("/")
+            prefix = int(plen)
+        else:
+            base, prefix = network, 32
+        base_int = int.from_bytes(bytes(int(x) for x in base.split(".")), "big")
+        mask = (0xFFFFFFFF << (32 - prefix)) & 0xFFFFFFFF if prefix else 0
+        return (ip_int & mask) == (base_int & mask)
+    except Exception:
+        return False

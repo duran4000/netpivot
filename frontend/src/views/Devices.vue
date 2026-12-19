@@ -1,0 +1,462 @@
+<template>
+  <div class="page">
+    <div class="page-header">
+      <div>
+        <h2 class="page-title">网络与设备</h2>
+        <div class="page-subtitle">维护网络分组、设备台账与登录凭证；设备库用于采集任务，快照解析结果单独存放在数据仓库</div>
+      </div>
+      <el-button :icon="Refresh" @click="loadAll">刷新</el-button>
+    </div>
+
+    <div class="flow-strip card">
+      <span class="flow-label">首次配置顺序：</span>
+      <span class="flow-step" :class="{ done: credentials.length > 0 }" @click="tab = 'credentials'">
+        <b>1</b> 新增登录凭证
+      </span>
+      <el-icon class="flow-arrow"><ArrowRight /></el-icon>
+      <span class="flow-step" :class="{ done: networks.length > 0 }" @click="tab = 'networks'">
+        <b>2</b> 新建网络分组
+      </span>
+      <el-icon class="flow-arrow"><ArrowRight /></el-icon>
+      <span class="flow-step" :class="{ done: devices.length > 0 }" @click="tab = 'devices'">
+        <b>3</b> 添加纳管设备
+      </span>
+      <el-icon class="flow-arrow"><ArrowRight /></el-icon>
+      <span class="flow-step" @click="$router.push('/collect')">
+        <b>4</b> 采集设备快照
+      </span>
+    </div>
+
+    <el-tabs v-model="tab" class="card card-pad">
+      <!-- 设备 -->
+      <el-tab-pane name="devices">
+        <template #label>设备管理 <span class="tab-count">{{ devices.length }}</span></template>
+        <div class="toolbar-row" style="margin-bottom: 10px">
+          <el-select v-model="deviceFilter.network_id" placeholder="全部网络" clearable style="width: 160px" @change="loadDevices">
+            <el-option v-for="n in networks" :key="n.id" :label="n.name" :value="n.id" />
+          </el-select>
+          <el-input v-model="deviceFilter.q" placeholder="搜索名称 / IP / 厂商" clearable style="width: 210px" @keyup.enter="loadDevices" @clear="loadDevices">
+            <template #prefix><el-icon><Search /></el-icon></template>
+          </el-input>
+          <el-button @click="loadDevices">查询</el-button>
+          <div class="flex1"></div>
+          <el-button size="small" type="danger" plain :disabled="!selectedDevices.length" @click="batchDelete">
+            批量删除 ({{ selectedDevices.length }})
+          </el-button>
+          <el-button type="primary" :icon="Plus" @click="openDeviceDialog()">新建设备</el-button>
+        </div>
+        <el-table v-if="devices.length" :data="devices" size="small" v-loading="loading" @selection-change="(rows) => (selectedDevices = rows)">
+          <el-table-column type="selection" width="42" />
+          <el-table-column prop="name" label="名称" min-width="150" show-overflow-tooltip />
+          <el-table-column prop="ip" label="IP 地址" width="130" />
+          <el-table-column prop="vendor" label="厂商" width="90" />
+          <el-table-column label="角色" width="96">
+            <template #default="{ row }">
+              <el-tag size="small" :color="roleColors[row.device_type] || '#dee2e6'" effect="dark" style="border: none; color: #111">
+                {{ roleLabels[row.device_type] || row.device_type }}
+              </el-tag>
+            </template>
+          </el-table-column>
+          <el-table-column label="凭证" width="104">
+            <template #default="{ row }">{{ row.credential_name || 'default' }}</template>
+          </el-table-column>
+          <el-table-column label="所属网络" min-width="140">
+            <template #default="{ row }">
+              <el-tag v-for="n in row.network_names" :key="n" size="small" style="margin-right: 4px">{{ n }}</el-tag>
+            </template>
+          </el-table-column>
+          <el-table-column label="锁定" width="64">
+            <template #default="{ row }">
+              <el-tag size="small" :type="row.is_locked ? 'danger' : 'info'">{{ row.is_locked ? '是' : '否' }}</el-tag>
+            </template>
+          </el-table-column>
+          <el-table-column prop="description" label="描述" min-width="110" show-overflow-tooltip />
+          <el-table-column label="操作" width="112" fixed="right">
+            <template #default="{ row }">
+              <el-button link size="small" type="primary" @click="openDeviceDialog(row)">编辑</el-button>
+              <el-button link size="small" type="danger" @click="removeDevice(row)">删除</el-button>
+            </template>
+          </el-table-column>
+        </el-table>
+        <el-empty v-else-if="!loading" description="暂无设备，添加设备后即可执行采集" :image-size="68">
+          <el-button type="primary" :icon="Plus" @click="openDeviceDialog()">新建设备</el-button>
+        </el-empty>
+      </el-tab-pane>
+
+      <!-- 网络 -->
+      <el-tab-pane name="networks">
+        <template #label>网络管理 <span class="tab-count">{{ networks.length }}</span></template>
+        <div class="toolbar-row" style="margin-bottom: 10px">
+          <span class="muted">网络名称对应快照目录 &lt;快照根目录&gt;/&lt;网络名&gt;，请与设备侧命名保持一致</span>
+          <div class="flex1"></div>
+          <el-button type="primary" :icon="Plus" @click="openNetDialog()">新建网络</el-button>
+        </div>
+        <el-table v-if="networks.length" :data="networks" size="small" v-loading="loading">
+          <el-table-column prop="name" label="网络名称" min-width="140" />
+          <el-table-column prop="description" label="描述" min-width="180" show-overflow-tooltip />
+          <el-table-column prop="device_count" label="纳管设备" width="90" />
+          <el-table-column prop="parsed_devices" label="已解析设备" width="96" />
+          <el-table-column label="快照目录" width="90">
+            <template #default="{ row }">
+              <el-tag size="small" :type="row.on_disk ? 'success' : 'info'">{{ row.on_disk ? '存在' : '无' }}</el-tag>
+            </template>
+          </el-table-column>
+          <el-table-column label="操作" width="130">
+            <template #default="{ row }">
+              <el-button link size="small" type="primary" @click="openNetDialog(row)">编辑</el-button>
+              <el-button link size="small" type="danger" @click="removeNetwork(row)">删除</el-button>
+            </template>
+          </el-table-column>
+        </el-table>
+        <el-empty v-else-if="!loading" description="暂无网络分组" :image-size="68">
+          <el-button type="primary" :icon="Plus" @click="openNetDialog()">新建网络</el-button>
+        </el-empty>
+      </el-tab-pane>
+
+      <!-- 凭证 -->
+      <el-tab-pane name="credentials">
+        <template #label>凭证管理 <span class="tab-count">{{ credentials.length }}</span></template>
+        <div class="toolbar-row" style="margin-bottom: 10px">
+          <span class="muted">凭证用于 SSH / Telnet 登录设备采集；未指定凭证的设备将使用名为 default 的凭证</span>
+          <div class="flex1"></div>
+          <el-button type="primary" :icon="Plus" @click="openCredDialog()">新增凭证</el-button>
+        </div>
+        <el-table v-if="credentials.length" :data="credentials" size="small">
+          <el-table-column prop="name" label="凭证名称" min-width="140" />
+          <el-table-column label="协议" width="82">
+            <template #default="{ row }">
+              <el-tag size="small" :type="row.protocol === 'ssh' ? 'success' : 'info'">{{ row.protocol }}</el-tag>
+            </template>
+          </el-table-column>
+          <el-table-column prop="username" label="用户名" min-width="110" />
+          <el-table-column label="密码" min-width="110">
+            <template #default="{ row }"><span class="mono">{{ mask(row.password) }}</span></template>
+          </el-table-column>
+          <el-table-column label="Secret" min-width="110">
+            <template #default="{ row }"><span class="mono">{{ mask(row.secret) }}</span></template>
+          </el-table-column>
+          <el-table-column prop="description" label="描述" min-width="150" show-overflow-tooltip />
+          <el-table-column label="操作" width="120">
+            <template #default="{ row }">
+              <el-button link size="small" type="primary" @click="openCredDialog(row)">编辑</el-button>
+              <el-button link size="small" type="danger" @click="removeCred(row)">删除</el-button>
+            </template>
+          </el-table-column>
+        </el-table>
+        <el-empty v-else-if="!loading" description="暂无登录凭证" :image-size="68">
+          <el-button type="primary" :icon="Plus" @click="openCredDialog()">新增凭证</el-button>
+        </el-empty>
+      </el-tab-pane>
+    </el-tabs>
+
+    <!-- 网络弹窗 -->
+    <el-dialog v-model="netDialog.visible" :title="netDialog.form.id ? '编辑网络' : '新建网络'" width="440px">
+      <el-form label-width="90px">
+        <el-form-item label="网络名称"><el-input v-model="netDialog.form.name" placeholder="例如 OA" /></el-form-item>
+        <el-form-item label="描述"><el-input v-model="netDialog.form.description" type="textarea" :rows="2" /></el-form-item>
+      </el-form>
+      <template #footer>
+        <el-button @click="netDialog.visible = false">取消</el-button>
+        <el-button type="primary" :loading="netDialog.saving" @click="saveNetwork">保存</el-button>
+      </template>
+    </el-dialog>
+
+    <!-- 设备弹窗 -->
+    <el-dialog v-model="deviceDialog.visible" :title="deviceDialog.form.id ? '编辑设备' : '新建设备'" width="560px">
+      <el-form label-width="96px">
+        <el-form-item label="设备名称"><el-input v-model="deviceDialog.form.name" placeholder="设备名称（留空使用 IP）" /></el-form-item>
+        <el-form-item label="IP 地址"><el-input v-model="deviceDialog.form.ip" placeholder="192.168.1.1" /></el-form-item>
+        <el-form-item label="厂商">
+          <el-select v-model="deviceDialog.form.vendor" filterable allow-create default-first-option style="width: 100%">
+            <el-option v-for="v in vendorOptions" :key="v.value" :label="v.label" :value="v.value" />
+          </el-select>
+        </el-form-item>
+        <el-form-item label="设备角色">
+          <el-select v-model="deviceDialog.form.device_type" style="width: 100%">
+            <el-option v-for="(label, key) in roleLabels" :key="key" :label="label" :value="key" />
+          </el-select>
+        </el-form-item>
+        <el-form-item label="登录凭证">
+          <el-select v-model="deviceDialog.form.credential_id" placeholder="使用 default 凭证" clearable style="width: 100%">
+            <el-option v-for="c in credentials" :key="c.id" :label="`${c.name} (${c.protocol})`" :value="c.id" />
+          </el-select>
+        </el-form-item>
+        <el-form-item label="所属网络">
+          <el-select v-model="deviceDialog.form.network_ids" multiple placeholder="可多选" style="width: 100%">
+            <el-option v-for="n in networks" :key="n.id" :label="n.name" :value="n.id" />
+          </el-select>
+        </el-form-item>
+        <el-form-item label="跳过采集">
+          <el-switch v-model="deviceDialog.form.is_locked" active-text="锁定，不参与采集" />
+        </el-form-item>
+        <el-form-item label="描述"><el-input v-model="deviceDialog.form.description" /></el-form-item>
+      </el-form>
+      <template #footer>
+        <el-button @click="deviceDialog.visible = false">取消</el-button>
+        <el-button type="primary" :loading="deviceDialog.saving" @click="saveDevice">保存</el-button>
+      </template>
+    </el-dialog>
+
+    <!-- 凭证弹窗 -->
+    <el-dialog v-model="credDialog.visible" :title="credDialog.form.id ? '编辑凭证' : '新增凭证'" width="500px">
+      <el-form label-width="90px">
+        <el-form-item label="名称"><el-input v-model="credDialog.form.name" placeholder="例如 default" /></el-form-item>
+        <el-form-item label="协议">
+          <el-radio-group v-model="credDialog.form.protocol">
+            <el-radio-button value="ssh">SSH</el-radio-button>
+            <el-radio-button value="telnet">Telnet</el-radio-button>
+          </el-radio-group>
+        </el-form-item>
+        <el-form-item label="用户名"><el-input v-model="credDialog.form.username" /></el-form-item>
+        <el-form-item label="密码"><el-input v-model="credDialog.form.password" type="password" show-password /></el-form-item>
+        <el-form-item label="Secret"><el-input v-model="credDialog.form.secret" type="password" show-password placeholder="提权密码（可空）" /></el-form-item>
+        <el-form-item label="描述"><el-input v-model="credDialog.form.description" /></el-form-item>
+      </el-form>
+      <template #footer>
+        <el-button @click="credDialog.visible = false">取消</el-button>
+        <el-button type="primary" :loading="credDialog.saving" @click="saveCred">保存</el-button>
+      </template>
+    </el-dialog>
+  </div>
+</template>
+
+<script setup>
+import { onMounted, reactive, ref } from 'vue'
+import { ElMessage, ElMessageBox } from 'element-plus'
+import { Refresh, Plus, Search, ArrowRight } from '@element-plus/icons-vue'
+import { get, post, put, del, qs, ROLE_COLORS, ROLE_LABELS } from '../api'
+import { refreshOverview } from '../store'
+
+const tab = ref('devices')
+const loading = ref(false)
+const networks = ref([])
+const devices = ref([])
+const credentials = ref([])
+const selectedDevices = ref([])
+const deviceFilter = reactive({ network_id: '', q: '' })
+const roleColors = ROLE_COLORS
+const roleLabels = ROLE_LABELS
+
+const vendorOptions = [
+  { value: 'huawei', label: '华为 / Hikvision' },
+  { value: 'h3c', label: 'H3C / HP' },
+  { value: 'cisco', label: '思科 Cisco' },
+  { value: 'zte', label: '中兴 ZTE' },
+  { value: 'tplink', label: 'TP-Link' },
+  { value: 'linux', label: 'Linux' },
+]
+
+const netDialog = reactive({ visible: false, saving: false, form: {} })
+const deviceDialog = reactive({ visible: false, saving: false, form: {} })
+const credDialog = reactive({ visible: false, saving: false, form: {} })
+
+function mask(v) {
+  if (!v) return '-'
+  return '•'.repeat(Math.min(String(v).length, 8))
+}
+
+async function loadAll() {
+  loading.value = true
+  try {
+    const [nets, creds] = await Promise.all([get('/api/networks'), get('/api/credentials')])
+    networks.value = nets
+    credentials.value = creds
+    await loadDevices()
+  } catch (e) {
+    ElMessage.error(e.message)
+  } finally {
+    loading.value = false
+  }
+}
+
+async function loadDevices() {
+  try {
+    devices.value = await get(`/api/devices${qs({ network_id: deviceFilter.network_id, q: deviceFilter.q })}`)
+  } catch (e) {
+    ElMessage.error(e.message)
+  }
+}
+
+function openNetDialog(row) {
+  netDialog.form = row ? { ...row } : { name: '', description: '' }
+  netDialog.visible = true
+}
+async function saveNetwork() {
+  if (!String(netDialog.form.name || '').trim()) {
+    ElMessage.warning('请输入网络名称')
+    return
+  }
+  netDialog.saving = true
+  try {
+    if (netDialog.form.id) await put(`/api/networks/${netDialog.form.id}`, netDialog.form)
+    else await post('/api/networks', netDialog.form)
+    ElMessage.success('已保存')
+    netDialog.visible = false
+    await loadAll()
+    refreshOverview().catch(() => {})
+  } catch (e) {
+    ElMessage.error(e.message)
+  } finally {
+    netDialog.saving = false
+  }
+}
+async function removeNetwork(row) {
+  try {
+    await ElMessageBox.confirm(`确定删除网络「${row.name}」吗？关联的设备归属关系会一并移除，磁盘快照文件不会被删除。`, '删除确认', { type: 'warning' })
+    await del(`/api/networks/${row.id}`)
+    ElMessage.success('已删除')
+    await loadAll()
+    refreshOverview().catch(() => {})
+  } catch (e) {
+    if (e !== 'cancel' && e !== 'close') ElMessage.error(e.message || String(e))
+  }
+}
+
+function openDeviceDialog(row) {
+  if (row) {
+    deviceDialog.form = { ...row, is_locked: !!row.is_locked, network_ids: [...(row.network_ids || [])] }
+  } else {
+    deviceDialog.form = {
+      name: '', ip: '', vendor: 'huawei', device_type: 'access', credential_id: null,
+      network_ids: networks.value[0] ? [networks.value[0].id] : [], is_locked: false, description: '',
+    }
+  }
+  deviceDialog.visible = true
+}
+async function saveDevice() {
+  const f = deviceDialog.form
+  if (!String(f.ip || '').trim()) {
+    ElMessage.warning('请填写设备 IP')
+    return
+  }
+  deviceDialog.saving = true
+  try {
+    if (f.id) await put(`/api/devices/${f.id}`, f)
+    else await post('/api/devices', f)
+    ElMessage.success('已保存')
+    deviceDialog.visible = false
+    await loadAll()
+    refreshOverview().catch(() => {})
+  } catch (e) {
+    ElMessage.error(e.message)
+  } finally {
+    deviceDialog.saving = false
+  }
+}
+async function removeDevice(row) {
+  try {
+    await ElMessageBox.confirm(`确定删除设备「${row.name || row.ip}」吗？`, '删除确认', { type: 'warning' })
+    await del(`/api/devices/${row.id}`)
+    ElMessage.success('已删除')
+    await loadAll()
+    refreshOverview().catch(() => {})
+  } catch (e) {
+    if (e !== 'cancel' && e !== 'close') ElMessage.error(e.message || String(e))
+  }
+}
+async function batchDelete() {
+  try {
+    await ElMessageBox.confirm(`确定删除选中的 ${selectedDevices.value.length} 台设备吗？`, '批量删除', { type: 'warning' })
+    await post('/api/devices/batch', { action: 'delete', ids: selectedDevices.value.map((d) => d.id) })
+    ElMessage.success('已删除')
+    await loadAll()
+    refreshOverview().catch(() => {})
+  } catch (e) {
+    if (e !== 'cancel' && e !== 'close') ElMessage.error(e.message || String(e))
+  }
+}
+
+function openCredDialog(row) {
+  credDialog.form = row ? { ...row } : { name: '', protocol: 'ssh', username: '', password: '', secret: '', description: '' }
+  credDialog.visible = true
+}
+async function saveCred() {
+  credDialog.saving = true
+  try {
+    if (credDialog.form.id) await put(`/api/credentials/${credDialog.form.id}`, credDialog.form)
+    else await post('/api/credentials', credDialog.form)
+    ElMessage.success('已保存')
+    credDialog.visible = false
+    await loadAll()
+  } catch (e) {
+    ElMessage.error(e.message)
+  } finally {
+    credDialog.saving = false
+  }
+}
+async function removeCred(row) {
+  try {
+    await ElMessageBox.confirm(`确定删除凭证「${row.name}」吗？使用该凭证的设备将回退到 default 凭证。`, '删除确认', { type: 'warning' })
+    await del(`/api/credentials/${row.id}`)
+    ElMessage.success('已删除')
+    await loadAll()
+  } catch (e) {
+    if (e !== 'cancel' && e !== 'close') ElMessage.error(e.message || String(e))
+  }
+}
+
+onMounted(loadAll)
+</script>
+
+<style scoped>
+.flow-strip {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  padding: 9px 14px;
+  margin-bottom: 12px;
+  background: #f8fafc;
+}
+.flow-label {
+  font-size: 12px;
+  color: #6b7280;
+}
+.flow-step {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 12px;
+  color: #374151;
+  padding: 3px 6px;
+  border-radius: 6px;
+  cursor: pointer;
+  transition: background 0.15s;
+}
+.flow-step:hover {
+  background: #e0edff;
+  color: #1d4ed8;
+}
+.flow-step b {
+  width: 16px;
+  height: 16px;
+  border-radius: 50%;
+  background: #cbd5e1;
+  color: #fff;
+  font-size: 10px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+.flow-step.done b {
+  background: #22c55e;
+}
+.flow-arrow {
+  color: #cbd5e1;
+  font-size: 12px;
+}
+.tab-count {
+  display: inline-block;
+  margin-left: 4px;
+  padding: 0 5px;
+  border-radius: 8px;
+  background: #eef2f7;
+  color: #64748b;
+  font-size: 11px;
+  line-height: 16px;
+  vertical-align: 1px;
+}
+:deep(.el-tabs__header) {
+  margin-bottom: 12px;
+}
+</style>

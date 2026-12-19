@@ -1,0 +1,344 @@
+:root {
+  --np-sidebar-bg: #0f1b2d;
+  --np-sidebar-active: #2563eb;
+  --np-page-bg: #f4f6fa;
+  --np-card-radius: 10px;
+  --np-border: #e5e7eb;
+  --np-text: #111827;
+  --np-text-secondary: #4b5563;
+  --np-text-muted: #6b7280;
+
+  /* Element Plus 主题色与品牌蓝保持一致 */
+  --el-color-primary: #2563eb;
+  --el-color-primary-light-3: #4b83f0;
+  --el-color-primary-light-5: #7aa5f4;
+  --el-color-primary-light-7: #a9c6f8;
+  --el-color-primary-light-8: #c0d4fa;
+  --el-color-primary-light-9: #dbe7fc;
+  --el-color-primary-dark-2: #1d4ed8;
+  --el-border-radius-base: 6px;
+}
+
+* {
+  box-sizing: border-box;
+}
+
+html,
+body,
+#app {
+  height: 100%;
+  margin: 0;
+  padding: 0;
+}
+
+body {
+  font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', sans-serif;
+  background: var(--np-page-bg);
+  color: #1f2937;
+  -webkit-font-smoothing: antialiased;
+}
+
+::-webkit-scrollbar {
+  width: 8px;
+  height: 8px;
+}
+::-webkit-scrollbar-thumb {
+  background: #cbd5e1;
+  border-radius: 4px;
+}
+::-webkit-scrollbar-thumb:hover {
+  background: #94a3b8;
+}
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+/* ================= 页面骨架 ================= */
+.page {
+  padding: 18px 22px 28px;
+  height: 100%;
+  overflow: auto;
+}
+
+.page-header {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+  margin-bottom: 16px;
+  flex-wrap: wrap;
+}
+
+.page-title {
+  font-size: 20px;
+  font-weight: 600;
+  color: var(--np-text);
+  margin: 0;
+  line-height: 1.35;
+}
+
+.page-subtitle {
+  font-size: 12.5px;
+  color: var(--np-text-muted);
+  margin-top: 5px;
+  line-height: 1.6;
+}
+
+.page-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+/* ================= 卡片与区块 ================= */
+.card {
+  background: #fff;
+  border-radius: var(--np-card-radius);
+  border: 1px solid var(--np-border);
+  box-shadow: 0 1px 2px rgba(15, 23, 42, 0.04);
+}
+
+.card-pad {
+  padding: 16px 18px;
+}
+
+.card-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  margin-bottom: 12px;
+  flex-wrap: wrap;
+}
+
+.card-title {
+  font-size: 14px;
+  font-weight: 600;
+  color: #374151;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.section-title {
+  font-size: 14px;
+  font-weight: 600;
+  color: #374151;
+  margin: 20px 0 10px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.panel-title {
+  font-size: 14px;
+  font-weight: 600;
+  color: #374151;
+}
+
+.hint {
+  font-size: 12px;
+  color: var(--np-text-muted);
+  line-height: 1.65;
+  margin-top: 6px;
+}
+
+/* ================= 工具类 ================= */
+.toolbar-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.mono {
+  font-family: Consolas, 'Cascadia Code', Menlo, monospace;
+}
+
+.muted {
+  color: var(--np-text-muted);
+  font-size: 12px;
+}
+
+.flex1 {
+  flex: 1;
+  min-width: 0;
+}
+
+.ellipsis {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* ================= 日志 ================= */
+.log-box {
+  background: #111827;
+  color: #d1d5db;
+  border-radius: 8px;
+  padding: 10px 12px;
+  font-family: Consolas, 'Cascadia Code', Menlo, monospace;
+  font-size: 12px;
+  line-height: 1.55;
+  max-height: 260px;
+  overflow: auto;
+}
+
+.log-line-error {
+  color: #fca5a5;
+}
+.log-line-success {
+  color: #86efac;
+}
+.log-line-warning {
+  color: #fde68a;
+}
+
+/* ================= 统计卡片 ================= */
+.stat-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
+  gap: 12px;
+}
+
+.stat-card {
+  background: #fff;
+  border: 1px solid var(--np-border);
+  border-radius: 10px;
+  padding: 14px 16px;
+  transition: border-color 0.15s, box-shadow 0.15s;
+}
+
+.stat-card.clickable {
+  cursor: pointer;
+}
+.stat-card.clickable:hover {
+  border-color: #93c5fd;
+  box-shadow: 0 4px 14px rgba(37, 99, 235, 0.08);
+}
+
+.stat-label {
+  font-size: 12px;
+  color: var(--np-text-muted);
+}
+
+.stat-value {
+  font-size: 26px;
+  font-weight: 700;
+  color: var(--np-text);
+  margin-top: 4px;
+  line-height: 1.2;
+}
+
+.stat-hint {
+  font-size: 12px;
+  color: #9ca3af;
+  margin-top: 4px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* ================= Element Plus 细节统一 ================= */
+.el-table th.el-table__cell {
+  background: #f8fafc;
+  color: #475569;
+  font-weight: 600;
+}
+
+.el-table {
+  --el-table-border-color: #eef1f5;
+}
+
+.el-tabs__header {
+  margin-bottom: 14px;
+}
+
+.el-dialog {
+  border-radius: 12px;
+}
+
+.el-dialog__header {
+  margin-right: 0;
+}
+
+.el-drawer__body {
+  padding-top: 8px;
+}
+
+.el-empty {
+  padding: 20px 0;
+}
+
+/* ================= 暗色主题（基础覆盖） ================= */
+html.dark {
+  --np-page-bg: #0b1220;
+  --np-border: #1f2937;
+  --np-text: #e5e7eb;
+  --np-text-secondary: #cbd5e1;
+  --np-text-muted: #94a3b8;
+  color-scheme: dark;
+}
+html.dark body {
+  background: var(--np-page-bg);
+  color: #e5e7eb;
+}
+html.dark .card,
+html.dark .stat-card,
+html.dark .card-pad {
+  background: #111827;
+  border-color: #1f2937;
+  color: #e5e7eb;
+  box-shadow: none;
+}
+html.dark .page-title,
+html.dark .card-title,
+html.dark .section-title,
+html.dark .panel-title,
+html.dark .stat-value {
+  color: #f1f5f9;
+}
+html.dark .stat-label,
+html.dark .page-subtitle,
+html.dark .hint,
+html.dark .muted,
+html.dark .stat-hint {
+  color: #94a3b8;
+}
+html.dark .stat-card.clickable:hover {
+  border-color: #2563eb;
+  box-shadow: 0 4px 14px rgba(37, 99, 235, 0.18);
+}
+html.dark .el-table th.el-table__cell {
+  background: #0f172a;
+  color: #94a3b8;
+}
+html.dark .el-table {
+  --el-table-border-color: #1f2937;
+  --el-table-bg-color: #111827;
+  --el-table-tr-bg-color: #111827;
+  --el-table-row-hover-bg-color: #1e293b;
+}
+html.dark .cy-container {
+  background: #0f172a !important;
+  border-color: #1f2937 !important;
+}
+html.dark ::-webkit-scrollbar-thumb {
+  background: #334155;
+}
+
+/* ================= 通用状态色辅助 ================= */
+.status-good { color: #16a34a; }
+.status-warn { color: #d97706; }
+.status-bad { color: #dc2626; }
+.status-info { color: #2563eb; }
+.tag-good { background: #dcfce7; color: #15803d; }
+.tag-warn { background: #fef3c7; color: #b45309; }
+.tag-bad { background: #fee2e2; color: #b91c1c; }
+.tag-info { background: #dbeafe; color: #1d4ed8; }
+.card-sub {
+  font-size: 12px;
+  color: var(--np-text-muted);
+}

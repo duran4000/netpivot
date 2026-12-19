@@ -1,0 +1,569 @@
+"""SQLite 数据库访问层：连接、建表、通用查询辅助。"""
+from __future__ import annotations
+
+import json
+import sqlite3
+from contextlib import contextmanager
+from typing import Any, Iterable, Iterator
+
+from . import config
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS credentials (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    name TEXT UNIQUE NOT NULL,
+    protocol TEXT DEFAULT 'telnet',
+    username TEXT DEFAULT '',
+    password TEXT DEFAULT '',
+    secret TEXT DEFAULT '',
+    description TEXT DEFAULT ''
+);
+
+CREATE TABLE IF NOT EXISTS networks (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    name TEXT UNIQUE NOT NULL,
+    description TEXT DEFAULT '',
+    created_at TEXT DEFAULT (datetime('now', 'localtime'))
+);
+
+CREATE TABLE IF NOT EXISTS devices (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    name TEXT DEFAULT '',
+    ip TEXT UNIQUE NOT NULL,
+    vendor TEXT DEFAULT 'huawei',
+    credential_id INTEGER REFERENCES credentials(id) ON DELETE SET NULL,
+    description TEXT DEFAULT '',
+    is_locked INTEGER DEFAULT 0,
+    device_type TEXT DEFAULT 'access',
+    created_at TEXT DEFAULT (datetime('now', 'localtime'))
+);
+
+CREATE TABLE IF NOT EXISTS network_devices (
+    network_id INTEGER NOT NULL REFERENCES networks(id) ON DELETE CASCADE,
+    device_id INTEGER NOT NULL REFERENCES devices(id) ON DELETE CASCADE,
+    PRIMARY KEY (network_id, device_id)
+);
+
+CREATE TABLE IF NOT EXISTS backup_tasks (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    network_id INTEGER NOT NULL REFERENCES networks(id) ON DELETE CASCADE,
+    network_name TEXT DEFAULT '',
+    backup_type TEXT DEFAULT 'manual',
+    schedule_time TEXT DEFAULT '',
+    interval_minutes INTEGER DEFAULT 0,
+    last_run TEXT DEFAULT '',
+    enabled INTEGER DEFAULT 1,
+    command_profile TEXT DEFAULT 'full_config'
+);
+
+CREATE TABLE IF NOT EXISTS backup_logs (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    task_id INTEGER,
+    network_name TEXT DEFAULT '',
+    start_time TEXT DEFAULT '',
+    end_time TEXT DEFAULT '',
+    status TEXT DEFAULT '',
+    details TEXT DEFAULT ''
+);
+
+CREATE TABLE IF NOT EXISTS wecom_config (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    company_id TEXT DEFAULT '',
+    app_id TEXT DEFAULT '',
+    app_secret TEXT DEFAULT '',
+    enabled INTEGER DEFAULT 0
+);
+
+CREATE TABLE IF NOT EXISTS remote_server (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    name TEXT DEFAULT 'default',
+    host TEXT DEFAULT '',
+    ssh_port INTEGER DEFAULT 22,
+    username TEXT DEFAULT '',
+    password TEXT DEFAULT '',
+    private_key_path TEXT DEFAULT '',
+    remote_topo_dir TEXT DEFAULT '/root/wecom/topo',
+    enabled INTEGER DEFAULT 0
+);
+
+CREATE TABLE IF NOT EXISTS settings (
+    key TEXT PRIMARY KEY,
+    value TEXT
+);
+
+CREATE TABLE IF NOT EXISTS users (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    username TEXT UNIQUE NOT NULL,
+    password_hash TEXT NOT NULL,
+    role TEXT NOT NULL DEFAULT 'maintainer',
+    enabled INTEGER NOT NULL DEFAULT 1,
+    name TEXT DEFAULT '',
+    phone TEXT DEFAULT '',
+    org TEXT DEFAULT '',
+    wecom_account TEXT DEFAULT '',
+    created_at TEXT DEFAULT (datetime('now', 'localtime')),
+    last_login TEXT
+);
+
+CREATE TABLE IF NOT EXISTS user_sessions (
+    token TEXT PRIMARY KEY,
+    user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    created_at TEXT DEFAULT (datetime('now', 'localtime')),
+    expires_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_sessions_user ON user_sessions(user_id);
+
+CREATE TABLE IF NOT EXISTS registration_requests (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    username TEXT NOT NULL,
+    name TEXT NOT NULL,
+    phone TEXT NOT NULL,
+    org TEXT NOT NULL,
+    role TEXT NOT NULL DEFAULT 'maintainer',
+    wecom_account TEXT DEFAULT '',
+    reason TEXT DEFAULT '',
+    status TEXT NOT NULL DEFAULT 'pending',
+    review_note TEXT DEFAULT '',
+    reviewed_by TEXT DEFAULT '',
+    reviewed_at TEXT DEFAULT '',
+    delivery_channel TEXT DEFAULT '',
+    delivery_status TEXT DEFAULT '',
+    delivery_detail TEXT DEFAULT '',
+    created_at TEXT DEFAULT (datetime('now', 'localtime'))
+);
+
+CREATE TABLE IF NOT EXISTS network_requests (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    requester_id INTEGER NOT NULL,
+    requester_username TEXT DEFAULT '',
+    requester_name TEXT DEFAULT '',
+    requester_phone TEXT DEFAULT '',
+    requester_org TEXT DEFAULT '',
+    request_type TEXT NOT NULL,
+    network_name TEXT DEFAULT '',
+    subnet TEXT DEFAULT '',
+    quantity INTEGER DEFAULT 1,
+    ip_address TEXT DEFAULT '',
+    mac_address TEXT DEFAULT '',
+    purpose TEXT DEFAULT '',
+    status TEXT NOT NULL DEFAULT 'pending',
+    review_note TEXT DEFAULT '',
+    reviewed_by TEXT DEFAULT '',
+    reviewed_at TEXT DEFAULT '',
+    created_at TEXT DEFAULT (datetime('now', 'localtime'))
+);
+
+CREATE INDEX IF NOT EXISTS idx_regreq_status ON registration_requests(status);
+CREATE INDEX IF NOT EXISTS idx_netreq_requester ON network_requests(requester_id);
+CREATE INDEX IF NOT EXISTS idx_netreq_status ON network_requests(status);
+
+-- ================= IP 地址管理（IPAM） =================
+CREATE TABLE IF NOT EXISTS ip_subnets (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    network_name TEXT NOT NULL,
+    name TEXT DEFAULT '',
+    cidr TEXT NOT NULL,
+    vlan TEXT DEFAULT '',
+    gateway TEXT DEFAULT '',
+    purpose TEXT DEFAULT '',
+    reserved_ranges TEXT DEFAULT '',
+    description TEXT DEFAULT '',
+    enabled INTEGER NOT NULL DEFAULT 1,
+    created_at TEXT DEFAULT (datetime('now', 'localtime')),
+    updated_at TEXT DEFAULT (datetime('now', 'localtime')),
+    UNIQUE (network_name, cidr)
+);
+
+CREATE TABLE IF NOT EXISTS ip_addresses (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    network_name TEXT NOT NULL,
+    subnet_id INTEGER,
+    ip_address TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'free',
+    mac_address TEXT DEFAULT '',
+    hostname TEXT DEFAULT '',
+    owner TEXT DEFAULT '',
+    org TEXT DEFAULT '',
+    phone TEXT DEFAULT '',
+    purpose TEXT DEFAULT '',
+    source TEXT DEFAULT 'manual',
+    request_id INTEGER,
+    note TEXT DEFAULT '',
+    observed_mac TEXT DEFAULT '',
+    observed_hostname TEXT DEFAULT '',
+    observed_at TEXT DEFAULT '',
+    assigned_at TEXT DEFAULT '',
+    released_at TEXT DEFAULT '',
+    updated_by TEXT DEFAULT '',
+    created_at TEXT DEFAULT (datetime('now', 'localtime')),
+    updated_at TEXT DEFAULT (datetime('now', 'localtime')),
+    UNIQUE (network_name, ip_address)
+);
+
+CREATE TABLE IF NOT EXISTS ip_history (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    ip_address_id INTEGER,
+    network_name TEXT NOT NULL,
+    ip_address TEXT NOT NULL,
+    action TEXT NOT NULL,
+    detail TEXT DEFAULT '',
+    operator TEXT DEFAULT '',
+    created_at TEXT DEFAULT (datetime('now', 'localtime'))
+);
+
+CREATE INDEX IF NOT EXISTS idx_ip_subnets_network ON ip_subnets(network_name);
+CREATE INDEX IF NOT EXISTS idx_ip_addresses_subnet ON ip_addresses(subnet_id);
+CREATE INDEX IF NOT EXISTS idx_ip_addresses_network ON ip_addresses(network_name);
+CREATE INDEX IF NOT EXISTS idx_ip_history_ip ON ip_history(ip_address_id);
+
+-- ===== 快照解析数据（按网络隔离） =====
+CREATE TABLE IF NOT EXISTS device_assets (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    network_name TEXT NOT NULL,
+    device_ip TEXT NOT NULL,
+    hostname TEXT DEFAULT '',
+    vendor TEXT DEFAULT '',
+    model TEXT DEFAULT '',
+    serial_number TEXT DEFAULT '',
+    software_version TEXT DEFAULT '',
+    uptime TEXT DEFAULT '',
+    source_file TEXT DEFAULT '',
+    updated_at TEXT DEFAULT (datetime('now', 'localtime')),
+    UNIQUE (network_name, device_ip)
+);
+
+CREATE TABLE IF NOT EXISTS lldp_neighbors (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    network_name TEXT NOT NULL,
+    device_ip TEXT NOT NULL,
+    local_interface TEXT DEFAULT '',
+    remote_device_name TEXT DEFAULT '',
+    remote_interface TEXT DEFAULT '',
+    remote_ip TEXT DEFAULT '',
+    remote_chassis TEXT DEFAULT '',
+    remote_vendor_hint TEXT DEFAULT '',
+    remote_model_hint TEXT DEFAULT '',
+    updated_at TEXT DEFAULT (datetime('now', 'localtime'))
+);
+
+CREATE TABLE IF NOT EXISTS arp_table (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    network_name TEXT NOT NULL,
+    device_ip TEXT NOT NULL,
+    ip_address TEXT DEFAULT '',
+    mac_address TEXT DEFAULT '',
+    vlan TEXT DEFAULT '',
+    interface TEXT DEFAULT '',
+    type TEXT DEFAULT '',
+    vpn_instance TEXT DEFAULT ''
+);
+
+CREATE TABLE IF NOT EXISTS mac_table (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    network_name TEXT NOT NULL,
+    device_ip TEXT NOT NULL,
+    mac_address TEXT DEFAULT '',
+    vlan TEXT DEFAULT '',
+    interface TEXT DEFAULT '',
+    type TEXT DEFAULT '',
+    status TEXT DEFAULT ''
+);
+
+CREATE TABLE IF NOT EXISTS route_table (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    network_name TEXT NOT NULL,
+    device_ip TEXT NOT NULL,
+    dest_network TEXT DEFAULT '',
+    mask TEXT DEFAULT '',
+    proto TEXT DEFAULT '',
+    pre INTEGER DEFAULT 0,
+    cost INTEGER DEFAULT 0,
+    next_hop TEXT DEFAULT '',
+    interface TEXT DEFAULT ''
+);
+
+CREATE TABLE IF NOT EXISTS interface_table (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    network_name TEXT NOT NULL,
+    device_ip TEXT NOT NULL,
+    name TEXT DEFAULT '',
+    phy_status TEXT DEFAULT '',
+    proto_status TEXT DEFAULT '',
+    speed TEXT DEFAULT '',
+    duplex TEXT DEFAULT '',
+    description TEXT DEFAULT '',
+    mode TEXT DEFAULT '',
+    vlan TEXT DEFAULT ''
+);
+
+CREATE TABLE IF NOT EXISTS stp_table (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    network_name TEXT NOT NULL,
+    device_ip TEXT NOT NULL,
+    interface TEXT DEFAULT '',
+    role TEXT DEFAULT '',
+    state TEXT DEFAULT '',
+    protection TEXT DEFAULT '',
+    vlan TEXT DEFAULT ''
+);
+
+-- ================= 运维增强：审计 / 告警 / 变更 / 指标 / 布局 / 通知 =================
+CREATE TABLE IF NOT EXISTS audit_logs (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    ts TEXT DEFAULT (datetime('now', 'localtime')),
+    username TEXT DEFAULT '',
+    role TEXT DEFAULT '',
+    action TEXT DEFAULT '',
+    target TEXT DEFAULT '',
+    detail TEXT DEFAULT '',
+    ip TEXT DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS idx_audit_ts ON audit_logs(ts);
+CREATE INDEX IF NOT EXISTS idx_audit_action ON audit_logs(action);
+
+CREATE TABLE IF NOT EXISTS alerts (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    fingerprint TEXT NOT NULL,
+    network_name TEXT DEFAULT '',
+    rule_key TEXT DEFAULT '',
+    severity TEXT DEFAULT 'warning',
+    title TEXT DEFAULT '',
+    detail TEXT DEFAULT '',
+    object_type TEXT DEFAULT '',
+    object_id TEXT DEFAULT '',
+    status TEXT DEFAULT 'open',
+    first_seen TEXT DEFAULT (datetime('now', 'localtime')),
+    last_seen TEXT DEFAULT (datetime('now', 'localtime')),
+    acked_by TEXT DEFAULT '',
+    acked_at TEXT DEFAULT '',
+    closed_by TEXT DEFAULT '',
+    closed_at TEXT DEFAULT '',
+    count INTEGER DEFAULT 1
+);
+CREATE INDEX IF NOT EXISTS idx_alerts_status ON alerts(status);
+CREATE INDEX IF NOT EXISTS idx_alerts_fp ON alerts(fingerprint, status);
+
+CREATE TABLE IF NOT EXISTS parse_runs (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    network_name TEXT DEFAULT '',
+    started_at TEXT DEFAULT '',
+    finished_at TEXT DEFAULT '',
+    batch TEXT DEFAULT '',
+    devices INTEGER DEFAULT 0,
+    success INTEGER DEFAULT 0,
+    failed INTEGER DEFAULT 0,
+    topology_json TEXT DEFAULT '',
+    summary_json TEXT DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS idx_parse_runs_net ON parse_runs(network_name, id);
+
+CREATE TABLE IF NOT EXISTS change_events (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    run_id INTEGER DEFAULT 0,
+    network_name TEXT DEFAULT '',
+    category TEXT DEFAULT '',
+    severity TEXT DEFAULT 'info',
+    title TEXT DEFAULT '',
+    detail TEXT DEFAULT '',
+    device_ip TEXT DEFAULT '',
+    object_key TEXT DEFAULT '',
+    old_value TEXT DEFAULT '',
+    new_value TEXT DEFAULT '',
+    created_at TEXT DEFAULT (datetime('now', 'localtime'))
+);
+CREATE INDEX IF NOT EXISTS idx_changes_run ON change_events(run_id);
+CREATE INDEX IF NOT EXISTS idx_changes_net ON change_events(network_name, created_at);
+
+CREATE TABLE IF NOT EXISTS metric_samples (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    network_name TEXT DEFAULT '',
+    run_id INTEGER DEFAULT 0,
+    created_at TEXT DEFAULT (datetime('now', 'localtime')),
+    devices INTEGER DEFAULT 0,
+    lldp INTEGER DEFAULT 0,
+    arp INTEGER DEFAULT 0,
+    mac INTEGER DEFAULT 0,
+    ports_up INTEGER DEFAULT 0,
+    ports_down INTEGER DEFAULT 0,
+    high_util_ports INTEGER DEFAULT 0,
+    error_ports INTEGER DEFAULT 0,
+    ip_total INTEGER DEFAULT 0,
+    ip_allocated INTEGER DEFAULT 0,
+    ip_observed INTEGER DEFAULT 0,
+    ip_conflicts INTEGER DEFAULT 0,
+    utilization REAL DEFAULT 0,
+    health_score INTEGER DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS idx_metrics_net ON metric_samples(network_name, id);
+
+CREATE TABLE IF NOT EXISTS topology_layouts (
+    network_name TEXT NOT NULL,
+    layout_name TEXT DEFAULT 'default',
+    positions_json TEXT DEFAULT '{}',
+    updated_by TEXT DEFAULT '',
+    updated_at TEXT DEFAULT (datetime('now', 'localtime')),
+    PRIMARY KEY (network_name, layout_name)
+);
+
+CREATE TABLE IF NOT EXISTS device_configs (
+    network_name TEXT NOT NULL,
+    device_ip TEXT NOT NULL,
+    config_text TEXT DEFAULT '',
+    run_id INTEGER DEFAULT 0,
+    updated_at TEXT DEFAULT (datetime('now', 'localtime')),
+    PRIMARY KEY (network_name, device_ip)
+);
+
+CREATE TABLE IF NOT EXISTS user_notifications (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    user_id INTEGER DEFAULT 0,
+    title TEXT DEFAULT '',
+    content TEXT DEFAULT '',
+    level TEXT DEFAULT 'info',
+    read INTEGER DEFAULT 0,
+    created_at TEXT DEFAULT (datetime('now', 'localtime'))
+);
+CREATE INDEX IF NOT EXISTS idx_user_notif ON user_notifications(user_id, read);
+
+CREATE INDEX IF NOT EXISTS idx_assets_net ON device_assets(network_name);
+CREATE INDEX IF NOT EXISTS idx_assets_host ON device_assets(hostname);
+CREATE INDEX IF NOT EXISTS idx_lldp_net_dev ON lldp_neighbors(network_name, device_ip);
+CREATE INDEX IF NOT EXISTS idx_lldp_remote ON lldp_neighbors(remote_device_name);
+CREATE INDEX IF NOT EXISTS idx_arp_net_dev ON arp_table(network_name, device_ip);
+CREATE INDEX IF NOT EXISTS idx_arp_ip ON arp_table(ip_address);
+CREATE INDEX IF NOT EXISTS idx_mac_net_dev ON mac_table(network_name, device_ip);
+CREATE INDEX IF NOT EXISTS idx_mac_addr ON mac_table(mac_address);
+CREATE INDEX IF NOT EXISTS idx_route_net_dev ON route_table(network_name, device_ip);
+CREATE INDEX IF NOT EXISTS idx_iface_net_dev ON interface_table(network_name, device_ip);
+CREATE INDEX IF NOT EXISTS idx_stp_net_dev ON stp_table(network_name, device_ip);
+"""
+
+
+def connect() -> sqlite3.Connection:
+    config.DATA_DIR.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(str(config.DB_PATH), timeout=20, check_same_thread=False)
+    conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA foreign_keys = ON")
+    conn.execute("PRAGMA journal_mode = WAL")
+    return conn
+
+
+@contextmanager
+def session() -> Iterator[sqlite3.Connection]:
+    """提供自动提交/回滚的连接上下文。"""
+    conn = connect()
+    try:
+        yield conn
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
+
+
+def init_db() -> None:
+    config.ensure_dirs()
+    with session() as conn:
+        conn.executescript(SCHEMA)
+        # 兼容旧结构（如果存在）
+        for table, col, ddl in (
+            ("devices", "device_type", "ALTER TABLE devices ADD COLUMN device_type TEXT DEFAULT 'access'"),
+            ("devices", "is_locked", "ALTER TABLE devices ADD COLUMN is_locked INTEGER DEFAULT 0"),
+            ("backup_tasks", "command_profile", "ALTER TABLE backup_tasks ADD COLUMN command_profile TEXT DEFAULT 'full_config'"),
+            ("users", "name", "ALTER TABLE users ADD COLUMN name TEXT DEFAULT ''"),
+            ("users", "phone", "ALTER TABLE users ADD COLUMN phone TEXT DEFAULT ''"),
+            ("users", "org", "ALTER TABLE users ADD COLUMN org TEXT DEFAULT ''"),
+            ("users", "wecom_account", "ALTER TABLE users ADD COLUMN wecom_account TEXT DEFAULT ''"),
+            ("users", "must_change_password", "ALTER TABLE users ADD COLUMN must_change_password INTEGER DEFAULT 0"),
+            ("interface_table", "in_util", "ALTER TABLE interface_table ADD COLUMN in_util REAL DEFAULT 0"),
+            ("interface_table", "out_util", "ALTER TABLE interface_table ADD COLUMN out_util REAL DEFAULT 0"),
+            ("interface_table", "in_errors", "ALTER TABLE interface_table ADD COLUMN in_errors INTEGER DEFAULT 0"),
+            ("interface_table", "out_errors", "ALTER TABLE interface_table ADD COLUMN out_errors INTEGER DEFAULT 0"),
+        ):
+            cols = {r["name"] for r in conn.execute(f"PRAGMA table_info({table})")}
+            if col not in cols:
+                try:
+                    conn.execute(ddl)
+                except sqlite3.OperationalError:
+                    pass
+        # 旧角色 user 统一迁移为 maintainer（维护人员）
+        conn.execute("UPDATE users SET role = 'maintainer' WHERE role = 'user'")
+        # 初始化默认设置
+        for k, v in config.SETTINGS_DEFAULTS.items():
+            conn.execute("INSERT OR IGNORE INTO settings(key, value) VALUES (?, ?)", (k, v))
+        conn.execute("INSERT OR IGNORE INTO wecom_config(id) VALUES (1)")
+        conn.execute("INSERT OR IGNORE INTO remote_server(id) VALUES (1)")
+        # 首次初始化：创建默认管理员 admin / netpivot
+        user_count = conn.execute("SELECT COUNT(*) AS c FROM users").fetchone()["c"]
+        if user_count == 0:
+            from .security import hash_password
+
+            conn.execute(
+                "INSERT INTO users(username, password_hash, role, enabled) VALUES (?, ?, 'admin', 1)",
+                ("admin", hash_password("netpivot")),
+            )
+
+
+def rows_to_dicts(rows: Iterable[sqlite3.Row]) -> list[dict[str, Any]]:
+    return [dict(r) for r in rows]
+
+
+def query(sql: str, params: Iterable[Any] = ()) -> list[dict[str, Any]]:
+    conn = connect()
+    try:
+        return [dict(r) for r in conn.execute(sql, tuple(params)).fetchall()]
+    finally:
+        conn.close()
+
+
+def query_one(sql: str, params: Iterable[Any] = ()) -> dict[str, Any] | None:
+    conn = connect()
+    try:
+        r = conn.execute(sql, tuple(params)).fetchone()
+        return dict(r) if r else None
+    finally:
+        conn.close()
+
+
+def execute(sql: str, params: Iterable[Any] = ()) -> int:
+    """执行写操作，返回 lastrowid。"""
+    with session() as conn:
+        cur = conn.execute(sql, tuple(params))
+        return cur.lastrowid
+
+
+def executemany(sql: str, seq: Iterable[Iterable[Any]]) -> None:
+    with session() as conn:
+        conn.executemany(sql, [tuple(p) for p in seq])
+
+
+# ===== settings 辅助 =====
+def get_setting(key: str, default: str = "") -> str:
+    row = query_one("SELECT value FROM settings WHERE key = ?", (key,))
+    if row and row["value"] is not None:
+        return row["value"]
+    return config.SETTINGS_DEFAULTS.get(key, default)
+
+
+def set_setting(key: str, value: str) -> None:
+    with session() as conn:
+        conn.execute(
+            "INSERT INTO settings(key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            (key, value),
+        )
+
+
+def get_json_setting(key: str, default: Any = None) -> Any:
+    raw = get_setting(key, "")
+    if not raw:
+        return default
+    try:
+        return json.loads(raw)
+    except (ValueError, TypeError):
+        return default
+
+
+def set_json_setting(key: str, value: Any) -> None:
+    set_setting(key, json.dumps(value, ensure_ascii=False))

@@ -1,0 +1,199 @@
+"""IP 地址管理（IPAM）接口。GET 需 data.view，变更需 data.manage（由中间件统一校验）。"""
+from __future__ import annotations
+
+from typing import Any
+
+from fastapi import APIRouter, Body, Depends, HTTPException, Query
+from fastapi.responses import Response
+
+from .auth_api import get_current_user
+from .. import db
+from ..services import audit, ipam
+
+router = APIRouter(prefix="/api/ipam")
+
+
+def _operator(user: dict[str, Any]) -> str:
+    return user.get("username", "") or ""
+
+
+@router.get("/summary")
+def get_summary(user: dict[str, Any] = Depends(get_current_user)):
+    return ipam.summary()
+
+
+@router.get("/networks")
+def network_options(user: dict[str, Any] = Depends(get_current_user)):
+    rows = db.query("SELECT DISTINCT network_name AS n FROM device_assets UNION SELECT DISTINCT name AS n FROM networks UNION SELECT DISTINCT network_name AS n FROM ip_subnets")
+    return {"networks": sorted({r["n"] for r in rows if r.get("n")})}
+
+
+# ================= 网段 =================
+@router.get("/subnets")
+def list_subnets(network: str = Query(default=""), user: dict[str, Any] = Depends(get_current_user)):
+    return {"subnets": ipam.list_subnets(network)}
+
+
+@router.post("/subnets")
+def create_subnet(payload: dict[str, Any] = Body(...), user: dict[str, Any] = Depends(get_current_user)):
+    try:
+        res = ipam.create_subnet(payload, operator=_operator(user))
+        audit.log("新增网段", f"{res.get('network_name')}/{res.get('cidr')}", res.get("name", ""), user)
+        return res
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+
+
+@router.put("/subnets/{subnet_id}")
+def update_subnet(subnet_id: int, payload: dict[str, Any] = Body(...), user: dict[str, Any] = Depends(get_current_user)):
+    try:
+        res = ipam.update_subnet(subnet_id, payload, operator=_operator(user))
+        audit.log("修改网段", f"#{subnet_id} {res.get('cidr', '')}", res.get("name", ""), user)
+        return res
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+
+
+@router.delete("/subnets/{subnet_id}")
+def delete_subnet(subnet_id: int, user: dict[str, Any] = Depends(get_current_user)):
+    try:
+        ipam.delete_subnet(subnet_id, operator=_operator(user))
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    audit.log("删除网段", f"#{subnet_id}", "", user)
+    return {"ok": True}
+
+
+# ================= 对账与冲突 =================
+@router.post("/reconcile")
+def reconcile(payload: dict[str, Any] = Body(default={}), user: dict[str, Any] = Depends(get_current_user)):
+    network = (payload.get("network") or "").strip() or None
+    res = ipam.reconcile(network, operator=_operator(user))
+    audit.log("IP 台账对账", network or "全部网络",
+              f"观测 {res.get('observed')}，新增 {res.get('added')}，更新 {res.get('updated')}，清理 {res.get('cleared')}", user)
+    return {"ok": True, "result": res, "summary": ipam.summary()}
+
+
+@router.get("/conflicts")
+def conflicts(network: str = Query(default=""), user: dict[str, Any] = Depends(get_current_user)):
+    items = ipam.compute_conflicts(network or None)
+    return {"items": items, "total": len(items)}
+
+
+# ================= IP 台账 =================
+@router.get("/grid")
+def ip_grid(network: str = Query(default=""), subnet_id: int | None = Query(default=None),
+            user: dict[str, Any] = Depends(get_current_user)):
+    try:
+        return ipam.ip_grid(network=network, subnet_id=subnet_id)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+
+
+@router.get("/ips")
+def list_ips(network: str = Query(default=""), subnet_id: int | None = Query(default=None),
+             status: str = Query(default=""), q: str = Query(default=""),
+             page: int = Query(default=1), page_size: int = Query(default=50),
+             user: dict[str, Any] = Depends(get_current_user)):
+    try:
+        return ipam.list_ips(network=network, subnet_id=subnet_id, status=status, q=q, page=page, page_size=page_size)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+
+
+@router.post("/ips/allocate")
+def allocate_ip(payload: dict[str, Any] = Body(...), user: dict[str, Any] = Depends(get_current_user)):
+    try:
+        res = ipam.allocate_ip(
+            payload.get("network_name", ""), payload.get("ip_address", ""),
+            mac_address=payload.get("mac_address", ""), hostname=payload.get("hostname", ""),
+            owner=payload.get("owner", ""), org=payload.get("org", ""), phone=payload.get("phone", ""),
+            purpose=payload.get("purpose", ""), note=payload.get("note", ""),
+            source="manual", operator=_operator(user),
+        )
+        audit.log("分配 IP", payload.get("ip_address", ""), f"使用人 {payload.get('owner', '')}，用途 {payload.get('purpose', '')}", user)
+        return res
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+
+
+@router.post("/ips/reserve")
+def reserve_ip(payload: dict[str, Any] = Body(...), user: dict[str, Any] = Depends(get_current_user)):
+    try:
+        res = ipam.reserve_ip(
+            payload.get("network_name", ""), payload.get("ip_address", ""),
+            owner=payload.get("owner", ""), org=payload.get("org", ""),
+            purpose=payload.get("purpose", ""), note=payload.get("note", ""), operator=_operator(user),
+        )
+        audit.log("保留 IP", payload.get("ip_address", ""), payload.get("purpose", ""), user)
+        return res
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+
+
+@router.post("/ips/import")
+def import_ips(payload: dict[str, Any] = Body(...), user: dict[str, Any] = Depends(get_current_user)):
+    try:
+        res = ipam.import_csv(int(payload.get("subnet_id") or 0), payload.get("csv", ""), operator=_operator(user))
+        audit.log("批量导入 IP 台账", f"网段 #{payload.get('subnet_id', '')}", f"导入结果 {res}", user)
+        return res
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+
+
+@router.get("/export")
+def export_ips(network: str = Query(default=""), subnet_id: int | None = Query(default=None),
+               status: str = Query(default=""), q: str = Query(default="")):
+    text = ipam.export_csv(network=network, subnet_id=subnet_id, status=status, q=q)
+    from datetime import date
+    filename = f"netpivot-ipam-{date.today().isoformat()}.csv"
+    return Response(content=text.encode("utf-8"), media_type="text/csv; charset=utf-8",
+                    headers={"Content-Disposition": f'attachment; filename="{filename}"'})
+
+
+@router.get("/ips/{ip_id}")
+def ip_detail(ip_id: int, user: dict[str, Any] = Depends(get_current_user)):
+    try:
+        return ipam.get_ip_detail(ip_id)
+    except ValueError as exc:
+        raise HTTPException(404, str(exc)) from exc
+
+
+@router.put("/ips/{ip_id}")
+def update_ip(ip_id: int, payload: dict[str, Any] = Body(...), user: dict[str, Any] = Depends(get_current_user)):
+    try:
+        res = ipam.update_ip(ip_id, payload, operator=_operator(user))
+        audit.log("编辑 IP 台账", res.get("ip_address", f"#{ip_id}"), "字段：" + ",".join(payload.keys()), user)
+        return res
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+
+
+@router.post("/ips/{ip_id}/release")
+def release_ip(ip_id: int, user: dict[str, Any] = Depends(get_current_user)):
+    try:
+        res = ipam.release_ip(ip_id, operator=_operator(user))
+        audit.log("释放 IP", res.get("ip_address", f"#{ip_id}"), "", user)
+        return res
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+
+
+@router.post("/ips/{ip_id}/bind")
+def bind_mac(ip_id: int, payload: dict[str, Any] = Body(...), user: dict[str, Any] = Depends(get_current_user)):
+    try:
+        res = ipam.bind_mac(ip_id, payload.get("mac_address", ""), operator=_operator(user))
+        audit.log("绑定 IP-MAC", res.get("ip_address", f"#{ip_id}"), f"MAC {payload.get('mac_address', '')}", user)
+        return res
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+
+
+@router.post("/ips/{ip_id}/unbind")
+def unbind_mac(ip_id: int, user: dict[str, Any] = Depends(get_current_user)):
+    try:
+        res = ipam.unbind_mac(ip_id, operator=_operator(user))
+        audit.log("解绑 IP-MAC", res.get("ip_address", f"#{ip_id}"), "", user)
+        return res
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc

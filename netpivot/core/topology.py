@@ -1,0 +1,559 @@
+"""拓扑构建：合并双向 LLDP 链路、设备角色推断、Mermaid / GraphML / LLM 导出。"""
+from __future__ import annotations
+
+import json
+import re
+from collections import defaultdict
+from pathlib import Path
+from typing import Any
+
+import httpx
+
+from .. import config, db
+from . import vendor as V
+from .normalizer import display_port, normalize_device_name, normalize_interface
+
+ROLE_COLORS: dict[str, str] = {
+    "core": "#ff6b6b",
+    "router": "#ffd43b",
+    "firewall": "#ff8787",
+    "aggregation": "#4dabf7",
+    "server": "#69db7c",
+    "access": "#adb5bd",
+    "unknown": "#dee2e6",
+}
+ROLE_SHAPES: dict[str, str] = {
+    "core": "roundrectangle",
+    "router": "hexagon",
+    "firewall": "diamond",
+    "aggregation": "roundrectangle",
+    "access": "rectangle",
+    "server": "database",
+    "unknown": "rectangle",
+}
+
+
+def infer_role(name: str, vendor: str = "", model: str = "") -> str:
+    """根据主机名与型号推断设备角色。"""
+    n = (name or "").lower()
+    m = (model or "").strip()
+    for pat, role in V.ROLE_NAME_PATTERNS:
+        if re.search(pat, n, re.I):
+            if role == "access" and ("core" in n or "agg" in n):
+                continue
+            return role
+    if m:
+        for pat, role in V.ROLE_MODEL_RULES:
+            if re.search(pat, m, re.I):
+                return role
+    return "unknown"
+
+
+def _role_for(ip: str, hostname: str, vendor: str, model: str, configured: dict[str, str]) -> str:
+    configured_role = configured.get(ip, "")
+    if configured_role and configured_role != "unknown":
+        # 用户显式标注优先；若配置为默认 access 但名称明显是核心/汇聚，则采用推断
+        if configured_role == "access":
+            inferred = infer_role(hostname, vendor, model)
+            if inferred in ("core", "aggregation", "router", "firewall"):
+                return inferred
+        return configured_role
+    return infer_role(hostname, vendor, model)
+
+
+def load_configured_roles(network: str) -> dict[str, str]:
+    rows = db.query(
+        """SELECT d.ip, d.device_type FROM devices d
+           JOIN network_devices nd ON d.id = nd.device_id
+           JOIN networks n ON n.id = nd.network_id WHERE n.name = ?""",
+        (network,),
+    )
+    return {r["ip"]: (r["device_type"] or "") for r in rows}
+
+
+def build_graph(network: str) -> dict[str, Any]:
+    """从已解析数据构建拓扑图模型。"""
+    assets = db.query("SELECT * FROM device_assets WHERE network_name = ?", (network,))
+    lldp_rows = db.query("SELECT * FROM lldp_neighbors WHERE network_name = ?", (network,))
+    configured = load_configured_roles(network)
+
+    nodes: dict[str, dict[str, Any]] = {}
+    # 对端名称 -> 节点 id 映射（归一化），以及 IP -> 节点 id
+    by_name: dict[str, str] = {}
+    by_ip: dict[str, str] = {}
+
+    def ensure_node(hostname: str, ip: str, *, managed: bool, vendor: str = "", model: str = "",
+                    role: str = "", vendor_hint: str = "", model_hint: str = "") -> str:
+        norm = normalize_device_name(hostname) or ip
+        # 优先通过 IP 或归一化名称复用已有节点
+        nid = by_ip.get(ip) or by_name.get(norm)
+        if nid is None:
+            nid = f"n{len(nodes) + 1}"
+        node = nodes.get(nid)
+        if node is None:
+            if role == "" and managed:
+                role = _role_for(ip, hostname, vendor, model, configured)
+            elif role == "":
+                role = infer_role(hostname, vendor_hint, model_hint) if (vendor_hint or model_hint) else "unknown"
+                if role == "unknown" and hostname:
+                    role = infer_role(hostname, "", "")
+            node = {
+                "id": nid, "label": hostname or ip or nid, "ip": ip or "", "vendor": vendor or vendor_hint or "",
+                "model": model or model_hint or "", "role": role, "managed": managed,
+                "hostname_key": norm,
+            }
+            nodes[nid] = node
+        else:
+            # 用管理侧信息覆盖更完整的数据
+            if managed:
+                node["managed"] = True
+                if hostname and node["label"] in ("", ip):
+                    node["label"] = hostname
+                if ip and not node["ip"]:
+                    node["ip"] = ip
+                if role:
+                    node["role"] = role
+                if vendor:
+                    node["vendor"] = vendor
+                if model:
+                    node["model"] = model
+            else:
+                if hostname and (not node["label"] or node["label"] == node["ip"]):
+                    node["label"] = hostname
+                if ip and not node["ip"]:
+                    node["ip"] = ip
+                if vendor_hint and not node["vendor"]:
+                    node["vendor"] = vendor_hint
+                if model_hint and not node["model"]:
+                    node["model"] = model_hint
+        if ip:
+            by_ip[ip] = nid
+        if norm:
+            by_name[norm] = nid
+        return nid
+
+    # 1) 纳管设备节点
+    for a in assets:
+        ensure_node(a.get("hostname") or a["device_ip"], a["device_ip"], managed=True,
+                    vendor=a.get("vendor", ""), model=a.get("model", ""),
+                    role=(configured.get(a["device_ip"], "") or ""))
+
+    # 2) LLDP 有向记录
+    directed: list[dict[str, Any]] = []
+    for r in lldp_rows:
+        src_ip = r["device_ip"]
+        src_asset = next((a for a in assets if a["device_ip"] == src_ip), None)
+        src_name = (src_asset or {}).get("hostname") or src_ip
+        src_nid = ensure_node(src_name, src_ip, managed=src_asset is not None,
+                              vendor=(src_asset or {}).get("vendor", ""),
+                              model=(src_asset or {}).get("model", ""))
+        remote_name = (r.get("remote_device_name") or "").strip()
+        remote_ip = (r.get("remote_ip") or "").strip()
+        if not remote_name and not remote_ip:
+            continue
+        # 解析对端节点
+        dst_nid = None
+        if remote_name and normalize_device_name(remote_name) in by_name:
+            dst_nid = by_name[normalize_device_name(remote_name)]
+        elif remote_ip and remote_ip in by_ip:
+            dst_nid = by_ip[remote_ip]
+        if dst_nid is None:
+            # 尝试通过对端 IP 或主机名匹配资产
+            match = None
+            if remote_ip:
+                match = next((a for a in assets if a["device_ip"] == remote_ip), None)
+            if match is None and remote_name:
+                rn = normalize_device_name(remote_name)
+                match = next((a for a in assets if normalize_device_name(a.get("hostname", "")) == rn), None)
+            if match is not None:
+                dst_nid = ensure_node(match.get("hostname") or match["device_ip"], match["device_ip"], managed=True,
+                                      vendor=match.get("vendor", ""), model=match.get("model", ""),
+                                      role=configured.get(match["device_ip"], ""))
+            else:
+                dst_nid = ensure_node(remote_name, remote_ip, managed=False,
+                                      vendor_hint=r.get("remote_vendor_hint", ""),
+                                      model_hint=r.get("remote_model_hint", ""))
+        if src_nid == dst_nid:
+            continue  # 堆叠/自环不计入拓扑边
+        directed.append({
+            "src": src_nid, "dst": dst_nid,
+            "src_port": r.get("local_interface") or "",
+            "dst_port": r.get("remote_interface") or "",
+        })
+
+    # 3) 合并双向记录
+    edges: list[dict[str, Any]] = []
+    used = [False] * len(directed)
+    for i, a in enumerate(directed):
+        if used[i]:
+            continue
+        used[i] = True
+        link = {
+            "source": a["src"], "target": a["dst"],
+            "sourcePort": a["src_port"], "targetPort": a["dst_port"],
+            "mutual": False,
+        }
+        # 在未使用的反向记录中寻找匹配
+        for j in range(i + 1, len(directed)):
+            if used[j]:
+                continue
+            b = directed[j]
+            if b["src"] == a["dst"] and b["dst"] == a["src"]:
+                same_ports = (
+                    normalize_interface(a["src_port"]) == normalize_interface(b["dst_port"])
+                    and normalize_interface(a["dst_port"]) == normalize_interface(b["src_port"])
+                )
+                if same_ports:
+                    link["mutual"] = True
+                    link["targetPort"] = b["src_port"] or a["dst_port"]
+                    used[j] = True
+                    break
+        edges.append(link)
+
+    # 4) 并行链路统计
+    pair_count: dict[tuple[str, str], int] = defaultdict(int)
+    for e in edges:
+        key = tuple(sorted((e["source"], e["target"])))
+        pair_count[key] += 1
+    pair_index: dict[tuple[str, str], int] = defaultdict(int)
+    for idx, e in enumerate(edges, 1):
+        key = tuple(sorted((e["source"], e["target"])))
+        pair_index[key] += 1
+        e["id"] = f"e{idx}"
+        e["parallelIndex"] = pair_index[key]
+        e["parallelCount"] = pair_count[key]
+        e["aggregated"] = pair_count[key] > 1
+
+    # 5) 统计节点度数
+    for n in nodes.values():
+        n["degree"] = 0
+        n["displayPort"] = ""
+        n["color"] = ROLE_COLORS.get(n["role"], ROLE_COLORS["unknown"])
+    for e in edges:
+        if e["source"] in nodes:
+            nodes[e["source"]]["degree"] += 1
+        if e["target"] in nodes:
+            nodes[e["target"]]["degree"] += 1
+
+    node_list = sorted(nodes.values(), key=lambda n: (not n["managed"], n["label"].lower()))
+    return {
+        "network": network,
+        "nodes": node_list,
+        "edges": edges,
+        "stats": {
+            "nodes": len(node_list),
+            "managedNodes": sum(1 for n in node_list if n["managed"]),
+            "unmanagedNodes": sum(1 for n in node_list if not n["managed"]),
+            "edges": len(edges),
+            "mutualEdges": sum(1 for e in edges if e["mutual"]),
+            "aggregatedPairs": sum(1 for c in pair_count.values() if c > 1),
+        },
+    }
+
+
+# ============ Mermaid ============
+def _mid(node_id: str) -> str:
+    return "n_" + re.sub(r"[^A-Za-z0-9_]", "_", node_id)
+
+
+def _esc_mermaid(text: str) -> str:
+    return (text or "").replace('"', "#quot;").replace("\n", " ")
+
+
+def mermaid_source(graph: dict[str, Any], highlights: dict | None = None,
+                   focus_mode: bool = False, direction: str = "TD") -> str:
+    nodes = {n["id"]: n for n in graph.get("nodes", [])}
+    edges = graph.get("edges", [])
+    hl_nodes: dict[str, dict] = {}
+    hl_links: list[dict] = []
+    if highlights:
+        for item in highlights.get("nodes", []) or []:
+            if isinstance(item, str):
+                item = {"name": item}
+            key = item.get("id") or item.get("name") or ""
+            hl_nodes[str(key).lower()] = item
+        hl_links = highlights.get("links", []) or []
+
+    def node_match(n: dict, item: dict) -> bool:
+        for k in ("id", "name", "label", "ip"):
+            v = item.get(k)
+            if v and (str(v).lower() == str(n.get(k, "")).lower() or str(v).lower() == str(n.get("label", "")).lower()
+                      or str(v).lower() == str(n.get("ip", "")).lower()):
+                return True
+        return False
+
+    def get_hl(node: dict) -> dict | None:
+        for item in hl_nodes.values():
+            if node_match(node, item):
+                return item
+        return None
+
+    def edge_match(e: dict, item: dict) -> tuple[bool, bool]:
+        """返回 (是否匹配, 是否翻转方向)。"""
+        src = nodes.get(e["source"], {})
+        dst = nodes.get(e["target"], {})
+        hsrc = str(item.get("src", "")).lower()
+        hdst = str(item.get("dst", "")).lower()
+        if not hsrc or not hdst:
+            return False, False
+        names = {
+            "src": {str(src.get("id", "")).lower(), str(src.get("label", "")).lower(), str(src.get("ip", "")).lower()},
+            "dst": {str(dst.get("id", "")).lower(), str(dst.get("label", "")).lower(), str(dst.get("ip", "")).lower()},
+        }
+        if hsrc in names["src"] and hdst in names["dst"]:
+            return True, False
+        if item.get("bidirectional") and hsrc in names["dst"] and hdst in names["src"]:
+            return True, True
+        return False, False
+
+    lines: list[str] = []
+    lines.append("%%{init: {'flowchart': {'nodeSpacing': 50, 'rankSpacing': " + str(50 if focus_mode else 80) + "}}}%%")
+    lines.append(f"flowchart {direction}")
+    lines.append("")
+
+    role_classes = {
+        "core": "fill:#ff6b6b,stroke:#c92a2a,stroke-width:3px,color:#fff",
+        "router": "fill:#ffd43b,stroke:#f08c00,stroke-width:3px,color:#000",
+        "firewall": "fill:#ff8787,stroke:#c92a2a,stroke-width:3px,color:#fff",
+        "aggregation": "fill:#4dabf7,stroke:#1971c2,stroke-width:3px,color:#fff",
+        "server": "fill:#69db7c,stroke:#2f9e44,stroke-width:3px,color:#000",
+        "access": "fill:#adb5bd,stroke:#495057,stroke-width:2px,color:#000",
+        "unknown": "fill:#dee2e6,stroke:#868e96,stroke-width:2px,color:#000",
+        "unmanaged": "fill:#ffffff,stroke:#868e96,stroke-width:1.5px,stroke-dasharray: 4 3,color:#333",
+    }
+    for cls, style in role_classes.items():
+        lines.append(f"    classDef {cls} {style};")
+    lines.append("")
+
+    added_nodes: set[str] = set()
+    highlight_node_colors: dict[str, str] = {}
+    link_lines: list[tuple[int, str]] = []  # (edge index, style)
+    edge_order = 0
+    has_link_highlight = False
+
+    def node_line(n: dict) -> str:
+        nid = _mid(n["id"])
+        label = _esc_mermaid(n["label"])
+        if n.get("ip"):
+            label += "\\n" + _esc_mermaid(n["ip"])
+        cls = n.get("role", "unknown") if n.get("managed", True) else "unmanaged"
+        lbl = f'["{label}"]'
+        if n.get("role") == "router":
+            lbl = f'{{{{"{label}"}}}}'
+        elif n.get("role") == "aggregation":
+            lbl = f'("{label}")'
+        elif n.get("role") == "core":
+            lbl = f'([" {label} "])'
+        return f"    {nid}{lbl}:::{cls}"
+
+    edge_lines: list[str] = []
+    for e in edges:
+        src = nodes.get(e["source"])
+        dst = nodes.get(e["target"])
+        if not src or not dst:
+            continue
+        is_hl, reversed_dir = False, False
+        hl = None
+        for item in hl_links:
+            ok, rev = edge_match(e, item)
+            if ok:
+                is_hl, reversed_dir, hl = True, rev, item
+                break
+        src_hl = get_hl(src)
+        dst_hl = get_hl(dst)
+        if focus_mode and not (is_hl or (src_hl is not None and dst_hl is not None)):
+            continue
+        a, b = (dst, src) if reversed_dir else (src, dst)
+        port_a = display_port(e["targetPort"] if reversed_dir else e["sourcePort"])
+        port_b = display_port(e["sourcePort"] if reversed_dir else e["targetPort"])
+        if hl and hl.get("label"):
+            label = hl["label"]
+        elif port_a and port_b:
+            label = f"{port_a} -- {port_b}"
+        else:
+            label = port_a or port_b or ""
+        if a["id"] not in added_nodes:
+            added_nodes.add(a["id"])
+            edge_lines.append(node_line(a))
+        if b["id"] not in added_nodes:
+            added_nodes.add(b["id"])
+            edge_lines.append(node_line(b))
+        arrow = f'-- "{_esc_mermaid(label)}" -->' if label else "-->"
+        edge_lines.append(f"    {_mid(a['id'])} {arrow} {_mid(b['id'])}")
+        if is_hl:
+            has_link_highlight = True
+            link_lines.append((edge_order, hl.get("color", "#ff0000")))
+        edge_order += 1
+
+    # 未出现在边中的节点（孤立节点）
+    for n in graph.get("nodes", []):
+        if n["id"] in added_nodes:
+            continue
+        if focus_mode and get_hl(n) is None:
+            continue
+        added_nodes.add(n["id"])
+        edge_lines.append(node_line(n))
+    # 高亮但拓扑中不存在的虚拟节点
+    for item in hl_nodes.values():
+        name = item.get("name") or item.get("id")
+        if not name:
+            continue
+        if any(node_match(n, item) for n in graph.get("nodes", [])):
+            continue
+        vid = "v_" + re.sub(r"[^A-Za-z0-9_]", "_", str(name))
+        lbl = _esc_mermaid(item.get("label") or str(name))
+        edge_lines.append(f'    {vid}["{lbl}"]')
+    lines.extend(edge_lines)
+
+    # 高亮节点样式
+    for n in graph.get("nodes", []):
+        item = get_hl(n)
+        if item and item.get("color"):
+            highlight_node_colors.setdefault(item["color"], []).append(_mid(n["id"]))
+    idx = 0
+    for color, nids in highlight_node_colors.items():
+        lines.append(f"    classDef style{idx} fill:{color},stroke:#333,stroke-width:3px,color:#222;")
+        lines.append(f"    class {','.join(nids)} style{idx};")
+        idx += 1
+    if has_link_highlight and link_lines:
+        by_color: dict[str, list[int]] = defaultdict(list)
+        for i, c in link_lines:
+            by_color[c].append(i)
+        for color, idxs in by_color.items():
+            lines.append(f"    linkStyle {','.join(str(i) for i in idxs)} stroke:{color},stroke-width:4px;")
+    return "```mermaid\n" + "\n".join(lines) + "\n```"
+
+
+# ============ GraphML (yEd) ============
+def _xml_escape(text: str) -> str:
+    return (str(text or "").replace("&", "&amp;").replace("<", "&lt;")
+            .replace(">", "&gt;").replace('"', "&quot;").replace("'", "&apos;"))
+
+
+def graphml(graph: dict[str, Any]) -> str:
+    nodes = graph.get("nodes", [])
+    edges = graph.get("edges", [])
+    # 按角色层级横向排列
+    layer_order = {"core": 0, "router": 0, "firewall": 1, "aggregation": 1, "server": 2, "access": 2, "unknown": 3}
+    layers: dict[int, list[dict]] = defaultdict(list)
+    for n in nodes:
+        layers[layer_order.get(n.get("role", "unknown"), 3)].append(n)
+    pos: dict[str, tuple[float, float]] = {}
+    for li, layer in sorted(layers.items()):
+        y = li * 140.0
+        for i, n in enumerate(layer):
+            pos[n["id"]] = (i * 200.0, y)
+
+    out: list[str] = []
+    out.append('<?xml version="1.0" encoding="UTF-8" standalone="no"?>')
+    out.append('<graphml xmlns="http://graphml.graphdrawing.org/xmlns" '
+               'xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" '
+               'xmlns:y="http://www.yworks.com/xml/graphml" '
+               'xsi:schemaLocation="http://graphml.graphdrawing.org/xmlns http://www.yworks.com/xml/schema/graphml/1.1/ygraphml.xsd">')
+    out.append('  <key for="node" id="d6" yfiles.type="nodegraphics"/>')
+    out.append('  <key for="edge" id="d10" yfiles.type="edgegraphics"/>')
+    out.append('  <key attr.name="description" attr.type="string" for="node" id="d5"/>')
+    out.append('  <graph edgedefault="undirected" id="G">')
+    for n in nodes:
+        x, y = pos.get(n["id"], (0.0, 0.0))
+        color = ROLE_COLORS.get(n.get("role", "unknown"), ROLE_COLORS["unknown"])
+        label_lines = [_xml_escape(n.get("label", n["id"]))]
+        sub = " / ".join(x for x in [n.get("ip", ""), n.get("role", "")] if x)
+        if sub:
+            label_lines.append(_xml_escape(sub))
+        label = "&#10;".join(label_lines)
+        shape = ROLE_SHAPES.get(n.get("role", "unknown"), "rectangle")
+        desc = _xml_escape(f"{n.get('label','')} | {n.get('ip','')} | {n.get('vendor','')} {n.get('model','')} | role={n.get('role','')}")
+        out.append(f'    <node id="{_xml_escape(n["id"])}">')
+        out.append(f'      <data key="d5">{desc}</data>')
+        out.append('      <data key="d6"><y:ShapeNode>')
+        out.append(f'        <y:Geometry height="60.0" width="170.0" x="{x:.1f}" y="{y:.1f}"/>')
+        out.append(f'        <y:Fill color="{color}" transparent="false"/>')
+        out.append('        <y:BorderStyle color="#333333" type="line" width="1.5"/>')
+        out.append(f'        <y:NodeLabel alignment="center" autoSizePolicy="content" fontFamily="Dialog" fontSize="12" '
+                   f'fontStyle="plain" hasBackgroundColor="false" hasLineColor="false" '
+                   f'modelName="internal" modelPosition="c" textColor="#111111" visible="true">{label}</y:NodeLabel>')
+        out.append(f'        <y:Shape type="{shape}"/>')
+        out.append('      </y:ShapeNode></data>')
+        out.append('    </node>')
+    for e in edges:
+        label = ""
+        pa = display_port(e.get("sourcePort", ""))
+        pb = display_port(e.get("targetPort", ""))
+        if pa and pb:
+            label = f"{pa} -- {pb}"
+        else:
+            label = pa or pb
+        arrow = "standard" if not e.get("mutual") else "none"
+        out.append(f'    <edge id="{_xml_escape(e["id"])}" source="{_xml_escape(e["source"])}" target="{_xml_escape(e["target"])}">')
+        out.append('      <data key="d10"><y:PolyLineEdge>')
+        out.append('        <y:LineStyle color="#555555" type="line" width="1.5"/>')
+        out.append(f'        <y:Arrows source="none" target="{arrow}"/>')
+        if label:
+            out.append(f'        <y:EdgeLabel alignment="center" fontFamily="Dialog" fontSize="10" '
+                       f'hasBackgroundColor="false" hasLineColor="false" modelName="six_pos" modelPosition="tail" '
+                       f'textColor="#333333" visible="true">{_xml_escape(label)}</y:EdgeLabel>')
+        out.append('        <y:BendStyle smoothed="false"/>')
+        out.append('      </y:PolyLineEdge></data>')
+        out.append('    </edge>')
+    out.append('  </graph>')
+    out.append('</graphml>')
+    return "\n".join(out)
+
+
+# ============ LLM 辅助生成 ============
+DEFAULT_SYSTEM_PROMPT = """你是一位网络拓扑专家。请根据提供的网络连接列表生成 Mermaid flowchart 代码。
+要求：
+1. 只返回有效的 Mermaid 代码（以 flowchart TD 或 flowchart LR 开头），不要 Markdown 代码围栏或解释。
+2. 节点 ID 使用 N1、N2 等安全标识，设备真实名称写在标签中。
+3. 每条连线上标注两端端口："源端口 -- 目的端口"，多条并行链路都要画或用带数量标签的粗线表示。
+4. 按核心/汇聚/接入/路由/防火墙等角色使用 classDef 设置不同颜色。
+5. 可用 subgraph 将同一区域或角色的设备分组。"""
+
+
+def build_connection_text(graph: dict[str, Any]) -> str:
+    nodes = {n["id"]: n for n in graph.get("nodes", [])}
+    lines = []
+    for n in graph.get("nodes", []):
+        extra = " ".join(x for x in [n.get("ip"), n.get("role"), n.get("model")] if x)
+        lines.append(f"设备: {n['label']} ({extra})")
+    for e in graph.get("edges", []):
+        s = nodes.get(e["source"], {}).get("label", e["source"])
+        t = nodes.get(e["target"], {}).get("label", e["target"])
+        lines.append(f"连接: {s} [{e.get('sourcePort','')}] -- [{e.get('targetPort','')}] {t}")
+    return "\n".join(lines)
+
+
+def generate_mermaid_via_llm(graph: dict[str, Any], llm_config: dict[str, Any]) -> str:
+    """调用 OpenAI 兼容接口生成 Mermaid；失败抛异常由调用方处理。"""
+    api_base = (llm_config.get("api_base") or "").rstrip("/")
+    api_key = llm_config.get("api_key") or ""
+    model = llm_config.get("model") or ""
+    if not api_base or not api_key or not model:
+        raise ValueError("大模型配置不完整（需要 api_base / api_key / model）")
+    system_prompt = llm_config.get("system_prompt") or DEFAULT_SYSTEM_PROMPT
+    user_prompt = "网络连接列表：\n" + build_connection_text(graph) + "\n\n请生成 Mermaid 代码。"
+    url = f"{api_base}/chat/completions"
+    payload = {
+        "model": model,
+        "messages": [{"role": "system", "content": system_prompt}, {"role": "user", "content": user_prompt}],
+        "temperature": 0.1,
+    }
+    with httpx.Client(timeout=90) as client:
+        resp = client.post(url, json=payload, headers={"Authorization": f"Bearer {api_key}"})
+        resp.raise_for_status()
+        data = resp.json()
+    content = data["choices"][0]["message"]["content"]
+    m = re.search(r"```(?:mermaid)?\s*(.*?)```", content, re.S)
+    code = m.group(1).strip() if m else content.strip()
+    if not code:
+        raise ValueError("大模型返回内容为空")
+    return "```mermaid\n" + code + "\n```"
+
+
+def save_mermaid(network: str, content: str) -> str:
+    config.TOPO_DIR.mkdir(parents=True, exist_ok=True)
+    safe = re.sub(r'[\\/:*?"<>|]', "_", network)
+    path = config.TOPO_DIR / f"{safe}.md"
+    path.write_text(content if content.endswith("\n") else content + "\n", encoding="utf-8")
+    return str(path)

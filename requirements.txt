@@ -1,0 +1,9 @@
+fastapi>=0.110
+uvicorn>=0.27
+pydantic>=2.5
+httpx>=0.26
+netmiko>=4.3
+paramiko>=3.4
+pycryptodome>=3.20
+pystray>=0.19
+Pillow>=10.0

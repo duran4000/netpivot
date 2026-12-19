@@ -1,0 +1,515 @@
+<template>
+  <div class="page">
+    <div class="page-header">
+      <div>
+        <h2 class="page-title">终端追踪</h2>
+        <div class="page-subtitle">输入 IP 或 MAC，结合 ARP / MAC 地址表 / LLDP 定位终端实际接入的末端设备端口，并在拓扑图上高亮接入路径</div>
+      </div>
+    </div>
+
+    <div class="card card-pad" style="margin-bottom: 14px">
+      <div class="toolbar-row">
+        <el-select v-model="network" placeholder="全部网络" clearable style="width: 160px">
+          <el-option v-for="n in networks" :key="n.network" :label="n.network" :value="n.network" />
+        </el-select>
+        <el-input v-model="query" placeholder="输入 IP 或 MAC，例如 192.168.1.10 / 00e0-fc09-bcf9" style="flex: 1; min-width: 280px" clearable @keyup.enter="search(true)">
+          <template #prefix><el-icon><Search /></el-icon></template>
+        </el-input>
+        <el-button type="primary" :loading="loading" @click="search(true)">追踪定位</el-button>
+      </div>
+      <div v-if="history.length" class="history-row">
+        <span class="muted">最近查询：</span>
+        <el-tag v-for="h in history" :key="h" size="small" class="history-tag" effect="plain" @click="useHistory(h)">{{ h }}</el-tag>
+        <el-button link size="small" type="info" @click="clearHistory">清空</el-button>
+      </div>
+    </div>
+
+    <template v-if="searched">
+      <div class="card card-pad" style="margin-bottom: 12px">
+        <div class="card-head" style="margin-bottom: 10px">
+          <div class="card-title">
+            定位结果
+            <el-tag size="small" type="info">{{ results.length }} 条</el-tag>
+            <span v-if="lastQuery" class="muted" style="font-weight: 400">目标：{{ lastQuery }}</span>
+          </div>
+          <span v-if="results.length" class="muted">点击任意一行，在下方拓扑图中查看该接入位置</span>
+        </div>
+
+        <el-alert v-if="results.length && !hasEdgeResult" type="warning" :closable="false" show-icon style="margin-bottom: 10px"
+          title="未识别到末端接入端口：所有命中端口均存在 LLDP 邻居或属于聚合口（上联/互联端口），或仅定位到三层网关。该目标可能是网络设备 / 共享或虚拟 MAC，或终端位于未纳管的接入设备之后。" />
+
+        <el-table v-if="results.length" :data="results" size="small" v-loading="loading"
+                  :row-class-name="rowClassName" @row-click="selectResult">
+          <el-table-column prop="network" label="网络" width="90" />
+          <el-table-column label="终端 IP" width="126">
+            <template #default="{ row }"><span class="mono">{{ row.target_ip || '-' }}</span></template>
+          </el-table-column>
+          <el-table-column label="终端 MAC" width="130">
+            <template #default="{ row }"><span class="mono">{{ fmtMac(row.target_mac) || '-' }}</span></template>
+          </el-table-column>
+          <el-table-column prop="switch_name" label="接入设备" min-width="160" show-overflow-tooltip />
+          <el-table-column prop="switch_ip" label="设备 IP" width="122" />
+          <el-table-column label="端口" width="150" show-overflow-tooltip>
+            <template #default="{ row }">
+              <span class="mono">{{ shortPort(row.interface) }}</span>
+              <el-tooltip v-if="row.interface && shortPort(row.interface) !== row.interface" :content="row.interface" placement="top">
+                <el-icon class="port-info"><InfoFilled /></el-icon>
+              </el-tooltip>
+              <div v-if="row.port_desc" class="muted ellipsis" style="max-width: 150px">{{ row.port_desc }}</div>
+            </template>
+          </el-table-column>
+          <el-table-column prop="vlan" label="VLAN" width="70" />
+          <el-table-column label="定位判定" width="132">
+            <template #default="{ row }">
+              <el-tag v-if="row.type === 'L2_Access' && row.is_edge" size="small" type="success">末端接入端口</el-tag>
+              <el-tag v-else-if="row.type === 'L2_Access'" size="small" type="warning">上联 / 互联端口</el-tag>
+              <el-tag v-else size="small" type="warning">三层网关</el-tag>
+            </template>
+          </el-table-column>
+          <el-table-column prop="extra" label="备注" min-width="150" show-overflow-tooltip />
+          <el-table-column label="操作" width="82" fixed="right">
+            <template #default="{ row }">
+              <el-button link size="small" type="primary" @click.stop="goIpam(row)">IP 台账</el-button>
+            </template>
+          </el-table-column>
+        </el-table>
+
+        <div v-else-if="!loading" class="empty-result">
+          <el-empty :description="`未找到与「${lastQuery}」匹配的终端信息`" :image-size="72">
+            <div class="muted" style="margin-bottom: 10px">请确认目标 IP/MAC 正确，且对应网络的快照已解析入库</div>
+            <el-button v-if="isAdmin" type="primary" plain @click="$router.push('/snapshots')">前往快照管理</el-button>
+          </el-empty>
+        </div>
+      </div>
+
+      <!-- 拓扑定位 -->
+      <div v-if="results.length" class="card card-pad topo-card">
+        <div class="card-head topo-head">
+          <div class="card-title">
+            <el-icon><Share /></el-icon>
+            接入拓扑定位
+            <el-tag v-if="selected?.network" size="small" type="info">{{ selected.network }}</el-tag>
+            <el-tag v-if="selected" size="small" :type="selected.is_edge ? 'success' : 'warning'">{{ judgementLabel(selected) }}</el-tag>
+          </div>
+          <div class="toolbar-row">
+            <el-switch v-model="focusPath" active-text="仅高亮接入路径" />
+          </div>
+        </div>
+
+        <template v-if="selected">
+          <div class="selected-summary">
+            <div class="sum-item">
+              <span class="sum-label">终端</span>
+              <span class="sum-value mono">{{ selected.target_ip || fmtMac(selected.target_mac) || '-' }}</span>
+              <span v-if="selected.target_ip && selected.target_mac" class="muted mono">{{ fmtMac(selected.target_mac) }}</span>
+            </div>
+            <div class="sum-item">
+              <span class="sum-label">接入设备</span>
+              <span class="sum-value">{{ selected.switch_name }}</span>
+              <span class="muted mono">{{ selected.switch_ip }}</span>
+            </div>
+            <div class="sum-item">
+              <span class="sum-label">接入端口</span>
+              <span class="sum-value mono">{{ selected.interface || '-' }}</span>
+              <span class="muted">VLAN {{ selected.vlan || '-' }}<template v-if="selected.port_mode"> · {{ selected.port_mode }}</template></span>
+            </div>
+            <div class="sum-item" v-if="selected.port_status || selected.port_speed || selected.port_desc">
+              <span class="sum-label">端口信息</span>
+              <span class="sum-value">{{ [selected.port_status, selected.port_speed, selected.port_desc].filter(Boolean).join(' · ') }}</span>
+            </div>
+          </div>
+
+          <div class="toolbar-row" style="margin-bottom: 10px">
+            <el-button size="small" plain type="primary" @click="goDiagnose">一键排障诊断</el-button>
+            <el-button size="small" plain @click="goPortsPanel">打开设备端口面板</el-button>
+          </div>
+          <el-alert v-if="selected.type === 'L3_Gateway'" type="warning" :closable="false" show-icon style="margin-bottom: 10px"
+            title="仅定位到三层网关的 ARP 接口，未在 MAC 表中找到二层接入端口；下方拓扑已高亮网关设备。" />
+          <el-alert v-else-if="!selected.is_edge" type="warning" :closable="false" show-icon style="margin-bottom: 10px"
+            title="该端口存在 LLDP 邻居或属于聚合口，判断为上联 / 互联端口（非终端末端端口）；可点击其他定位结果查看实际接入端口。" />
+          <el-alert v-else-if="selected.gateway_ip && pathNodeIds.length <= 1" type="info" :closable="false" show-icon style="margin-bottom: 10px"
+            :title="`网关设备 ${selected.gateway_name || selected.gateway_ip} 与接入交换机之间未找到 LLDP 拓扑路径，已直接高亮接入端口。`" />
+
+          <div class="topo-wrap" v-loading="graphLoading">
+            <TopologyGraph
+              v-if="viewGraph"
+              :graph="viewGraph.graph"
+              :highlights="viewGraph.highlights"
+              :focus="focusPath"
+              :flow="true"
+              layout="TB"
+            />
+            <el-empty v-else-if="!graphLoading" :description="selected.network ? `网络「${selected.network}」暂无拓扑数据` : '该定位结果缺少网络信息'" :image-size="64" />
+          </div>
+        </template>
+      </div>
+    </template>
+
+    <div v-else class="card card-pad">
+      <div class="idle-tips">
+        <div class="tip-item"><b>1</b> 选择网络（也可留空搜索全部网络）</div>
+        <div class="tip-item"><b>2</b> 输入终端 IP 或 MAC 地址后回车</div>
+        <div class="tip-item"><b>3</b> 自动判断末端接入端口，并在拓扑图上高亮接入路径</div>
+        <div class="muted" style="margin-top: 8px">
+          示例：<span class="mono">192.0.2.10</span> 或 <span class="mono">00e0-fc09-bcf9</span>；也可从左侧边栏顶部快速搜索，或在拓扑节点详情中一键跳转。
+          当 MAC 同时出现在上联 / 互联端口时，系统会依据 LLDP 邻居与聚合口自动区分“末端接入端口”。
+        </div>
+      </div>
+    </div>
+  </div>
+</template>
+
+<script setup>
+import { computed, onMounted, ref, watch } from 'vue'
+import { useRoute, useRouter } from 'vue-router'
+import { ElMessage } from 'element-plus'
+import { Search, InfoFilled, Share } from '@element-plus/icons-vue'
+import TopologyGraph from '../components/TopologyGraph.vue'
+import { get, qs, shortPort } from '../api'
+import { appState } from '../store'
+
+const HISTORY_KEY = 'netpivot.terminal.history'
+const route = useRoute()
+const router = useRouter()
+const networks = computed(() => appState.networks || [])
+const network = ref('')
+const query = ref('')
+const lastQuery = ref('')
+const results = ref([])
+const loading = ref(false)
+const searched = ref(false)
+const history = ref(readHistory())
+const isAdmin = computed(() => appState.auth.user?.role === 'admin')
+const hasEdgeResult = computed(() => results.value.some((r) => r.is_edge))
+
+const selected = ref(null)
+const graph = ref(null)
+const graphLoading = ref(false)
+const focusPath = ref(true)
+const graphCache = new Map()
+
+function readHistory() {
+  try {
+    const arr = JSON.parse(localStorage.getItem(HISTORY_KEY) || '[]')
+    return Array.isArray(arr) ? arr.slice(0, 8) : []
+  } catch {
+    return []
+  }
+}
+function saveHistory(q) {
+  const next = [q, ...history.value.filter((x) => x.toLowerCase() !== q.toLowerCase())].slice(0, 8)
+  history.value = next
+  localStorage.setItem(HISTORY_KEY, JSON.stringify(next))
+}
+function fmtMac(v) {
+  const hex = String(v || '').replace(/[^0-9a-fA-F]/g, '').toLowerCase()
+  if (hex.length !== 12) return String(v || '')
+  return `${hex.slice(0, 4)}-${hex.slice(4, 8)}-${hex.slice(8, 12)}`
+}
+function judgementLabel(row) {
+  if (!row) return ''
+  if (row.type === 'L2_Access' && row.is_edge) return '末端接入端口'
+  if (row.type === 'L2_Access') return '上联 / 互联端口'
+  return '三层网关'
+}
+function rowClassName({ row }) {
+  return row === selected.value ? 'selected-row' : ''
+}
+
+async function ensureGraph(net) {
+  if (!net) {
+    graph.value = null
+    return
+  }
+  if (graphCache.has(net)) {
+    graph.value = graphCache.get(net)
+    return
+  }
+  graphLoading.value = true
+  graph.value = null
+  try {
+    const g = await get(`/api/topology/${encodeURIComponent(net)}`)
+    graphCache.set(net, g)
+    if (selected.value && selected.value.network === net) graph.value = g
+  } catch (e) {
+    ElMessage.error(e.message)
+  } finally {
+    graphLoading.value = false
+  }
+}
+
+function selectResult(row) {
+  if (!row) return
+  selected.value = row
+  ensureGraph(row.network)
+}
+
+async function search(updateUrl = false) {
+  const q = query.value.trim()
+  if (!q) {
+    ElMessage.warning('请输入 IP 或 MAC 地址')
+    return
+  }
+  loading.value = true
+  searched.value = true
+  lastQuery.value = q
+  try {
+    const res = await get(`/api/analysis/terminal${qs({ q, network: network.value })}`)
+    results.value = res.results || []
+    selected.value = results.value.find((r) => r.is_edge) || results.value[0] || null
+    graph.value = null
+    if (selected.value) ensureGraph(selected.value.network)
+    saveHistory(q)
+    if (updateUrl && route.query.q !== q) {
+      router.replace({ path: '/terminal', query: { ...(network.value ? { network: network.value } : {}), q } })
+    }
+  } catch (e) {
+    ElMessage.error(e.message)
+  } finally {
+    loading.value = false
+  }
+}
+
+function useHistory(h) {
+  query.value = h
+  search(true)
+}
+function clearHistory() {
+  history.value = []
+  localStorage.removeItem(HISTORY_KEY)
+}
+function goIpam(row) {
+  const ip = row.target_ip || row.switch_ip
+  if (!ip) return
+  router.push({ path: '/ipam', query: { q: ip, network: row.network || undefined } })
+}
+function goDiagnose() {
+  const r = selected.value
+  if (!r) return
+  const q = r.target_ip || fmtMac(r.target_mac) || r.switch_ip
+  if (!q) return
+  router.push({ path: '/diagnose', query: { q, ...(r.network ? { network: r.network } : {}) } })
+}
+function goPortsPanel() {
+  const r = selected.value
+  if (!r || !r.switch_ip) return
+  router.push({ path: '/ports', query: { network: r.network, device: r.switch_ip, ...(r.interface ? { port: r.interface } : {}) } })
+}
+
+function findNode(nodes, ip, name) {
+  if (ip) {
+    const byIp = nodes.find((n) => n.ip === ip)
+    if (byIp) return byIp
+  }
+  if (name) {
+    return nodes.find((n) => n.id === name || n.label === name || n.name === name) || null
+  }
+  return null
+}
+
+const viewGraph = computed(() => {
+  const base = graph.value
+  const r = selected.value
+  if (!base || !r) return null
+  const baseNodes = base.nodes || []
+  const baseEdges = base.edges || []
+  const swNode = findNode(baseNodes, r.switch_ip, r.switch_name)
+  if (!swNode) return { graph: { ...base, nodes: baseNodes, edges: baseEdges }, highlights: { nodes: [], links: [] }, pathIds: [] }
+
+  const mainColor = r.type === 'L2_Access' && r.is_edge ? '#16a34a' : '#f59e0b'
+  const hlNodes = []
+  const hlLinks = []
+  const pathIds = []
+
+  // 计算网关设备到接入交换机的 LLDP 拓扑最短路径
+  const gwNode = findNode(baseNodes, r.gateway_ip, r.gateway_name)
+  if (gwNode && gwNode.id !== swNode.id) {
+    const adj = new Map()
+    for (const e of baseEdges) {
+      if (!adj.has(e.source)) adj.set(e.source, [])
+      if (!adj.has(e.target)) adj.set(e.target, [])
+      adj.get(e.source).push(e.target)
+      adj.get(e.target).push(e.source)
+    }
+    const prev = new Map([[gwNode.id, null]])
+    const queue = [gwNode.id]
+    while (queue.length && !prev.has(swNode.id)) {
+      const cur = queue.shift()
+      for (const nxt of adj.get(cur) || []) {
+        if (!prev.has(nxt)) {
+          prev.set(nxt, cur)
+          queue.push(nxt)
+        }
+      }
+    }
+    if (prev.has(swNode.id)) {
+      const ids = []
+      let cur = swNode.id
+      while (cur) {
+        ids.unshift(cur)
+        cur = prev.get(cur)
+      }
+      pathIds.push(...ids)
+      const nodeById = Object.fromEntries(baseNodes.map((n) => [n.id, n]))
+      for (const id of ids) {
+        const n = nodeById[id]
+        if (n && id !== swNode.id) hlNodes.push({ name: n.label, ip: n.ip, color: '#2563eb' })
+      }
+      for (let i = 0; i < ids.length - 1; i++) {
+        const a = nodeById[ids[i]]
+        const b = nodeById[ids[i + 1]]
+        if (a && b) hlLinks.push({ src: a.ip || a.label, dst: b.ip || b.label, color: '#2563eb', bidirectional: true })
+      }
+    }
+  }
+  // 高亮接入交换机与合成终端节点，并绘制“交换机接入端口 -> 终端”连线
+  hlNodes.push({ name: swNode.label, ip: swNode.ip, color: mainColor })
+  const termId = '__terminal__'
+  const nodes = [...baseNodes]
+  const edges = [...baseEdges]
+  const termLabel = r.target_ip || fmtMac(r.target_mac) || '终端设备'
+  const termSub = r.target_ip && r.target_mac ? fmtMac(r.target_mac) : (r.target_ip ? '终端' : 'MAC 定位')
+  nodes.push({
+    id: termId, label: termLabel, ip: termSub, role: 'terminal', managed: true, degree: 1,
+  })
+  const portText = shortPort(r.interface) || r.interface || ''
+  edges.push({
+    id: '__terminal_edge__', source: swNode.id, target: termId,
+    sourcePort: portText, targetPort: '', mutual: false, aggregated: false, parallelCount: 1,
+  })
+  hlNodes.push({ name: termId, color: mainColor })
+  hlLinks.push({ src: swNode.ip || swNode.label, dst: termId, color: mainColor, bidirectional: false })
+
+  return {
+    graph: { ...base, nodes, edges },
+    highlights: { nodes: hlNodes, links: hlLinks },
+    pathIds,
+  }
+})
+
+const pathNodeIds = computed(() => viewGraph.value?.pathIds || [])
+
+function runFromRoute() {
+  const q = typeof route.query.q === 'string' ? route.query.q.trim() : ''
+  const net = typeof route.query.network === 'string' ? route.query.network : ''
+  if (net && networks.value.some((n) => n.network === net)) network.value = net
+  if (q) {
+    query.value = q
+    search(false)
+  }
+}
+
+watch(
+  () => route.query.q,
+  (val, old) => {
+    if (route.path === '/terminal' && typeof val === 'string' && val.trim() && val !== old) {
+      const q = val.trim()
+      if (q !== lastQuery.value) {
+        query.value = q
+        search(false)
+      }
+    }
+  },
+)
+
+onMounted(runFromRoute)
+</script>
+
+<style scoped>
+.history-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  margin-top: 10px;
+  padding-top: 10px;
+  border-top: 1px dashed #e5e7eb;
+}
+.history-tag {
+  cursor: pointer;
+}
+.history-tag:hover {
+  color: #2563eb;
+  border-color: #93c5fd;
+}
+.idle-tips {
+  padding: 14px 6px 10px;
+}
+.tip-item {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 13px;
+  color: #374151;
+  margin-bottom: 8px;
+}
+.tip-item b {
+  width: 20px;
+  height: 20px;
+  border-radius: 50%;
+  background: #eff6ff;
+  color: #2563eb;
+  font-size: 11px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+}
+.empty-result {
+  padding: 6px 0;
+}
+.port-info {
+  font-size: 12px;
+  color: #9ca3af;
+  margin-left: 3px;
+  vertical-align: -1px;
+}
+:deep(.selected-row) {
+  background: #eff6ff !important;
+}
+:deep(.el-table__row) {
+  cursor: pointer;
+}
+.topo-card {
+  margin-bottom: 6px;
+}
+.topo-head {
+  margin-bottom: 10px;
+}
+.selected-summary {
+  display: flex;
+  gap: 10px 22px;
+  flex-wrap: wrap;
+  background: #f8fafc;
+  border: 1px solid #e5e7eb;
+  border-radius: 8px;
+  padding: 9px 12px;
+  margin-bottom: 10px;
+}
+.sum-item {
+  display: flex;
+  align-items: baseline;
+  gap: 6px;
+  flex-wrap: wrap;
+  font-size: 12.5px;
+}
+.sum-label {
+  color: #6b7280;
+  font-size: 12px;
+}
+.sum-value {
+  color: #111827;
+  font-weight: 600;
+}
+.topo-wrap {
+  height: 460px;
+  border: 1px solid #e5e7eb;
+  border-radius: 8px;
+  overflow: hidden;
+  padding: 4px;
+}
+.topo-wrap > :deep(.cy-container) {
+  height: 100%;
+  border: none;
+}
+</style>

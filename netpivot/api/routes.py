@@ -1,0 +1,829 @@
+"""FastAPI 路由：配置管理、快照、拓扑、分析、采集与设置。"""
+from __future__ import annotations
+
+import base64
+import binascii
+import datetime
+import json
+import re
+import shutil
+import sqlite3
+from pathlib import Path
+from typing import Any
+
+import httpx
+from fastapi import APIRouter, Body, HTTPException, Query
+from fastapi.responses import FileResponse, PlainTextResponse
+
+from .. import config, db
+from ..core import analysis, sync, topology as topo
+from ..core import vendor as V
+from ..core.normalizer import normalize_device_name, normalize_mac
+from ..services import alerts as alerts_svc
+from ..services import audit, collector, crypto, health as health_svc, ipam, remote, wecom
+from ..services.tasks import task_manager
+
+router = APIRouter(prefix="/api")
+
+
+# ================= 总览 =================
+@router.get("/health")
+def health():
+    return {"ok": True, "name": "netpivot", "version": "1.0.0"}
+
+
+@router.get("/overview")
+def overview():
+    networks = analysis.network_overview()
+    roots = sync.list_networks_on_disk()
+    pending = {
+        "registrations": db.query_one(
+            "SELECT COUNT(*) AS c FROM registration_requests WHERE status = 'pending'")["c"],
+        "requests": db.query_one(
+            "SELECT COUNT(*) AS c FROM network_requests WHERE status = 'pending'")["c"],
+    }
+    last_parsed_at = db.query_one("SELECT MAX(updated_at) AS t FROM device_assets")["t"] or ""
+    last_collect_at = db.query_one(
+        "SELECT MAX(CASE WHEN end_time != '' THEN end_time ELSE start_time END) AS t FROM backup_logs")["t"] or ""
+    changes_24h = db.query_one(
+        "SELECT COUNT(*) AS c FROM change_events WHERE created_at >= datetime('now','-1 day','localtime')")["c"]
+    return {
+        "networks": networks,
+        "disk_networks": roots,
+        "snapshot_root": str(sync.get_snapshot_root()),
+        "pending": pending,
+        "last_parsed_at": last_parsed_at,
+        "last_collect_at": last_collect_at,
+        "ipam": ipam.summary(),
+        "alerts": alerts_svc.summary(),
+        "changes_24h": changes_24h,
+        "counts": {
+            "networks": db.query_one("SELECT COUNT(*) AS c FROM networks")["c"],
+            "devices": db.query_one("SELECT COUNT(*) AS c FROM devices")["c"],
+            "credentials": db.query_one("SELECT COUNT(*) AS c FROM credentials")["c"],
+            "assets": db.query_one("SELECT COUNT(*) AS c FROM device_assets")["c"],
+            "lldp": db.query_one("SELECT COUNT(*) AS c FROM lldp_neighbors")["c"],
+            "tasks": len(task_manager.list(100)),
+        },
+        "tasks": task_manager.list(8),
+    }
+
+
+# ================= 设置 =================
+@router.get("/settings")
+def get_settings():
+    llm = db.get_json_setting("llm_config", {}) or {}
+    return {
+        "snapshot_root": str(sync.get_snapshot_root()),
+        "auto_enable_lldp": db.get_setting("auto_enable_lldp", "false").lower() == "true",
+        "llm_config": {
+            "api_base": llm.get("api_base", ""),
+            "api_key": llm.get("api_key", ""),
+            "model": llm.get("model", ""),
+            "system_prompt": llm.get("system_prompt", topo.DEFAULT_SYSTEM_PROMPT),
+        },
+    }
+
+
+@router.put("/settings")
+def update_settings(payload: dict[str, Any] = Body(...)):
+    if "snapshot_root" in payload:
+        root = str(payload["snapshot_root"]).strip()
+        if not root:
+            raise HTTPException(400, "快照目录不能为空")
+        Path(root).mkdir(parents=True, exist_ok=True)
+        db.set_setting("snapshot_root", root)
+    if "auto_enable_lldp" in payload:
+        db.set_setting("auto_enable_lldp", "true" if payload["auto_enable_lldp"] else "false")
+    if "llm_config" in payload and isinstance(payload["llm_config"], dict):
+        current = db.get_json_setting("llm_config", {}) or {}
+        current.update(payload["llm_config"])
+        db.set_json_setting("llm_config", current)
+    audit.log("修改系统设置", "通用设置", ", ".join(k for k in payload if k != "llm_config"))
+    return get_settings()
+
+
+@router.post("/settings/llm/test")
+def test_llm(payload: dict[str, Any] = Body(default={})):
+    cfg = db.get_json_setting("llm_config", {}) or {}
+    cfg.update({k: v for k, v in (payload or {}).items() if v is not None})
+    api_base = (cfg.get("api_base") or "").rstrip("/")
+    api_key = cfg.get("api_key") or ""
+    model = cfg.get("model") or ""
+    if not api_base or not api_key or not model:
+        return {"ok": False, "message": "请填写 API 地址、Key 与模型名称"}
+    try:
+        with httpx.Client(timeout=30) as client:
+            resp = client.post(
+                f"{api_base}/chat/completions",
+                headers={"Authorization": f"Bearer {api_key}"},
+                json={"model": model, "messages": [{"role": "user", "content": "你是什么模型？"}], "max_tokens": 256},
+            )
+            resp.raise_for_status()
+            data = resp.json()
+        content = data["choices"][0]["message"]["content"]
+        return {"ok": True, "message": "连接成功", "reply": content}
+    except Exception as exc:  # noqa: BLE001
+        return {"ok": False, "message": f"连接失败: {exc}"}
+
+
+@router.get("/settings/llm/templates")
+def llm_templates():
+    return {
+        "templates": [
+            {"key": "deepseek", "name": "DeepSeek", "api_base": "https://api.deepseek.com/v1", "model": "deepseek-chat"},
+            {"key": "zhipu", "name": "智谱 GLM", "api_base": "https://open.bigmodel.cn/api/paas/v4", "model": "glm-4.5"},
+            {"key": "siliconflow", "name": "硅基流动", "api_base": "https://api.siliconflow.cn/v1", "model": "deepseek-ai/DeepSeek-V3"},
+            {"key": "moonshot", "name": "Kimi", "api_base": "https://api.moonshot.cn/v1", "model": "moonshot-v1-8k"},
+            {"key": "aliyun", "name": "通义千问", "api_base": "https://dashscope.aliyuncs.com/compatible-mode/v1", "model": "qwen-plus"},
+            {"key": "openai", "name": "OpenAI", "api_base": "https://api.openai.com/v1", "model": "gpt-4o-mini"},
+        ],
+        "default_system_prompt": topo.DEFAULT_SYSTEM_PROMPT,
+    }
+
+
+# ================= 凭证 =================
+@router.get("/credentials")
+def list_credentials():
+    rows = db.query("SELECT * FROM credentials ORDER BY id")
+    for r in rows:
+        r["password"] = "******" if r.get("password") else ""
+        r["secret"] = "******" if r.get("secret") else ""
+    return rows
+
+
+@router.post("/credentials")
+def create_credential(payload: dict[str, Any] = Body(...)):
+    name = (payload.get("name") or "").strip()
+    if not name:
+        raise HTTPException(400, "凭证名称不能为空")
+    try:
+        cid = db.execute(
+            "INSERT INTO credentials(name, protocol, username, password, secret, description) VALUES (?,?,?,?,?,?)",
+            (name, payload.get("protocol", "telnet"), payload.get("username", ""),
+             crypto.encrypt(payload.get("password", "")), crypto.encrypt(payload.get("secret", "")),
+             payload.get("description", "")),
+        )
+    except Exception as exc:  # noqa: BLE001
+        raise HTTPException(400, f"创建失败: {exc}") from exc
+    audit.log("新增凭证", name, f"协议 {payload.get('protocol', 'telnet')}，用户 {payload.get('username', '')}")
+    row = db.query_one("SELECT * FROM credentials WHERE id = ?", (cid,))
+    row["password"] = "******" if row.get("password") else ""
+    row["secret"] = "******" if row.get("secret") else ""
+    return row
+
+
+@router.put("/credentials/{cid}")
+def update_credential(cid: int, payload: dict[str, Any] = Body(...)):
+    existing = db.query_one("SELECT * FROM credentials WHERE id = ?", (cid,)) or {}
+    new_pw = payload.get("password", "")
+    new_sec = payload.get("secret", "")
+    if new_pw in ("", "******"):
+        new_pw = existing.get("password", "")
+    else:
+        new_pw = crypto.encrypt(new_pw)
+    if new_sec in ("", "******"):
+        new_sec = existing.get("secret", "")
+    else:
+        new_sec = crypto.encrypt(new_sec)
+    db.execute(
+        "UPDATE credentials SET name=?, protocol=?, username=?, password=?, secret=?, description=? WHERE id=?",
+        (payload.get("name", ""), payload.get("protocol", "telnet"), payload.get("username", ""),
+         new_pw, new_sec, payload.get("description", ""), cid),
+    )
+    audit.log("修改凭证", payload.get("name", "") or f"#{cid}", f"协议 {payload.get('protocol', '')}")
+    row = db.query_one("SELECT * FROM credentials WHERE id = ?", (cid,))
+    row["password"] = "******" if row.get("password") else ""
+    row["secret"] = "******" if row.get("secret") else ""
+    return row
+
+
+@router.delete("/credentials/{cid}")
+def delete_credential(cid: int):
+    row = db.query_one("SELECT name FROM credentials WHERE id = ?", (cid,)) or {}
+    db.execute("DELETE FROM credentials WHERE id = ?", (cid,))
+    audit.log("删除凭证", row.get("name", "") or f"#{cid}", "")
+    return {"ok": True}
+
+
+# ================= 网络 =================
+@router.get("/networks")
+def list_networks():
+    nets = db.query("SELECT * FROM networks ORDER BY name")
+    disk = set(sync.list_networks_on_disk())
+    for n in nets:
+        n["device_count"] = db.query_one(
+            "SELECT COUNT(*) AS c FROM network_devices WHERE network_id = ?", (n["id"],))["c"]
+        n["parsed_devices"] = db.query_one(
+            "SELECT COUNT(*) AS c FROM device_assets WHERE network_name = ?", (n["name"],))["c"]
+        n["on_disk"] = n["name"] in disk
+    return nets
+
+
+@router.post("/networks")
+def create_network(payload: dict[str, Any] = Body(...)):
+    name = (payload.get("name") or "").strip()
+    if not name:
+        raise HTTPException(400, "网络名称不能为空")
+    try:
+        nid = db.execute("INSERT INTO networks(name, description) VALUES (?,?)", (name, payload.get("description", "")))
+    except Exception as exc:  # noqa: BLE001
+        raise HTTPException(400, f"创建失败: {exc}") from exc
+    net_dir = sync.get_snapshot_root() / name
+    net_dir.mkdir(parents=True, exist_ok=True)
+    audit.log("新增网络", name, payload.get("description", ""))
+    return db.query_one("SELECT * FROM networks WHERE id = ?", (nid,))
+
+
+@router.put("/networks/{nid}")
+def update_network(nid: int, payload: dict[str, Any] = Body(...)):
+    db.execute("UPDATE networks SET name=?, description=? WHERE id=?",
+               (payload.get("name", ""), payload.get("description", ""), nid))
+    audit.log("修改网络", payload.get("name", "") or f"#{nid}", "")
+    return db.query_one("SELECT * FROM networks WHERE id = ?", (nid,))
+
+
+@router.delete("/networks/{nid}")
+def delete_network(nid: int):
+    row = db.query_one("SELECT name FROM networks WHERE id = ?", (nid,)) or {}
+    db.execute("DELETE FROM networks WHERE id = ?", (nid,))
+    audit.log("删除网络", row.get("name", "") or f"#{nid}", "")
+    return {"ok": True}
+
+
+# ================= 设备 =================
+@router.get("/devices")
+def list_devices(network_id: int | None = None, q: str = ""):
+    sql = """SELECT d.*, c.name AS credential_name FROM devices d
+             LEFT JOIN credentials c ON d.credential_id = c.id"""
+    params: list[Any] = []
+    where: list[str] = []
+    if network_id is not None:
+        sql = """SELECT d.*, c.name AS credential_name FROM devices d
+                 LEFT JOIN credentials c ON d.credential_id = c.id
+                 JOIN network_devices nd ON nd.device_id = d.id"""
+        where.append("nd.network_id = ?")
+        params.append(network_id)
+    if q:
+        where.append("(d.name LIKE ? OR d.ip LIKE ? OR d.vendor LIKE ? OR d.description LIKE ?)")
+        params.extend([f"%{q}%"] * 4)
+    if where:
+        sql += " WHERE " + " AND ".join(where)
+    sql += " ORDER BY d.ip"
+    rows = db.query(sql, params)
+    for r in rows:
+        nets = db.query(
+            """SELECT n.id, n.name FROM networks n JOIN network_devices nd ON nd.network_id = n.id
+               WHERE nd.device_id = ? ORDER BY n.name""", (r["id"],))
+        r["networks"] = nets
+        r["network_ids"] = [n["id"] for n in nets]
+        r["network_names"] = [n["name"] for n in nets]
+    return rows
+
+
+@router.post("/devices")
+def create_device(payload: dict[str, Any] = Body(...)):
+    ip = (payload.get("ip") or "").strip()
+    if not ip:
+        raise HTTPException(400, "设备 IP 不能为空")
+    try:
+        did = db.execute(
+            """INSERT INTO devices(name, ip, vendor, credential_id, description, is_locked, device_type)
+               VALUES (?,?,?,?,?,?,?)""",
+            (payload.get("name") or ip, ip, payload.get("vendor") or "huawei",
+             payload.get("credential_id") or None, payload.get("description", ""),
+             1 if payload.get("is_locked") else 0, payload.get("device_type") or "access"),
+        )
+    except Exception as exc:  # noqa: BLE001
+        raise HTTPException(400, f"创建失败: {exc}") from exc
+    _set_device_networks(did, payload.get("network_ids") or [])
+    audit.log("新增设备", payload.get("name") or ip, f"IP {ip}，厂商 {payload.get('vendor') or 'huawei'}")
+    return {"id": did}
+
+
+def _set_device_networks(device_id: int, network_ids: list[int]) -> None:
+    with db.session() as conn:
+        conn.execute("DELETE FROM network_devices WHERE device_id = ?", (device_id,))
+        for nid in network_ids:
+            conn.execute("INSERT OR IGNORE INTO network_devices(network_id, device_id) VALUES (?,?)", (nid, device_id))
+
+
+@router.put("/devices/{did}")
+def update_device(did: int, payload: dict[str, Any] = Body(...)):
+    db.execute(
+        """UPDATE devices SET name=?, ip=?, vendor=?, credential_id=?, description=?, is_locked=?, device_type=?
+           WHERE id=?""",
+        (payload.get("name") or payload.get("ip", ""), payload.get("ip", ""), payload.get("vendor") or "huawei",
+         payload.get("credential_id") or None, payload.get("description", ""),
+         1 if payload.get("is_locked") else 0, payload.get("device_type") or "access", did),
+    )
+    if "network_ids" in payload:
+        _set_device_networks(did, payload.get("network_ids") or [])
+    audit.log("修改设备", payload.get("name") or payload.get("ip", ""), f"IP {payload.get('ip', '')}")
+    return {"ok": True}
+
+
+@router.delete("/devices/{did}")
+def delete_device(did: int):
+    row = db.query_one("SELECT name, ip FROM devices WHERE id = ?", (did,)) or {}
+    db.execute("DELETE FROM devices WHERE id = ?", (did,))
+    audit.log("删除设备", row.get("name") or row.get("ip") or f"#{did}", f"IP {row.get('ip', '')}")
+    return {"ok": True}
+
+
+@router.post("/devices/batch")
+def batch_devices(payload: dict[str, Any] = Body(...)):
+    action = payload.get("action")
+    ids = payload.get("ids") or []
+    if not ids:
+        return {"ok": True, "affected": 0}
+    ph = ",".join("?" * len(ids))
+    with db.session() as conn:
+        if action == "delete":
+            conn.execute(f"DELETE FROM devices WHERE id IN ({ph})", ids)
+        elif action == "lock":
+            conn.execute(f"UPDATE devices SET is_locked=? WHERE id IN ({ph})",
+                         [1 if payload.get("value") else 0] + ids)
+        elif action == "credential":
+            conn.execute(f"UPDATE devices SET credential_id=? WHERE id IN ({ph})",
+                         [payload.get("value") or None] + ids)
+    return {"ok": True}
+
+
+# ================= 快照 =================
+def _safe_under(root: Path, target: str) -> Path:
+    p = Path(target).resolve()
+    root_r = root.resolve()
+    if root_r != p and root_r not in p.parents:
+        raise HTTPException(400, "非法路径")
+    return p
+
+
+@router.get("/snapshots/tree")
+def snapshot_tree(network: str | None = None):
+    tree = sync.scan_snapshot_tree()
+    parsed: dict[tuple[str, str], dict] = {}
+    for r in db.query("SELECT network_name, device_ip, hostname, vendor, model, updated_at FROM device_assets"):
+        parsed[(r["network_name"], r["device_ip"])] = r
+    if network:
+        tree = [t for t in tree if t["network"] == network]
+    for net in tree:
+        for batch in net["batches"]:
+            for dev in batch["devices"]:
+                info = parsed.get((net["network"], dev["ip"]))
+                dev["parsed"] = bool(info)
+                dev["hostname"] = info["hostname"] if info else ""
+                dev["vendor"] = info["vendor"] if info else ""
+                dev["model"] = info["model"] if info else ""
+    return {"root": str(sync.get_snapshot_root()), "tree": tree}
+
+
+@router.post("/snapshots/parse")
+def parse_snapshots(payload: dict[str, Any] = Body(default={})):
+    network = payload.get("network") or None
+    ips = payload.get("ips") or None
+    only_latest = bool(payload.get("only_latest", True))
+    task = task_manager.create("parse", f"解析快照: {network or '全部网络'}",
+                               {"network": network, "ips": ips, "only_latest": only_latest})
+
+    def _run():
+        res = sync.sync_snapshots(
+            emit=lambda m: task_manager.log(task.id, m),
+            progress=lambda p: task_manager.progress(task.id, p),
+            network=network, ips=ips, only_latest=only_latest,
+        )
+        try:
+            rec = ipam.reconcile(network)
+            task_manager.log(task.id, f"IP 台账对账完成：观测 {rec['observed']}，新增 {rec['added']}，更新 {rec['updated']}，清理 {rec['cleared']}")
+            target_nets = [network] if network else sorted({
+                r.get("network") for r in res.get("results", []) if r.get("network")
+            })
+            for net in target_nets:
+                try:
+                    health_svc.evaluate_alerts(net)
+                    unreg = ipam.compute_conflicts(net)
+                    unreg_count = sum(1 for c in unreg if c.get("type") == "unregistered")
+                    if unreg_count == 0:
+                        alerts_svc.resolve(net, "unregistered_new")
+                except Exception:  # noqa: BLE001
+                    pass
+            if rec.get("added"):
+                alerts_svc.create(network or "全部网络", "unregistered_new",
+                                  f"本次解析新增 {rec.get('added', 0)} 个未登记占用 IP",
+                                  f"对账新增观测 {rec.get('added', 0)} 个（更新 {rec.get('updated', 0)}，清理 {rec.get('cleared', 0)}）",
+                                  severity="warning", object_type="network", object_id=network or "all")
+        except Exception as exc:  # noqa: BLE001
+            task_manager.log(task.id, f"IP 台账对账失败: {exc}", "warning")
+        return {"success": res["failed"] == 0 or res["success"] > 0,
+                "message": f"解析完成：成功 {res['success']}，失败 {res['failed']}", "result": res}
+
+    audit.log("解析快照", network or "全部网络", f"仅最新={only_latest}")
+    task_manager.run_async(task.id, _run)
+    return {"task_id": task.id}
+
+
+@router.get("/snapshots/file")
+def read_snapshot_file(path: str = Query(...)):
+    root = sync.get_snapshot_root()
+    p = _safe_under(root, path)
+    if not p.exists() or not p.is_file():
+        raise HTTPException(404, "文件不存在")
+    if p.stat().st_size > 8 * 1024 * 1024:
+        raise HTTPException(400, "文件过大，无法在线预览")
+    for enc in ("utf-8", "gbk", "gb18030", "latin1"):
+        try:
+            return {"path": str(p), "name": p.name, "size": p.stat().st_size, "content": p.read_text(encoding=enc)}
+        except UnicodeDecodeError:
+            continue
+    return PlainTextResponse("无法解码文件")
+
+
+@router.put("/snapshots/file")
+def save_snapshot_file(payload: dict[str, Any] = Body(...)):
+    root = sync.get_snapshot_root()
+    p = _safe_under(root, payload.get("path", ""))
+    if not p.exists():
+        raise HTTPException(404, "文件不存在")
+    p.write_text(payload.get("content", ""), encoding="utf-8")
+    return {"ok": True}
+
+
+@router.delete("/snapshots/file")
+def delete_snapshot_file(path: str = Query(...)):
+    root = sync.get_snapshot_root()
+    p = _safe_under(root, path)
+    if p.exists() and p.is_file():
+        p.unlink()
+    return {"ok": True}
+
+
+# ================= 拓扑 =================
+@router.get("/topology/{network}")
+def get_topology(network: str):
+    return topo.build_graph(network)
+
+
+@router.get("/topology/{network}/mermaid")
+def get_topology_mermaid(network: str, direction: str = "TD"):
+    graph = topo.build_graph(network)
+    return {"content": topo.mermaid_source(graph, direction="LR" if direction.upper() == "LR" else "TD"),
+            "graph": graph}
+
+
+@router.get("/topology/{network}/graphml")
+def download_graphml(network: str):
+    graph = topo.build_graph(network)
+    content = topo.graphml(graph)
+    config.EXPORT_DIR.mkdir(parents=True, exist_ok=True)
+    safe = re.sub(r'[\\/:*?"<>|]', "_", network)
+    path = config.EXPORT_DIR / f"{safe}.graphml"
+    path.write_text(content, encoding="utf-8")
+    return FileResponse(str(path), filename=f"{safe}.graphml", media_type="application/graphml+xml")
+
+
+@router.post("/topology/{network}/llm")
+def generate_topology_llm(network: str):
+    graph = topo.build_graph(network)
+    llm_cfg = db.get_json_setting("llm_config", {}) or {}
+    try:
+        content = topo.generate_mermaid_via_llm(graph, llm_cfg)
+        source = "llm"
+        message = "已通过大模型生成 Mermaid"
+    except Exception as exc:  # noqa: BLE001
+        content = topo.mermaid_source(graph)
+        source = "local"
+        message = f"大模型生成失败，已回退本地生成：{exc}"
+    saved = topo.save_mermaid(network, content)
+    return {"content": content, "source": source, "message": message, "saved": saved}
+
+
+@router.get("/topology/{network}/artifacts")
+def topology_artifacts(network: str):
+    config.TOPO_DIR.mkdir(parents=True, exist_ok=True)
+    safe = re.sub(r'[\\/:*?"<>|]', "_", network)
+    items = []
+    for p in sorted(config.TOPO_DIR.glob(f"{safe}*"), key=lambda x: x.stat().st_mtime, reverse=True):
+        if p.is_file():
+            items.append({"name": p.name, "path": str(p), "size": p.stat().st_size,
+                          "mtime": p.stat().st_mtime})
+    md = config.TOPO_DIR / f"{safe}.md"
+    content = md.read_text(encoding="utf-8") if md.exists() else ""
+    return {"items": items, "mermaid": content}
+
+
+@router.post("/topology/{network}/save-mermaid")
+def save_topology_mermaid(network: str, payload: dict[str, Any] = Body(...)):
+    content = payload.get("content", "")
+    saved = topo.save_mermaid(network, content)
+    return {"ok": True, "path": saved}
+
+
+@router.post("/topology/{network}/export")
+def save_topology_export(network: str, payload: dict[str, Any] = Body(...)):
+    """保存前端导出的 PNG / SVG 图片。payload: {format, data_base64 或 data_url}"""
+    fmt = (payload.get("format") or "png").lower()
+    if fmt not in ("png", "svg"):
+        raise HTTPException(400, "仅支持导出 png 或 svg")
+    raw = payload.get("data") or payload.get("data_base64") or ""
+    if "," in raw and raw.startswith("data:"):
+        raw = raw.split(",", 1)[1]
+    try:
+        blob = base64.b64decode(raw)
+    except (binascii.Error, ValueError) as exc:
+        raise HTTPException(400, "导出数据格式错误") from exc
+    config.EXPORT_DIR.mkdir(parents=True, exist_ok=True)
+    safe = re.sub(r'[\\/:*?"<>|]', "_", network)
+    ts = datetime.datetime.now().strftime("%m%d_%H%M%S")
+    path = config.EXPORT_DIR / f"{safe}_{ts}.{fmt}"
+    path.write_bytes(blob)
+    return {"ok": True, "path": str(path), "name": path.name}
+
+
+# ================= 分析 =================
+@router.get("/analysis/inventory")
+def get_inventory(network: str | None = None):
+    return analysis.inventory(network)
+
+
+@router.get("/analysis/terminal")
+def terminal(q: str = Query(...), network: str | None = None):
+    return {"results": analysis.find_terminal(q, network)}
+
+
+@router.get("/analysis/{network}/ips")
+def analysis_ips(network: str):
+    return {"ips": analysis.known_ips(network)}
+
+
+@router.get("/analysis/{network}/trace")
+def analysis_trace(network: str, src: str = Query(...), dst: str = Query(...)):
+    return analysis.PathTracer(network).trace(src, dst)
+
+
+@router.get("/analysis/{network}/vlan")
+def analysis_vlan(network: str, vlan_id: int = Query(...)):
+    return analysis.vlan_distribution(network, vlan_id)
+
+
+@router.get("/analysis/{network}/stp")
+def analysis_stp(network: str):
+    return {"items": analysis.stp_topology(network)}
+
+
+@router.get("/analysis/{network}/audit")
+def analysis_audit(network: str):
+    return analysis.audit(network)
+
+
+# ================= 采集任务 =================
+@router.get("/backups/profiles")
+def backup_profiles():
+    return {
+        "profiles": [{"key": k, "name": v["name"], "commands": v["commands"]} for k, v in V.COMMAND_PROFILES.items()],
+        "commands": {k: v for k, v in V.VENDOR_COMMANDS.items()},
+    }
+
+
+@router.get("/backups/tasks")
+def list_backup_tasks():
+    rows = db.query("SELECT * FROM backup_tasks ORDER BY id DESC")
+    profiles = V.COMMAND_PROFILES
+    for r in rows:
+        r["profile_name"] = profiles.get(r.get("command_profile") or "", {}).get("name", r.get("command_profile"))
+    return rows
+
+
+@router.post("/backups/tasks")
+def create_backup_task(payload: dict[str, Any] = Body(...)):
+    net = db.query_one("SELECT * FROM networks WHERE id = ?", (payload.get("network_id"),))
+    if not net:
+        raise HTTPException(400, "请选择有效的网络")
+    tid = db.execute(
+        """INSERT INTO backup_tasks(network_id, network_name, backup_type, schedule_time, interval_minutes,
+           last_run, enabled, command_profile) VALUES (?,?,?,?,?,?,?,?)""",
+        (net["id"], net["name"], payload.get("backup_type", "manual"), payload.get("schedule_time", ""),
+         int(payload.get("interval_minutes") or 0), "", 1 if payload.get("enabled", True) else 0,
+         payload.get("command_profile") or "full_snapshot"),
+    )
+    return db.query_one("SELECT * FROM backup_tasks WHERE id = ?", (tid,))
+
+
+@router.put("/backups/tasks/{tid}")
+def update_backup_task(tid: int, payload: dict[str, Any] = Body(...)):
+    net = db.query_one("SELECT * FROM networks WHERE id = ?", (payload.get("network_id"),))
+    db.execute(
+        """UPDATE backup_tasks SET network_id=?, network_name=?, backup_type=?, schedule_time=?,
+           interval_minutes=?, enabled=?, command_profile=? WHERE id=?""",
+        (net["id"] if net else 0, net["name"] if net else "", payload.get("backup_type", "manual"),
+         payload.get("schedule_time", ""), int(payload.get("interval_minutes") or 0),
+         1 if payload.get("enabled", True) else 0, payload.get("command_profile") or "full_snapshot", tid),
+    )
+    return {"ok": True}
+
+
+@router.delete("/backups/tasks/{tid}")
+def delete_backup_task(tid: int):
+    db.execute("DELETE FROM backup_tasks WHERE id = ?", (tid,))
+    return {"ok": True}
+
+
+@router.post("/backups/tasks/{tid}/run")
+def run_backup_task(tid: int, payload: dict[str, Any] = Body(default={})):
+    t = db.query_one("SELECT * FROM backup_tasks WHERE id = ?", (tid,))
+    if not t:
+        raise HTTPException(404, "任务不存在")
+    return _start_collect(t["network_name"], t.get("command_profile") or "full_snapshot",
+                          payload.get("ips"), task_id_db=tid)
+
+
+@router.post("/backups/run")
+def run_backup_now(payload: dict[str, Any] = Body(...)):
+    network = payload.get("network")
+    if not network:
+        raise HTTPException(400, "缺少网络名称")
+    return _start_collect(network, payload.get("profile") or "full_snapshot", payload.get("ips"))
+
+
+def _start_collect(network: str, profile: str, ips: list[str] | None = None, task_id_db: int = 0) -> dict:
+    if profile not in V.COMMAND_PROFILES:
+        raise HTTPException(400, f"未知命令模板: {profile}")
+    task = task_manager.create("collect", f"采集快照: {network}",
+                               {"network": network, "profile": profile, "ips": ips})
+    start_time = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+
+    def _run():
+        res = collector.run_collection(task.id, network, profile, ips)
+        if task_id_db:
+            now = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+            with db.session() as conn:
+                conn.execute("UPDATE backup_tasks SET last_run = ? WHERE id = ?", (now, task_id_db))
+                if isinstance(res, dict) and isinstance(res.get("result"), dict):
+                    conn.execute(
+                        "UPDATE backup_logs SET task_id = ? WHERE task_id = 0 AND network_name = ? AND start_time = ?",
+                        (task_id_db, network, start_time),
+                    )
+        return res
+
+    task_manager.run_async(task.id, _run)
+    return {"task_id": task.id}
+
+
+@router.get("/backups/logs")
+def backup_logs(limit: int = 50):
+    return db.query("SELECT * FROM backup_logs ORDER BY id DESC LIMIT ?", (limit,))
+
+
+# ================= 任务 =================
+@router.get("/tasks")
+def list_tasks():
+    return task_manager.list(50)
+
+
+@router.get("/tasks/{task_id}")
+def get_task(task_id: str):
+    t = task_manager.get(task_id)
+    if not t:
+        raise HTTPException(404, "任务不存在")
+    return t.to_dict()
+
+
+# ================= 维护 =================
+@router.post("/maintenance/clear-parsed")
+def clear_parsed(payload: dict[str, Any] = Body(default={})):
+    network = payload.get("network")
+    with db.session() as conn:
+        for table in ("device_assets", "lldp_neighbors", "arp_table", "mac_table",
+                      "route_table", "interface_table", "stp_table"):
+            if network:
+                conn.execute(f"DELETE FROM {table} WHERE network_name = ?", (network,))
+            else:
+                conn.execute(f"DELETE FROM {table}")
+    return {"ok": True}
+
+
+@router.post("/maintenance/reset-config")
+def reset_config(payload: dict[str, Any] = Body(default={})):
+    with db.session() as conn:
+        if payload.get("networks"):
+            conn.execute("DELETE FROM backup_logs")
+            conn.execute("DELETE FROM backup_tasks")
+            conn.execute("DELETE FROM network_devices")
+            conn.execute("DELETE FROM networks")
+        if payload.get("devices"):
+            conn.execute("DELETE FROM network_devices")
+            conn.execute("DELETE FROM devices")
+        if payload.get("credentials"):
+            if not payload.get("devices"):
+                conn.execute("UPDATE devices SET credential_id = NULL")
+            conn.execute("DELETE FROM credentials")
+    return {"ok": True}
+
+
+@router.post("/maintenance/import-legacy")
+def import_legacy(payload: dict[str, Any] = Body(...)):
+    """从 TopoNet 旧版数据库（db/global_config.db）导入凭证、网络与设备台账。"""
+    base_dir = Path((payload.get("base_dir") or "").strip())
+    old_db = base_dir / "db" / "global_config.db"
+    if not old_db.exists():
+        raise HTTPException(400, f"未找到旧版数据库: {old_db}")
+    try:
+        src = sqlite3.connect(f"file:{old_db.as_posix()}?mode=ro", uri=True)
+        src.row_factory = sqlite3.Row
+    except sqlite3.Error as exc:
+        raise HTTPException(400, f"无法打开旧版数据库: {exc}") from exc
+
+    def table_exists(name: str) -> bool:
+        return src.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (name,)).fetchone() is not None
+
+    stats = {"credentials": 0, "networks": 0, "devices": 0, "links": 0, "wecom": False, "remote": False}
+    try:
+        cred_map: dict[int, int] = {}
+        net_map: dict[int, int] = {}
+        dev_map: dict[int, int] = {}
+        with db.session() as conn:
+            if table_exists("credentials"):
+                for r in src.execute("SELECT * FROM credentials").fetchall():
+                    d = dict(r)
+                    row = conn.execute("SELECT id FROM credentials WHERE name = ?", (d.get("name"),)).fetchone()
+                    if row:
+                        cred_map[d["id"]] = row["id"]
+                        continue
+                    cur = conn.execute(
+                        "INSERT INTO credentials(name, protocol, username, password, secret, description) VALUES (?,?,?,?,?,?)",
+                        (d.get("name") or f"legacy-{d['id']}", d.get("protocol") or "telnet", d.get("username") or "",
+                         d.get("password") or "", d.get("secret") or "", d.get("description") or ""),
+                    )
+                    cred_map[d["id"]] = cur.lastrowid
+                    stats["credentials"] += 1
+            if table_exists("networks"):
+                for r in src.execute("SELECT * FROM networks").fetchall():
+                    d = dict(r)
+                    row = conn.execute("SELECT id FROM networks WHERE name = ?", (d.get("name"),)).fetchone()
+                    if row:
+                        net_map[d["id"]] = row["id"]
+                        continue
+                    cur = conn.execute("INSERT INTO networks(name, description) VALUES (?,?)",
+                                       (d.get("name"), d.get("description") or "从 TopoNet 导入"))
+                    net_map[d["id"]] = cur.lastrowid
+                    stats["networks"] += 1
+            if table_exists("devices"):
+                cols = {r["name"] for r in src.execute("PRAGMA table_info(devices)")}
+                has_type = "device_type" in cols
+                has_lock = "is_locked" in cols
+                for r in src.execute("SELECT * FROM devices").fetchall():
+                    d = dict(r)
+                    row = conn.execute("SELECT id FROM devices WHERE ip = ?", (d.get("ip"),)).fetchone()
+                    if row:
+                        dev_map[d["id"]] = row["id"]
+                        continue
+                    cred_id = cred_map.get(d.get("credential_id"))
+                    dtype = (d.get("device_type") if has_type else None) or "access"
+                    locked = (d.get("is_locked") if has_lock else 0) or 0
+                    cur = conn.execute(
+                        """INSERT INTO devices(name, ip, vendor, credential_id, description, is_locked, device_type)
+                           VALUES (?,?,?,?,?,?,?)""",
+                        (d.get("name") or d.get("ip"), d.get("ip"), d.get("vendor") or "huawei",
+                         cred_id, d.get("description") or "", locked, dtype),
+                    )
+                    dev_map[d["id"]] = cur.lastrowid
+                    stats["devices"] += 1
+            if table_exists("network_devices"):
+                for r in src.execute("SELECT network_id, device_id FROM network_devices").fetchall():
+                    nid = net_map.get(r["network_id"])
+                    did = dev_map.get(r["device_id"])
+                    if nid is None or did is None:
+                        continue
+                    cur = conn.execute("INSERT OR IGNORE INTO network_devices(network_id, device_id) VALUES (?,?)", (nid, did))
+                    if cur.rowcount > 0:
+                        stats["links"] += 1
+            if table_exists("wecom_config"):
+                row = src.execute("SELECT * FROM wecom_config WHERE id = 1").fetchone()
+                if row:
+                    w = dict(row)
+                    conn.execute(
+                        """INSERT INTO wecom_config(id, company_id, app_id, app_secret, enabled) VALUES (1,?,?,?,?)
+                           ON CONFLICT(id) DO UPDATE SET company_id=excluded.company_id, app_id=excluded.app_id,
+                           app_secret=excluded.app_secret, enabled=excluded.enabled""",
+                        (w.get("company_id") or "", str(w.get("app_id") or ""), w.get("app_secret") or "",
+                         1 if w.get("enabled") else 0),
+                    )
+                    stats["wecom"] = True
+            if table_exists("remote_server"):
+                row = src.execute("SELECT * FROM remote_server WHERE id = 1").fetchone()
+                if row:
+                    rs = dict(row)
+                    conn.execute(
+                        """INSERT INTO remote_server(id, name, host, ssh_port, username, password, private_key_path,
+                           remote_topo_dir, enabled) VALUES (1,'default',?,?,?,?,?,?,?)
+                           ON CONFLICT(id) DO UPDATE SET host=excluded.host, ssh_port=excluded.ssh_port,
+                           username=excluded.username, password=excluded.password,
+                           private_key_path=excluded.private_key_path, remote_topo_dir=excluded.remote_topo_dir,
+                           enabled=excluded.enabled""",
+                        (rs.get("host") or "", int(rs.get("ssh_port") or 22), rs.get("username") or "",
+                         rs.get("password") or "", rs.get("private_key_path") or "",
+                         rs.get("remote_topo_dir") or "/root/wecom/topo", 1 if rs.get("enabled") else 0),
+                    )
+                    stats["remote"] = True
+    finally:
+        src.close()
+    return {"ok": True, "stats": stats}

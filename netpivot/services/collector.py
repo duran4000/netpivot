@@ -1,0 +1,295 @@
+"""设备快照采集器：基于 netmiko 的并发采集。"""
+from __future__ import annotations
+
+import datetime
+import re
+import time
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from pathlib import Path
+from typing import Any, Callable
+
+from .. import config, db
+from ..core import vendor as V
+from ..core.sync import get_snapshot_root
+from .tasks import task_manager
+
+AUTH_FAILURE_PATTERNS = [
+    "authentication failed", "logged fail", "login failed", "access denied",
+    "permission denied", "invalid password", "wrong password", "login incorrect",
+    "user name or password error", "too many authentication failures",
+]
+
+
+def get_collection_devices(network_name: str) -> list[dict[str, Any]]:
+    rows = db.query(
+        """SELECT d.ip, d.vendor, COALESCE(c.protocol, def_c.protocol) AS protocol,
+                  COALESCE(c.username, def_c.username) AS username,
+                  COALESCE(c.password, def_c.password) AS password,
+                  COALESCE(c.secret, def_c.secret) AS secret,
+                  d.name, d.description
+           FROM devices d
+           JOIN network_devices nd ON d.id = nd.device_id
+           JOIN networks n ON nd.network_id = n.id
+           LEFT JOIN credentials c ON d.credential_id = c.id
+           LEFT JOIN credentials def_c ON def_c.name = 'default'
+           WHERE n.name = ? AND (d.is_locked IS NULL OR d.is_locked = 0)
+           ORDER BY d.ip""",
+        (network_name,),
+    )
+    from . import crypto
+
+    for row in rows:
+        row["password"] = crypto.decrypt(row.get("password") or "")
+        row["secret"] = crypto.decrypt(row.get("secret") or "")
+    return rows
+
+
+def _auth_failed(text: str) -> str | None:
+    low = (text or "").lower()
+    for pat in AUTH_FAILURE_PATTERNS:
+        if pat in low:
+            return pat
+    return None
+
+
+def _send_with_paging(conn, cmd: str, read_timeout: int = 90) -> str:
+    """发送命令，处理分页提示（---- More ---- / Press any key）。"""
+    try:
+        return conn.send_command(cmd, read_timeout=read_timeout, strip_prompt=True, strip_command=True)
+    except Exception:
+        pass
+    # 手工分页回退
+    conn.read_channel()
+    conn.write_channel(cmd + "\r\n")
+    buf = ""
+    deadline = time.time() + read_timeout
+    while time.time() < deadline:
+        chunk = conn.read_channel()
+        if chunk:
+            buf += chunk
+        tail = buf[-200:].lower()
+        if "press any key" in tail or "---- more" in tail or "--more--" in tail:
+            conn.write_channel(" ")
+            time.sleep(0.2)
+            continue
+        if conn.find_prompt() and conn.find_prompt() in buf.strip().split("\n")[-1]:
+            break
+        if not chunk:
+            time.sleep(0.2)
+    return buf.replace("Press any key to continue (Q to quit)", "").strip()
+
+
+def _collect_one(dev: dict[str, Any], out_dir: Path, abstract_commands: list[str],
+                 auto_enable_lldp: bool, log: Callable[[str, str], None]) -> tuple[bool, str, str]:
+    """采集单台设备。返回 (成功, ip, 消息)。"""
+    ip = dev["ip"]
+    try:
+        from netmiko import ConnectHandler
+    except ImportError:
+        return False, ip, "缺少 netmiko 依赖，请执行 pip install netmiko"
+    username = (dev.get("username") or "").strip()
+    password = dev.get("password") or ""
+    secret = dev.get("secret") or ""
+    protocol = (dev.get("protocol") or "telnet").lower()
+    if not username:
+        return False, ip, "未配置可用凭证（设备凭证与 default 凭证均为空）"
+    vendor_key = V.normalize_vendor(dev.get("vendor") or "huawei")
+    device_type = V.netmiko_device_type(vendor_key, protocol)
+    if dev.get("description") and "[generic]" in dev["description"].lower():
+        device_type = "generic_telnet" if protocol == "telnet" else "generic"
+    vendor_cmds = V.VENDOR_COMMANDS.get(vendor_key, V.VENDOR_COMMANDS["huawei"])
+    device_params: dict[str, Any] = {
+        "device_type": device_type, "ip": ip, "username": username, "password": password,
+        "port": 22 if protocol == "ssh" else 23, "global_delay_factor": 2, "fast_cli": False,
+        "banner_timeout": 60, "conn_timeout": 30, "auth_timeout": 30,
+        "session_log": str(out_dir / f"{ip}_session.log"),
+    }
+    if secret:
+        device_params["secret"] = secret
+
+    conn = None
+    full_output = ""
+    notes: list[str] = []
+    try:
+        conn = ConnectHandler(**device_params)
+        # 认证失败检查
+        try:
+            time.sleep(0.5)
+            banner = conn.read_channel()
+            fail = _auth_failed(banner)
+            if fail:
+                return False, ip, f"认证失败（{fail}）"
+        except Exception:
+            pass
+        # 提权
+        if secret:
+            try:
+                conn.enable()
+            except Exception as exc:  # noqa: BLE001
+                notes.append(f"enable 失败: {exc}")
+        # 关闭分页
+        no_paging = V.NO_PAGING_COMMANDS.get(vendor_key)
+        if no_paging:
+            try:
+                conn.send_command_timing(no_paging, read_timeout=10)
+            except Exception:
+                try:
+                    conn.send_command(no_paging, read_timeout=10)
+                except Exception:
+                    pass
+        # 可选：自动开启 LLDP（会修改设备配置，默认关闭）
+        if auto_enable_lldp and vendor_key in ("huawei", "h3c"):
+            try:
+                out = conn.send_command_timing("display lldp status", read_timeout=10)
+                if "Error" in out or "Unrecognized" in out:
+                    notes.append("设备不支持 LLDP 状态查询")
+                elif "enabled" not in out.lower() or ("disabled" in out.lower()):
+                    conn.send_command_timing("system-view", read_timeout=10)
+                    conn.send_command_timing("lldp enable", read_timeout=10)
+                    conn.send_command_timing("quit", read_timeout=10)
+                    notes.append("已自动开启 LLDP")
+            except Exception as exc:  # noqa: BLE001
+                notes.append(f"检查 LLDP 失败: {exc}")
+
+        for cmd_key in abstract_commands:
+            cmd = vendor_cmds.get(cmd_key)
+            if not cmd:
+                continue
+            try:
+                prompt = conn.find_prompt()
+            except Exception:
+                prompt = ""
+            try:
+                output = _send_with_paging(conn, cmd, read_timeout=90)
+            except Exception as exc:  # noqa: BLE001
+                # 重连重试一次
+                log("warning", f"[{ip}] 命令 '{cmd}' 执行异常: {exc}，尝试重连重试")
+                try:
+                    conn.disconnect()
+                except Exception:
+                    pass
+                time.sleep(2)
+                conn = ConnectHandler(**device_params)
+                if secret:
+                    try:
+                        conn.enable()
+                    except Exception:
+                        pass
+                if no_paging:
+                    try:
+                        conn.send_command_timing(no_paging, read_timeout=10)
+                    except Exception:
+                        pass
+                try:
+                    prompt = conn.find_prompt()
+                except Exception:
+                    prompt = ""
+                try:
+                    output = _send_with_paging(conn, cmd, read_timeout=90)
+                except Exception as exc2:  # noqa: BLE001
+                    output = f"!!! 命令 '{cmd}' 执行失败: {exc2} !!!"
+                    notes.append(f"命令失败: {cmd}")
+            fail = _auth_failed(output)
+            if fail:
+                return False, ip, f"执行 '{cmd}' 时检测到认证失败（{fail}）"
+            if full_output:
+                full_output += "\n"
+            full_output += f"{prompt}{cmd}\n{output}\n"
+        return True, ip, "；".join(notes) if notes else "采集成功"
+    except Exception as exc:  # noqa: BLE001
+        return False, ip, f"连接/采集失败: {exc}"
+    finally:
+        try:
+            if conn:
+                conn.disconnect()
+        except Exception:
+            pass
+        try:
+            if full_output:
+                out_dir.mkdir(parents=True, exist_ok=True)
+                (out_dir / f"{ip}.txt").write_text(full_output, encoding="utf-8")
+        except Exception as exc:  # noqa: BLE001
+            log("error", f"[{ip}] 写入快照失败: {exc}")
+
+
+def run_collection(task_id: str, network_name: str, profile_key: str = "full_snapshot",
+                   device_ips: list[str] | None = None, max_workers: int = 8) -> dict[str, Any]:
+    """执行一次采集，日志/进度写入 task_manager。"""
+    log = lambda lvl, msg: task_manager.log(task_id, msg, lvl)  # noqa: E731
+    profile = V.COMMAND_PROFILES.get(profile_key)
+    if not profile:
+        raise ValueError(f"未知的命令模板: {profile_key}")
+    devices = get_collection_devices(network_name)
+    if device_ips:
+        devices = [d for d in devices if d["ip"] in device_ips]
+    if not devices:
+        return {"success": False, "message": "未找到可采集设备（请检查网络、设备锁定状态与凭证）"}
+
+    ts = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
+    out_dir = get_snapshot_root() / network_name / f"{ts}_{profile_key}"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    auto_lldp = db.get_setting("auto_enable_lldp", "false").lower() == "true"
+    log("info", f"开始采集网络【{network_name}】共 {len(devices)} 台设备，模板: {profile['name']}")
+    log("info", f"快照输出目录: {out_dir}")
+
+    start_time = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    success = failed = 0
+    details: list[str] = []
+    workers = max(1, min(max_workers, len(devices)))
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        futures = {
+            pool.submit(_collect_one, d, out_dir, profile["commands"], auto_lldp, log): d for d in devices
+        }
+        done = 0
+        for fut in as_completed(futures):
+            d = futures[fut]
+            done += 1
+            try:
+                ok, ip, msg = fut.result()
+            except Exception as exc:  # noqa: BLE001
+                ok, ip, msg = False, d.get("ip", "?"), str(exc)
+            if ok:
+                success += 1
+                log("success", f"[{done}/{len(devices)}] {ip} 采集成功")
+            else:
+                failed += 1
+                log("error", f"[{done}/{len(devices)}] {ip} 采集失败: {msg}")
+            details.append(f"{ip}: {'Success' if ok else 'Failed - ' + msg}")
+            task_manager.progress(task_id, int(done / len(devices) * 100))
+    end_time = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    status = "success" if failed == 0 else ("partial" if success > 0 else "failed")
+    try:
+        with db.session() as conn:
+            conn.execute(
+                "INSERT INTO backup_logs(task_id, network_name, start_time, end_time, status, details) VALUES (?,?,?,?,?,?)",
+                (0, network_name, start_time, end_time, status, "\n".join(details)),
+            )
+    except Exception:
+        pass
+    msg = f"采集完成：成功 {success}，失败 {failed}"
+    log("info", msg)
+    try:
+        from . import alerts
+
+        if failed > 0:
+            fail_lines = [d for d in details if "Failed" in d][:10]
+            alerts.create(network_name, "collection_failed",
+                          f"{network_name} 采集失败 {failed} 台设备",
+                          f"本次采集成功 {success}，失败 {failed}\n" + "\n".join(fail_lines),
+                          severity="warning" if success > 0 else "critical",
+                          object_type="network", object_id=network_name,
+                          fingerprint=f"{network_name}|collection_failed")
+        else:
+            alerts.resolve(network_name, "collection_failed")
+    except Exception:  # noqa: BLE001
+        pass
+    return {"success": failed == 0 or success > 0, "message": msg,
+            "result": {"success": success, "failed": failed, "dir": str(out_dir), "status": status}}
+
+
+def plan_commands(vendor: str, protocol: str, profile_key: str) -> list[dict[str, str]]:
+    """返回某厂商在指定模板下的命令清单（仅用于界面展示）。"""
+    vk = V.normalize_vendor(vendor)
+    prof = V.COMMAND_PROFILES.get(profile_key, {})
+    cmds = V.VENDOR_COMMANDS.get(vk, {})
+    return [{"key": c, "command": cmds.get(c, "")} for c in prof.get("commands", []) if cmds.get(c)]
