@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import ipaddress
 import re
-from collections import defaultdict
+from collections import defaultdict, deque
 from typing import Any
 
 from .. import db
@@ -154,6 +154,89 @@ def find_terminal(query: str, network: str | None = None) -> list[dict[str, Any]
                 prev["managed"] = True
                 prev["managed_ip"] = ndev_ip
 
+    # 纳管设备之间的 LLDP 邻接图（无向），用于计算各命中设备到网关的拓扑跳数
+    net_adj: dict[tuple[str, str], set[str]] = defaultdict(set)
+    for (net_r, sw_ip_r, _loc), nb in lldp_map.items():
+        if nb.get("managed") and nb.get("managed_ip") and nb["managed_ip"] != sw_ip_r:
+            net_adj[(net_r, sw_ip_r)].add(nb["managed_ip"])
+            net_adj[(net_r, nb["managed_ip"])].add(sw_ip_r)
+
+    # 设备角色（core / aggregation / access），用于在 LLDP 拓扑不连通时选取组件根节点
+    dev_roles: dict[tuple[str, str], str] = {}
+    try:
+        for r in db.query("SELECT a.network_name, a.device_ip, d.device_type FROM device_assets a "
+                          "LEFT JOIN devices d ON d.ip = a.device_ip"):
+            dev_roles[(r.get("network_name", "") or "", r["device_ip"])] = (r.get("device_type") or "").lower()
+    except Exception:  # noqa: BLE001
+        dev_roles = {}
+
+    hop_cache: dict[tuple[str, str], dict[str, int]] = {}
+    depth_cache: dict[tuple[str, str], dict[str, int]] = {}
+
+    def _hop_distance(net_k: str, src_ip: str, dst_ip: str) -> int | None:
+        if not src_ip or not dst_ip:
+            return None
+        key = (net_k, src_ip)
+        if key not in hop_cache:
+            dist = {src_ip: 0}
+            queue = deque([src_ip])
+            while queue:
+                cur = queue.popleft()
+                for nxt in net_adj.get((net_k, cur), ()):
+                    if nxt not in dist:
+                        dist[nxt] = dist[cur] + 1
+                        queue.append(nxt)
+            hop_cache[key] = dist
+        return hop_cache[key].get(dst_ip)
+
+    def _topology_depths(net_k: str, gw_ip: str) -> dict[str, int]:
+        """计算各设备在其纳管 LLDP 连通分量中的层级（根为 0，离根越远越接近接入层）。
+
+        网关所在分量以网关为根；与其他分量未连通时（如缺少部分 LLDP 采集），
+        以分量内度数最高的设备（优先 core/aggregation 角色）为根。
+        """
+        key = (net_k, gw_ip)
+        if key in depth_cache:
+            return depth_cache[key]
+        nodes = [ip_k for ip_k, a in assets.items() if (a.get("network_name", "") or "") == net_k]
+        node_set = set(nodes)
+        seen: set[str] = set()
+        depths: dict[str, int] = {}
+        role_score = {"core": 3, "aggregation": 2, "access": 1}
+        for start in nodes:
+            if start in seen:
+                continue
+            comp: list[str] = []
+            queue = deque([start])
+            seen.add(start)
+            while queue:
+                cur = queue.popleft()
+                comp.append(cur)
+                for nxt in net_adj.get((net_k, cur), ()):
+                    if nxt in node_set and nxt not in seen:
+                        seen.add(nxt)
+                        queue.append(nxt)
+            if gw_ip and gw_ip in comp:
+                root = gw_ip
+            else:
+                root = max(
+                    comp,
+                    key=lambda ip_k: (
+                        sum(1 for n in net_adj.get((net_k, ip_k), ()) if n in node_set),
+                        role_score.get(dev_roles.get((net_k, ip_k), ""), 0),
+                    ),
+                )
+            depths[root] = 0
+            q2 = deque([root])
+            while q2:
+                cur = q2.popleft()
+                for nxt in net_adj.get((net_k, cur), ()):
+                    if nxt in node_set and nxt not in depths:
+                        depths[nxt] = depths[cur] + 1
+                        q2.append(nxt)
+        depth_cache[key] = depths
+        return depths
+
     iface_map: dict[tuple[str, str, str], dict[str, Any]] = {}
     for r in iface_rows:
         iface_map[(r.get("network_name", ""), r["device_ip"], _canon_port(r.get("name") or ""))] = r
@@ -259,6 +342,8 @@ def find_terminal(query: str, network: str | None = None) -> list[dict[str, Any]
             "interface": iface, "vlan": vlan, "last_seen": sw_asset.get("updated_at", ""),
             "type": "L2_Access",
             "edge_kind": edge_kind,
+            "hop_distance": _hop_distance(net, gw_ip, sw_ip),
+            "topology_depth": _topology_depths(net, gw_ip).get(sw_ip),
             "is_edge": is_edge, "is_uplink": is_uplink,
             "gateway_port_match": bool(gw_ip and sw_ip == gw_ip and arp_iface and canon == _canon_port(arp_iface)),
             "mac_types": sorted(hit["types"]),
@@ -292,6 +377,7 @@ def find_terminal(query: str, network: str | None = None) -> list[dict[str, Any]
                 "interface": arp_iface, "vlan": arp.get("vlan", ""),
                 "last_seen": gw_asset.get("updated_at", ""),
                 "type": "L3_Gateway", "edge_kind": "gateway",
+                "hop_distance": 0, "topology_depth": 0,
                 "is_edge": False, "is_uplink": False,
                 "gateway_port_match": bool(arp_iface),
                 "mac_types": [],
@@ -307,13 +393,22 @@ def find_terminal(query: str, network: str | None = None) -> list[dict[str, Any]
 
     def _rank(r: dict[str, Any]) -> tuple:
         if r["type"] == "L3_Gateway":
-            return (4, 1, 1, r.get("network", ""), r.get("switch_name", ""), r.get("interface", ""))
+            return (2, 0, 1, 1, 1, r.get("network", ""), r.get("switch_name", ""), r.get("interface", ""))
         kind = r.get("edge_kind") or ("uplink" if r.get("is_uplink") else "access")
-        base = {"access": 0, "unmanaged": 1, "uplink": 2}.get(kind, 3)
-        # 同级别下优先：网关 ARP 接口一致的命中端口 > 动态 MAC 学习 > 其余
+        # 1) 末端候选（接入/未纳管对端）优先于上联/互联端口
+        edge_flag = 0 if kind in ("access", "unmanaged") else 1
+        # 2) 拓扑层级越深（离根/接入层越近）越优先：从总拓扑看，越靠下的设备越接近终端
+        td = r.get("topology_depth")
+        depth_key = -(td if isinstance(td, int) and td >= 0 else -1)
+        # 3) 同层级：非网关本机命中 > 网关本机命中
+        not_gw = 1 if (r.get("gateway_ip") and r.get("switch_ip") == r.get("gateway_ip")) else 0
+        # 4) 同设备：直连普通口(access) > 对端未纳管设备(unmanaged) > 上联(uplink)
+        kind_rank = {"access": 0, "unmanaged": 1}.get(kind, 2)
+        # 5) 其余：网关 ARP 接口一致 > 动态 MAC 学习 > 名称
         gw_match = 0 if r.get("gateway_port_match") else 1
         dynamic = 0 if any(str(t).lower() == "dynamic" for t in (r.get("mac_types") or [])) else 1
-        return (base, gw_match, dynamic, r.get("network", ""), r.get("switch_name", ""), r.get("interface", ""))
+        return (edge_flag, depth_key, not_gw, kind_rank, gw_match, dynamic,
+                r.get("network", ""), r.get("switch_name", ""), r.get("interface", ""))
 
     results.sort(key=_rank)
     return results

@@ -385,11 +385,61 @@ class TopologyAndAnalysisTests(unittest.TestCase):
             self.assertEqual(top["neighbor_device"], "UNMANAGED-SWITCH")
             self.assertEqual(top["neighbor_interface"], "GE0/0/1")
             self.assertFalse(top["neighbor_managed"])
+            self.assertEqual(top["topology_depth"], 1)
+            self.assertEqual(top["hop_distance"], 1)
             up = res[1]
             self.assertEqual(up["edge_kind"], "uplink")
             self.assertFalse(up["is_edge"])
             self.assertTrue(up["neighbor_managed"])
             self.assertEqual(up["neighbor_device"], "ACCESS-SW")
+        finally:
+            with db.session() as conn:
+                for table in ("device_assets", "lldp_neighbors", "arp_table", "mac_table"):
+                    conn.execute(f"DELETE FROM {table} WHERE network_name = ?", (net,))
+
+    def test_terminal_prefers_deeper_switch_in_disconnected_component(self):
+        net = "T_TOPO"
+        try:
+            with db.session() as conn:
+                for table in ("device_assets", "lldp_neighbors", "arp_table", "mac_table"):
+                    conn.execute(f"DELETE FROM {table} WHERE network_name = ?", (net,))
+                # 网关分量：CORE 单独一台；另一分量：AGG 下挂 EDGE 与 SUBA（LLDP 未与网关连通）
+                for ip, host in (("10.6.0.1", "CORE-GW"), ("10.6.0.2", "AGG-HJ"),
+                                 ("10.6.0.3", "EDGE-4L"), ("10.6.0.4", "SUBA-1L")):
+                    conn.execute("""INSERT INTO device_assets(network_name, device_ip, hostname, vendor, model)
+                                    VALUES (?,?,?,'Huawei','S5335')""", (net, ip, host))
+                for dev, local, rname, rport, rip in (
+                    ("10.6.0.2", "GigabitEthernet0/0/1", "EDGE-4L", "GigabitEthernet0/0/1", "10.6.0.3"),
+                    ("10.6.0.2", "GigabitEthernet0/0/2", "SUBA-1L", "GigabitEthernet0/0/1", "10.6.0.4"),
+                    ("10.6.0.3", "GigabitEthernet0/0/1", "AGG-HJ", "GigabitEthernet0/0/1", "10.6.0.2"),
+                    # 网关端口下联外部未纳管设备
+                    ("10.6.0.1", "GigabitEthernet0/0/9", "EXT-6300", "gei_6/3", "193.2.5.254"),
+                    # 接入交换机下联未纳管接入设备
+                    ("10.6.0.3", "GigabitEthernet0/0/9", "UNM-TP", "GE1/0/28", "10.6.9.46"),
+                ):
+                    conn.execute("""INSERT INTO lldp_neighbors(network_name, device_ip, local_interface,
+                                    remote_device_name, remote_interface, remote_ip)
+                                    VALUES (?,?,?,?,?,?)""", (net, dev, local, rname, rport, rip))
+                conn.execute("""INSERT INTO arp_table(network_name, device_ip, ip_address, mac_address,
+                                vlan, interface, type) VALUES (?,'10.6.0.1','10.6.0.50','2cf0-5d46-540b','6',
+                                'GigabitEthernet0/0/9','Static')""", (net,))
+                conn.execute("""INSERT INTO mac_table(network_name, device_ip, mac_address, vlan, interface, type)
+                                VALUES (?,'10.6.0.1','2cf0-5d46-540b','6','GigabitEthernet0/0/9','dynamic')""", (net,))
+                conn.execute("""INSERT INTO mac_table(network_name, device_ip, mac_address, vlan, interface, type)
+                                VALUES (?,'10.6.0.3','2cf0-5d46-540b','6','GigabitEthernet0/0/9','static')""", (net,))
+            res = analysis.find_terminal("10.6.0.50", net)
+            self.assertEqual(len(res), 2)
+            top = res[0]
+            # 另一分量中层级更深的接入交换机（EDGE-4L）应优先于网关本机命中的下联端口
+            self.assertEqual(top["switch_name"], "EDGE-4L")
+            self.assertEqual(top["interface"], "GigabitEthernet0/0/9")
+            self.assertEqual(top["edge_kind"], "unmanaged")
+            self.assertEqual(top["topology_depth"], 1)
+            self.assertIsNone(top["hop_distance"])
+            second = res[1]
+            self.assertEqual(second["switch_name"], "CORE-GW")
+            self.assertEqual(second["topology_depth"], 0)
+            self.assertTrue(second["gateway_port_match"])
         finally:
             with db.session() as conn:
                 for table in ("device_assets", "lldp_neighbors", "arp_table", "mac_table"):
