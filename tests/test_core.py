@@ -1286,6 +1286,10 @@ class OnboardingTests(unittest.TestCase):
                     step = next(s for s in st2["steps"] if s["key"] == key)
                     self.assertEqual(step["status"], "done", f"{key} 未完成")
                 self.assertGreaterEqual(st2["counts"]["assets"], 2)
+                self.assertGreaterEqual(st2["counts"]["devices"], 2)
+                dev_list = c.get("/api/devices", headers=ah).json()
+                demo_devs = [d for d in dev_list if d.get("ip", "").startswith("192.168.100.")]
+                self.assertEqual(len(demo_devs), 2)
                 topo = c.get("/api/topology/DEMO", headers=ah).json()
                 self.assertGreaterEqual(topo["stats"]["nodes"], 2)
                 self.assertGreaterEqual(topo["stats"]["edges"], 1)
@@ -1302,6 +1306,12 @@ class OnboardingTests(unittest.TestCase):
                             db.execute(f"DELETE FROM {table} WHERE network_name = ?", ("DEMO",))
                         except Exception:
                             pass
+                    demo_rows = db.query("SELECT id FROM devices WHERE ip LIKE '192.168.100.%'")
+                    if demo_rows:
+                        db.execute(
+                            f"DELETE FROM devices WHERE id IN ({','.join('?' * len(demo_rows))})",
+                            [r["id"] for r in demo_rows],
+                        )
                     db.execute("DELETE FROM networks WHERE name = 'DEMO'")
                 except Exception:
                     pass

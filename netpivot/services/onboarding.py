@@ -256,14 +256,40 @@ def status() -> dict[str, Any]:
     }
 
 
+def ensure_demo_devices(network_name: str = DEMO_NETWORK) -> int:
+    """确保演示设备已登记到设备台账并绑定到演示网络（幂等）。"""
+    net_row = db.query_one("SELECT id FROM networks WHERE name = ?", (network_name,))
+    if not net_row:
+        return 0
+    nid = net_row["id"]
+    specs = [
+        ("192.168.100.1", "DEMO-CORE", "huawei", "core", "演示核心交换机（由新手引导自动创建）"),
+        ("192.168.100.2", "DEMO-ACCESS", "huawei", "access", "演示接入交换机（由新手引导自动创建）"),
+    ]
+    with db.session() as conn:
+        for ip, name, vendor, dtype, desc in specs:
+            row = conn.execute("SELECT id FROM devices WHERE ip = ?", (ip,)).fetchone()
+            if row:
+                did = row["id"]
+            else:
+                cur = conn.execute(
+                    "INSERT INTO devices(name, ip, vendor, description, device_type) VALUES (?,?,?,?,?)",
+                    (name, ip, vendor, desc, dtype),
+                )
+                did = cur.lastrowid
+            conn.execute("INSERT OR IGNORE INTO network_devices(network_id, device_id) VALUES (?,?)", (nid, did))
+    return len(specs)
+
+
 def seed_demo(operator: str = "system") -> dict[str, Any]:
-    """生成脱敏演示数据：DEMO 网络 + 两台模拟华为交换机 + 演示网段 + 已分配示例。"""
+    """生成脱敏演示数据：DEMO 网络 + 两台模拟华为交换机（台账 + 快照）+ 演示网段 + 已分配示例。"""
     from ..core import sync
     from . import ipam
 
     net = DEMO_NETWORK
     if not db.query_one("SELECT id FROM networks WHERE name = ?", (net,)):
         db.execute("INSERT INTO networks(name, description) VALUES (?, ?)", (net, "演示网络（由新手引导自动创建）"))
+    ensure_demo_devices(net)
     root = sync.get_snapshot_root()
     batch = f"demo_{datetime.datetime.now().strftime('%Y%m%d_%H%M%S')}"
     batch_dir: Path = root / net / batch
@@ -300,7 +326,7 @@ def seed_demo(operator: str = "system") -> dict[str, Any]:
         ipam.reconcile(net, operator=operator)
     except Exception:  # noqa: BLE001
         pass
-    msg = (f"演示数据已生成：网络 {net}，成功解析 {res.get('success', 0)}/{res.get('total', 0)} 台设备，"
+    msg = (f"演示数据已生成：网络 {net}，设备台账 2 台，成功解析 {res.get('success', 0)}/{res.get('total', 0)} 台设备，"
            f"已创建 {DEMO_CIDR} 演示网段")
     return {
         "ok": True, "network": net, "success": res.get("success", 0), "failed": res.get("failed", 0),
