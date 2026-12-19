@@ -10,7 +10,7 @@ from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 
 from . import config, db
-from .api import auth_api, integrations, ipam_api, ops_api, requests_api, routes
+from .api import auth_api, device_exec_api, integrations, ipam_api, ops_api, requests_api, routes
 from .permissions import has_permission, required_permission
 from .services import auth as auth_service
 from .services import crypto as crypto_service
@@ -57,6 +57,7 @@ app.include_router(auth_api.router)
 app.include_router(requests_api.router)
 app.include_router(ipam_api.router)
 app.include_router(ops_api.router)
+app.include_router(device_exec_api.router)
 
 # 无需登录即可访问的接口（健康检查供托盘 Watchdog 使用，登录/注册与企微回调供外部调用）
 PUBLIC_API_PATHS = {

@@ -1,0 +1,627 @@
+<template>
+  <div class="page exec-page">
+    <div class="page-header">
+      <div>
+        <h2 class="page-title">设备命令终端</h2>
+        <div class="page-subtitle">通过已登记的加密凭证 SSH/Telnet 登录设备：支持单次命令查询与 WebSSH 交互式终端；全程受安全策略限制并写入审计与会话录制</div>
+      </div>
+      <div class="page-actions">
+        <el-button :icon="Refresh" :loading="loadingDevices" @click="loadDevices">刷新设备</el-button>
+      </div>
+    </div>
+
+    <el-alert type="warning" :closable="false" show-icon class="policy-alert">
+      <template #title>
+        安全策略：维护人员仅允许只读查询命令；管理员默认可开启只读模式，关闭后可进入完整模式（仍禁止 reboot/reset/save/delete/undo/shutdown 等高危命令）。
+      </template>
+      <template #default>
+        <span>仅可操作设备台账中已登记设备；交互会话 10 分钟无操作或总时长 1 小时自动断开，同一账号最多 3 个并发会话；所有命令输出不保证实时，敏感操作请谨慎确认。</span>
+      </template>
+    </el-alert>
+
+    <div class="card card-pad device-bar">
+      <div class="bar-item">
+        <span class="bar-label">目标设备</span>
+        <el-select v-model="deviceId" filterable placeholder="选择设备台账中的设备" style="width: 420px" :disabled="connected || connecting">
+          <el-option v-for="d in devices" :key="d.id" :label="`${d.name || d.ip}  ·  ${d.ip}  ·  ${vendorLabel(d.vendor)}`" :value="d.id">
+            <div class="dev-opt">
+              <span class="mono">{{ d.name || d.ip }}</span>
+              <span class="muted mono">{{ d.ip }}</span>
+              <el-tag size="small" type="info" effect="plain">{{ vendorLabel(d.vendor) }}</el-tag>
+              <el-tag size="small" :type="d.credential_name ? 'success' : 'warning'" effect="plain">
+                {{ d.credential_name ? '凭证 ' + d.credential_name : 'default 凭证' }}
+              </el-tag>
+              <span v-if="d.is_locked" class="muted">已锁定</span>
+            </div>
+          </el-option>
+        </el-select>
+      </div>
+      <div v-if="currentDevice" class="bar-info">
+        <el-tag size="small" type="info">{{ vendorLabel(currentDevice.vendor) }}</el-tag>
+        <el-tag v-for="n in currentDevice.network_names || []" :key="n" size="small" effect="plain">{{ n }}</el-tag>
+        <span class="muted">协议由凭证决定（SSH 22 / Telnet 23），凭证优先设备绑定、否则使用 default 凭证</span>
+      </div>
+      <div class="bar-role">
+        <el-tag :type="isAdmin ? 'success' : 'info'" size="small">{{ isAdmin ? '管理员' : '维护人员（只读）' }}</el-tag>
+      </div>
+    </div>
+
+    <div class="card card-pad exec-main">
+      <el-tabs v-model="tab" @tab-change="onTabChange">
+        <!-- 单次执行 -->
+        <el-tab-pane label="单次命令执行" name="one">
+          <div class="cmd-row">
+            <el-input v-model="command" placeholder="输入单条命令，例如 display version / show ip interface brief / ping 192.0.2.1"
+                      clearable class="mono cmd-input" @keyup.enter="runOnce">
+              <template #prefix><el-icon><CaretRight /></el-icon></template>
+            </el-input>
+            <el-input-number v-model="timeout" :min="5" :max="120" :step="5" size="default" style="width: 110px" />
+            <span class="muted timeout-unit">秒超时</span>
+            <el-button type="primary" :icon="VideoPlay" :loading="running" :disabled="!deviceId || !command.trim()" @click="runOnce">
+              执行命令
+            </el-button>
+            <el-button :icon="Delete" @click="clearOutput">清空输出</el-button>
+          </div>
+
+          <div class="quick-cmds">
+            <span class="muted">常用查询：</span>
+            <el-tag v-for="c in quickCommands" :key="c" size="small" class="quick-tag" @click="command = c">{{ c }}</el-tag>
+          </div>
+
+          <div class="output-head">
+            <div class="oh-left">
+              <span class="muted">输出</span>
+              <template v-if="lastResult">
+                <span class="mono">{{ lastResult.device?.name || lastResult.device?.ip }}</span>
+                <el-tag size="small" :type="lastResult.read_only ? 'info' : 'warning'">{{ lastResult.read_only ? '只读' : '完整模式' }}</el-tag>
+                <span class="muted">{{ lastResult.duration_ms }} ms</span>
+                <el-tag v-if="lastResult.ok" size="small" type="success" effect="plain">成功</el-tag>
+              </template>
+            </div>
+            <div class="oh-right">
+              <span class="muted" v-if="history.length">历史：</span>
+              <el-tag v-for="(h, i) in history.slice(0, 6)" :key="i" size="small" effect="plain" class="quick-tag" @click="command = h">
+                {{ h }}
+              </el-tag>
+              <el-button v-if="lastResult?.output" link type="primary" size="small" @click="copyOutput">复制输出</el-button>
+            </div>
+          </div>
+          <pre class="output-box mono">{{ displayOutput }}</pre>
+        </el-tab-pane>
+
+        <!-- 交互式终端 -->
+        <el-tab-pane label="交互式终端（WebSSH）" name="interactive">
+          <div class="term-toolbar">
+            <div class="tt-left">
+              <el-switch v-model="readOnly" :disabled="!isAdmin || connected || connecting" active-text="只读模式" inactive-text="完整模式" />
+              <span class="muted">{{ isAdmin ? '只读模式仅允许 display/show/ping 等查询命令；完整模式可进入配置视图但高危命令仍被禁止' : '维护人员固定为只读模式（服务端强制校验）' }}</span>
+            </div>
+            <div class="tt-right">
+              <span class="status-dot" :class="wsStatus"></span>
+              <span class="muted">{{ statusText }}</span>
+              <el-button v-if="!connected && !connecting" type="primary" :icon="Connection" :disabled="!deviceId" @click="connectTerminal">连接终端</el-button>
+              <el-button v-else type="danger" :icon="SwitchButton" @click="disconnectTerminal">断开会话</el-button>
+            </div>
+          </div>
+          <div class="term-wrap" :class="{ active: connected || connecting }">
+            <div ref="termEl" class="term-el"></div>
+            <div v-if="!connected && !connecting" class="term-placeholder">
+              <el-icon :size="34"><Monitor /></el-icon>
+              <div>选择目标设备后点击「连接终端」</div>
+              <div class="muted">使用设备凭证建立 SSH/Telnet 会话；输入命令后回车执行，输入 <code>/exit</code> 或点击断开结束会话</div>
+            </div>
+          </div>
+          <div class="term-tip muted">
+            支持：回车执行、退格删除、↑/↓ 历史命令、Ctrl+C 清空当前输入；命令以行模式发送并自动处理分页提示；输出全文实时显示并录制入库。
+          </div>
+        </el-tab-pane>
+
+        <!-- 会话记录 -->
+        <el-tab-pane label="会话记录" name="sessions">
+          <div class="sess-toolbar">
+            <span class="muted">最近 30 条交互式终端会话；完整转录保存在数据库 device_exec_sessions.transcript，关键操作同时写入操作审计</span>
+            <el-button size="small" :icon="Refresh" :loading="loadingSessions" @click="loadSessions">刷新</el-button>
+          </div>
+          <el-table :data="sessions" size="small" v-loading="loadingSessions">
+            <el-table-column label="开始时间" prop="started_at" width="160" />
+            <el-table-column label="用户" prop="username" width="120" />
+            <el-table-column label="设备" min-width="150">
+              <template #default="{ row }">
+                <span class="mono">{{ row.device_name || row.device_ip }}</span>
+                <span class="muted mono" style="margin-left: 6px">{{ row.device_ip }}</span>
+              </template>
+            </el-table-column>
+            <el-table-column label="模式" width="90">
+              <template #default="{ row }">
+                <el-tag size="small" :type="row.mode === 'full' ? 'warning' : 'info'" effect="plain">{{ row.mode === 'full' ? '完整' : '只读' }}</el-tag>
+              </template>
+            </el-table-column>
+            <el-table-column label="命令数" prop="command_count" width="80" />
+            <el-table-column label="时长" width="90">
+              <template #default="{ row }">{{ ((row.duration_ms || 0) / 1000).toFixed(1) }} s</template>
+            </el-table-column>
+            <el-table-column label="状态" width="100">
+              <template #default="{ row }">
+                <el-tag size="small" :type="row.status === 'error' ? 'danger' : (row.status === 'timeout' ? 'warning' : 'success')" effect="plain">{{ statusLabel(row.status) }}</el-tag>
+              </template>
+            </el-table-column>
+            <el-table-column label="来源 IP" prop="client_ip" width="120" />
+            <el-table-column label="备注" min-width="150">
+              <template #default="{ row }"><span class="muted">{{ row.error || '-' }}</span></template>
+            </el-table-column>
+          </el-table>
+        </el-tab-pane>
+      </el-tabs>
+    </div>
+  </div>
+</template>
+
+<script setup>
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { ElMessage } from 'element-plus'
+import {
+  Refresh, CaretRight, VideoPlay, Delete, Connection, SwitchButton, Monitor,
+} from '@element-plus/icons-vue'
+import { Terminal } from '@xterm/xterm'
+import { FitAddon } from '@xterm/addon-fit'
+import '@xterm/xterm/css/xterm.css'
+import { get, post } from '../api'
+import { appState, isAdmin as checkAdmin } from '../store'
+
+const isAdmin = computed(() => checkAdmin())
+const devices = ref([])
+const deviceId = ref(null)
+const loadingDevices = ref(false)
+const tab = ref('one')
+
+const currentDevice = computed(() => devices.value.find((d) => d.id === deviceId.value) || null)
+const vendorLabel = (v) => ({
+  huawei: '华为', h3c: 'H3C', cisco: '思科', zte: '中兴', tplink: 'TP-Link', linux: 'Linux',
+}[String(v || '').toLowerCase()] || v || '未知')
+
+const quickCommands = computed(() => {
+  const v = String(currentDevice.value?.vendor || 'huawei').toLowerCase()
+  if (v === 'cisco') {
+    return ['show version', 'show ip interface brief', 'show interfaces description', 'show arp', 'show mac address-table', 'show lldp neighbors', 'show spanning-tree', 'show ip route']
+  }
+  if (v === 'linux') {
+    return ['uname -a', 'hostname', 'ip addr', 'ip route', 'cat /etc/os-release']
+  }
+  if (v === 'h3c') {
+    return ['display version', 'display interface brief', 'display arp', 'display mac-address', 'display lldp neighbor-information list', 'display stp brief', 'display ip routing-table']
+  }
+  return ['display version', 'display interface brief', 'display arp', 'display mac-address', 'display lldp neighbor brief', 'display stp brief', 'display ip routing-table', 'display current-configuration']
+})
+
+// ---------- 单次命令 ----------
+const command = ref('')
+const timeout = ref(30)
+const running = ref(false)
+const lastResult = ref(null)
+const errorOutput = ref('')
+const history = ref([])
+const displayOutput = computed(() => {
+  if (errorOutput.value) return errorOutput.value
+  if (!lastResult.value) return '尚无输出。选择设备、输入命令并点击「执行命令」。'
+  return lastResult.value.output || '(设备未返回内容)'
+})
+
+async function loadDevices() {
+  loadingDevices.value = true
+  try {
+    devices.value = await get('/api/devices')
+    if (!deviceId.value && devices.value.length) {
+      const preferred = devices.value.find((d) => (d.network_names || []).includes(appState.currentNetwork))
+      deviceId.value = (preferred || devices.value[0]).id
+    }
+  } catch (e) {
+    ElMessage.error(e.message)
+  } finally {
+    loadingDevices.value = false
+  }
+}
+
+async function runOnce() {
+  const cmd = command.value.trim()
+  if (!deviceId.value) return ElMessage.warning('请先选择目标设备')
+  if (!cmd) return ElMessage.warning('请输入要执行的命令')
+  running.value = true
+  errorOutput.value = ''
+  try {
+    const res = await post('/api/device-exec/run', {
+      device_id: deviceId.value, command: cmd, timeout: timeout.value,
+      read_only: !isAdmin.value,
+    })
+    lastResult.value = res
+    if (!history.value.includes(cmd)) {
+      history.value.unshift(cmd)
+      if (history.value.length > 20) history.value.pop()
+    }
+  } catch (e) {
+    lastResult.value = null
+    errorOutput.value = `[执行失败]\n${e.message}`
+    ElMessage.error(e.message)
+  } finally {
+    running.value = false
+  }
+}
+
+function clearOutput() {
+  lastResult.value = null
+  errorOutput.value = ''
+}
+
+async function copyOutput() {
+  try {
+    await navigator.clipboard.writeText(displayOutput.value)
+    ElMessage.success('已复制输出')
+  } catch {
+    ElMessage.warning('复制失败，请手动选择文本')
+  }
+}
+
+// ---------- 交互式终端 ----------
+const readOnly = ref(true)
+const termEl = ref(null)
+const connected = ref(false)
+const connecting = ref(false)
+const wsStatus = ref('idle')
+const statusText = ref('未连接')
+let term = null
+let fitAddon = null
+let ws = null
+let line = ''
+let busy = false
+let prompt = '> '
+let lineHistory = []
+let histIndex = -1
+let resizeHandler = null
+
+function ensureTerminal() {
+  if (term) return
+  term = new Terminal({
+    cursorBlink: true,
+    fontSize: 13,
+    fontFamily: 'Consolas, "Courier New", Menlo, monospace',
+    convertEol: true,
+    scrollback: 3000,
+    theme: { background: '#0b1220', foreground: '#e2e8f0', cursor: '#38bdf8', selectionBackground: '#334155' },
+  })
+  fitAddon = new FitAddon()
+  term.loadAddon(fitAddon)
+  term.open(termEl.value)
+  try { fitAddon.fit() } catch { /* ignore */ }
+  term.onData(handleTermData)
+  resizeHandler = () => {
+    if (terminalVisible()) {
+      try { fitAddon.fit() } catch { /* ignore */ }
+    }
+  }
+  window.addEventListener('resize', resizeHandler)
+}
+
+function terminalVisible() {
+  return tab.value === 'interactive' && !!termEl.value && termEl.value.clientWidth > 0
+}
+
+watch([tab, termEl], async () => {
+  if (tab.value === 'interactive') {
+    await nextTick()
+    ensureTerminal()
+    setTimeout(() => { try { fitAddon.fit(); term.focus() } catch { /* ignore */ } }, 60)
+  }
+})
+
+watch(deviceId, () => {
+  if (!connected.value && !connecting.value) {
+    lastResult.value = null
+    errorOutput.value = ''
+  }
+})
+
+function writeInfo(msg) { if (term) term.write(`\r\n\x1b[36m[NetPivot] ${msg}\x1b[0m\r\n`) }
+function writeErr(msg) { if (term) term.write(`\r\n\x1b[31m[拒绝/错误] ${msg}\x1b[0m\r\n`) }
+function writePrompt() {
+  if (!term) return
+  term.write(`\x1b[32m${prompt}\x1b[0m `)
+}
+
+function redrawLine() {
+  if (!term) return
+  // 清除当前提示后的输入行并重绘
+  term.write('\r')
+  term.write('\x1b[2K')
+  term.write(`\x1b[32m${prompt}\x1b[0m `)
+  if (line) term.write(line)
+}
+
+function handleTermData(data) {
+  if (!connected.value || !ws || busy) return
+  if (data === '\r') {
+    const cmd = line.trim()
+    term.write('\r\n')
+    line = ''
+    histIndex = -1
+    if (!cmd) { writePrompt(); return }
+    if (!lineHistory.includes(cmd)) lineHistory.unshift(cmd)
+    busy = true
+    try {
+      ws.send(JSON.stringify({ type: 'command', command: cmd }))
+    } catch (e) {
+      busy = false
+      writeErr('发送命令失败，连接可能已断开')
+    }
+    return
+  }
+  if (data === '\x7f' || data === '\b') {
+    if (line.length) {
+      line = line.slice(0, -1)
+      term.write('\b \b')
+    }
+    return
+  }
+  if (data === '\x03') {
+    line = ''
+    term.write('^C\r\n')
+    writePrompt()
+    return
+  }
+  if (data === '\x1b[A') { // up
+    if (lineHistory.length && histIndex < lineHistory.length - 1) {
+      histIndex += 1
+      line = lineHistory[lineHistory.length - 1 - histIndex] || lineHistory[histIndex] || ''
+      redrawLine()
+    }
+    return
+  }
+  if (data === '\x1b[B') { // down
+    if (histIndex > 0) {
+      histIndex -= 1
+      line = lineHistory[lineHistory.length - 1 - histIndex] || lineHistory[histIndex] || ''
+      redrawLine()
+    } else if (histIndex === 0) {
+      histIndex = -1
+      line = ''
+      redrawLine()
+    }
+    return
+  }
+  if (data.startsWith('\x1b')) return // 忽略其他方向键/功能键转义
+  const printable = data.replace(/[\x00-\x1f\x7f]/g, '')
+  if (!printable) return
+  line += printable
+  term.write(printable)
+}
+
+async function connectTerminal() {
+  if (!deviceId.value) return ElMessage.warning('请先选择目标设备')
+  if (connecting.value || connected.value) return
+  connecting.value = true
+  wsStatus.value = 'connecting'
+  statusText.value = '连接中…'
+  await nextTick()
+  ensureTerminal()
+  try { fitAddon.fit() } catch { /* ignore */ }
+  term.reset()
+  term.focus()
+  line = ''
+  busy = true
+  try {
+    const res = await post('/api/device-exec/session', {
+      device_id: deviceId.value,
+      read_only: isAdmin.value ? readOnly.value : true,
+    })
+    if (!isAdmin.value) readOnly.value = true
+    const proto = window.location.protocol === 'https:' ? 'wss' : 'ws'
+    const url = `${proto}://${window.location.host}${res.ws_path}?ticket=${encodeURIComponent(res.ticket)}`
+    ws = new WebSocket(url)
+    ws.onopen = () => {
+      connecting.value = false
+      connected.value = true
+      wsStatus.value = 'online'
+      statusText.value = res.read_only ? '已连接（只读模式）' : '已连接（完整模式）'
+    }
+    ws.onmessage = (ev) => {
+      let msg
+      try { msg = JSON.parse(ev.data) } catch { term.write(ev.data); return }
+      if (msg.type === 'info') {
+        writeInfo(msg.message || '会话已建立')
+      } else if (msg.type === 'output') {
+        if (msg.data) term.write(String(msg.data) + '\r\n')
+      } else if (msg.type === 'error') {
+        writeErr(msg.message || '命令执行失败')
+      } else if (msg.type === 'prompt') {
+        prompt = msg.prompt || '> '
+        if (!prompt.endsWith(' ')) prompt += ' '
+        busy = false
+        writePrompt()
+      } else if (msg.type === 'closed') {
+        if (msg.message) writeInfo(msg.message)
+        cleanupWs()
+      }
+    }
+    ws.onerror = () => {
+      if (connecting.value || connected.value) {
+        writeErr('WebSocket 连接错误，请检查网络或服务状态')
+      }
+    }
+    ws.onclose = () => {
+      const wasActive = connecting.value || connected.value
+      cleanupWs()
+      if (wasActive) writeInfo('连接已断开')
+    }
+  } catch (e) {
+    connecting.value = false
+    connected.value = false
+    wsStatus.value = 'idle'
+    statusText.value = '未连接'
+    busy = false
+    ElMessage.error(e.message)
+    writeErr(e.message)
+  }
+}
+
+function cleanupWs() {
+  try { if (ws) ws.close() } catch { /* ignore */ }
+  ws = null
+  connected.value = false
+  connecting.value = false
+  busy = false
+  wsStatus.value = 'idle'
+  statusText.value = '未连接'
+  line = ''
+}
+
+function disconnectTerminal() {
+  if (ws && ws.readyState === WebSocket.OPEN) {
+    try { ws.send(JSON.stringify({ type: 'close' })) } catch { /* ignore */ }
+    // 若服务端未立即关闭，稍后强制关闭
+    setTimeout(() => { if (ws) cleanupWs() }, 1200)
+  } else {
+    cleanupWs()
+  }
+  statusText.value = '断开中…'
+  wsStatus.value = 'idle'
+}
+
+function statusLabel(s) {
+  return ({ closed: '正常结束', disconnected: '断开', timeout: '超时断开', error: '异常' }[s] || s || '-')
+}
+
+// ---------- 会话记录 ----------
+const sessions = ref([])
+const loadingSessions = ref(false)
+
+async function loadSessions() {
+  loadingSessions.value = true
+  try {
+    sessions.value = await get('/api/device-exec/sessions?limit=30')
+  } catch (e) {
+    ElMessage.error(e.message)
+  } finally {
+    loadingSessions.value = false
+  }
+}
+
+function onTabChange(name) {
+  if (name === 'sessions') loadSessions()
+  if (name === 'interactive') {
+    nextTick(() => {
+      ensureTerminal()
+      setTimeout(() => { try { fitAddon.fit(); if (!connected.value) term.focus() } catch { /* ignore */ } }, 60)
+    })
+  }
+}
+
+onMounted(loadDevices)
+
+onBeforeUnmount(() => {
+  if (ws && ws.readyState === WebSocket.OPEN) {
+    try { ws.send(JSON.stringify({ type: 'close' })) } catch { /* ignore */ }
+  }
+  cleanupWs()
+  if (resizeHandler) window.removeEventListener('resize', resizeHandler)
+  if (term) { try { term.dispose() } catch { /* ignore */ } }
+  term = null
+})
+</script>
+
+<style scoped>
+.exec-page { overflow: auto; }
+.policy-alert { margin-bottom: 12px; }
+.device-bar {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  flex-wrap: wrap;
+  margin-bottom: 12px;
+}
+.bar-item { display: flex; align-items: center; gap: 8px; }
+.bar-label { font-size: 13px; color: #4b5563; font-weight: 500; }
+.bar-info { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; font-size: 12px; flex: 1; min-width: 220px; }
+.bar-role { flex-shrink: 0; }
+.dev-opt { display: flex; align-items: center; gap: 8px; font-size: 12.5px; }
+.exec-main { min-height: 520px; }
+.cmd-row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.cmd-input { flex: 1; min-width: 300px; }
+.quick-cmds { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; margin: 9px 0 4px; font-size: 12px; }
+.quick-tag { cursor: pointer; user-select: none; }
+.output-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin: 10px 0 6px;
+  font-size: 12px;
+}
+.oh-left, .oh-right { display: flex; align-items: center; gap: 7px; flex-wrap: wrap; }
+.output-box {
+  margin: 0;
+  background: #0b1220;
+  color: #dbeafe;
+  border-radius: 8px;
+  padding: 12px 14px;
+  height: 360px;
+  overflow: auto;
+  font-size: 12.5px;
+  line-height: 1.6;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+.term-toolbar {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+  margin-bottom: 8px;
+}
+.tt-left { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; font-size: 12px; }
+.tt-right { display: flex; align-items: center; gap: 8px; }
+.status-dot { width: 9px; height: 9px; border-radius: 50%; background: #9ca3af; display: inline-block; }
+.status-dot.online { background: #22c55e; box-shadow: 0 0 0 3px rgba(34, 197, 94, .18); }
+.status-dot.connecting { background: #f59e0b; }
+.term-wrap {
+  position: relative;
+  background: #0b1220;
+  border-radius: 8px;
+  padding: 8px;
+  height: 430px;
+  overflow: hidden;
+  border: 1px solid #1e293b;
+}
+.term-el { width: 100%; height: 100%; }
+.term-placeholder {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  color: #cbd5e1;
+  font-size: 13px;
+  background: rgba(11, 18, 32, .92);
+  text-align: center;
+  padding: 20px;
+}
+.term-placeholder code {
+  background: #1e293b;
+  padding: 1px 5px;
+  border-radius: 4px;
+  color: #93c5fd;
+}
+.term-tip { margin-top: 8px; font-size: 11.5px; }
+.sess-toolbar {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+  margin-bottom: 8px;
+  font-size: 12px;
+}
+html.dark .bar-label { color: #cbd5e1; }
+html.dark .output-box, html.dark .term-wrap { border: 1px solid #1e293b; }
+</style>

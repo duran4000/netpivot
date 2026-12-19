@@ -1318,6 +1318,154 @@ class OnboardingTests(unittest.TestCase):
 
 
 _REAL_ENV = os.environ.get("NETPIVOT_REAL_SNAPSHOTS", "").strip()
+class DeviceExecTests(unittest.TestCase):
+    def _login_admin(self, c):
+        r = c.post("/api/auth/login", json={"username": "admin", "password": "netpivot"})
+        self.assertEqual(r.status_code, 200, r.text)
+        return {"Authorization": f"Bearer {r.json()['token']}"}
+
+    def _make_user(self, c, ah, role, prefix):
+        import uuid
+        uname = f"{prefix}_{uuid.uuid4().hex[:6]}"
+        created = c.post("/api/auth/users", json={"username": uname, "role": role, "enabled": True}, headers=ah)
+        self.assertEqual(created.status_code, 200, created.text)
+        pwd = created.json()["generated_password"]
+        uid = created.json()["user"]["id"]
+        login = c.post("/api/auth/login", json={"username": uname, "password": pwd})
+        self.assertEqual(login.status_code, 200, login.text)
+        token = login.json()["token"]
+        cfg = c.post("/api/auth/change-password", headers={"Authorization": f"Bearer {token}"},
+                     json={"old_password": pwd, "new_password": "NetPivot@2026!"})
+        self.assertEqual(cfg.status_code, 200, cfg.text)
+        login2 = c.post("/api/auth/login", json={"username": uname, "password": "NetPivot@2026!"})
+        self.assertEqual(login2.status_code, 200, login2.text)
+        return uid, {"Authorization": f"Bearer {login2.json()['token']}"}
+
+    def test_command_policy(self):
+        from netpivot.services import device_exec as de
+        self.assertEqual(de.validate_command("display version", read_only=True), "display version")
+        self.assertEqual(de.validate_command("show version", role="maintainer"), "show version")
+        self.assertEqual(de.validate_command("ping 192.0.2.1", role="maintainer"), "ping 192.0.2.1")
+        self.assertEqual(de.validate_command("system-view", role="admin"), "system-view")
+        for bad in ("reboot", "reset saved-configuration", "save", "write memory", "delete flash:/x",
+                    "undo shutdown", "shutdown", "erase startup-config", "local-user test privilege 15"):
+            with self.assertRaises(de.DeviceExecError, msg=bad):
+                de.validate_command(bad, role="admin")
+        for bad in ("system-view", "interface GigabitEthernet0/0/1", "save", "undo vlan 10", "reboot",
+                    "display version\nreboot", "display version;reboot"):
+            with self.assertRaises(de.DeviceExecError, msg=bad):
+                de.validate_command(bad, role="maintainer")
+        with self.assertRaises(de.DeviceExecError):
+            de.validate_command("   ", role="admin")
+
+    def test_exec_api_permissions_one_shot_and_ws(self):
+        import uuid
+        from unittest.mock import patch
+        from fastapi.testclient import TestClient
+        from netpivot import db
+        from netpivot.app import app
+        from netpivot.services import device_exec as de
+
+        with TestClient(app) as c:
+            ah = self._login_admin(c)
+            uid_m = uuid.uuid4().hex[:6]
+            maint_uid, mh = self._make_user(c, ah, "maintainer", "ut_exec_m")
+            req_uid, rh = self._make_user(c, ah, "requester", "ut_exec_r")
+            cred = c.post("/api/credentials", json={
+                "name": f"ut_exec_cred_{uid_m}", "protocol": "ssh", "username": "netops",
+                "password": "Lab@Pass12345", "description": "单测模拟凭证",
+            }, headers=ah)
+            self.assertEqual(cred.status_code, 200, cred.text)
+            cred_id = cred.json()["id"]
+            dev = c.post("/api/devices", json={
+                "name": "UT-EXEC-SW", "ip": "192.0.2.99", "vendor": "huawei",
+                "credential_id": cred_id, "device_type": "access", "description": "单测设备",
+            }, headers=ah)
+            self.assertEqual(dev.status_code, 200, dev.text)
+            did = dev.json()["id"]
+            fake_dev = {"id": did, "name": "UT-EXEC-SW", "ip": "192.0.2.99", "vendor": "huawei", "network_names": []}
+            fake_conn = object()
+            try:
+                # 权限：网络申请人员无权使用
+                self.assertEqual(c.post("/api/device-exec/run", json={"device_id": did, "command": "display version"},
+                                        headers=rh).status_code, 403)
+                self.assertEqual(c.post("/api/device-exec/session", json={"device_id": did},
+                                        headers=rh).status_code, 403)
+                # 高危命令在连接设备前即被拦截
+                r = c.post("/api/device-exec/run", json={"device_id": did, "command": "reboot"}, headers=ah)
+                self.assertEqual(r.status_code, 400)
+                self.assertIn("禁止", r.json()["detail"])
+                # 单次执行（mock 设备连接）
+                with patch.object(de, "connect_device", return_value=(fake_dev, fake_conn)), \
+                     patch.object(de, "exec_on_connection", return_value="Huawei VRP version 5.160"), \
+                     patch.object(de, "close_connection"):
+                    r = c.post("/api/device-exec/run", json={"device_id": did, "command": "display version"}, headers=ah)
+                    self.assertEqual(r.status_code, 200, r.text)
+                    self.assertIn("VRP version", r.json()["output"])
+                    self.assertFalse(r.json()["read_only"])
+                    # 维护人员：只读命令允许
+                    r = c.post("/api/device-exec/run", json={"device_id": did, "command": "display version"}, headers=mh)
+                    self.assertEqual(r.status_code, 200, r.text)
+                    self.assertTrue(r.json()["read_only"])
+                    # 维护人员：配置/高危命令拒绝
+                    for bad in ("system-view", "save", "undo shutdown"):
+                        r = c.post("/api/device-exec/run", json={"device_id": did, "command": bad}, headers=mh)
+                        self.assertEqual(r.status_code, 400, f"{bad}: {r.text}")
+                    # 交互式终端 WebSocket（mock 设备连接）
+                    with patch.object(de, "connect_device", return_value=(fake_dev, fake_conn)), \
+                         patch.object(de, "exec_on_connection", return_value="VRP version output"), \
+                         patch.object(de, "current_prompt", return_value="<UT-EXEC-SW>"), \
+                         patch.object(de, "close_connection"):
+                        t = c.post("/api/device-exec/session", json={"device_id": did, "read_only": True}, headers=ah)
+                        self.assertEqual(t.status_code, 200, t.text)
+                        ticket = t.json()["ticket"]
+                        with c.websocket_connect(f"/api/device-exec/ws?ticket={ticket}") as ws:
+                            first = ws.receive_json()
+                            self.assertEqual(first["type"], "info")
+                            self.assertEqual(ws.receive_json()["type"], "prompt")
+                            ws.send_json({"type": "command", "command": "display version"})
+                            out_msg = ws.receive_json()
+                            self.assertEqual(out_msg["type"], "output")
+                            self.assertIn("VRP version output", out_msg["data"])
+                            self.assertEqual(ws.receive_json()["prompt"], "<UT-EXEC-SW>")
+                            ws.send_json({"type": "command", "command": "reboot"})
+                            err_msg = ws.receive_json()
+                            self.assertEqual(err_msg["type"], "error")
+                            self.assertIn("禁止", err_msg["message"])
+                            ws.receive_json()  # prompt
+                            ws.send_json({"type": "command", "command": "/exit"})
+                            self.assertEqual(ws.receive_json()["type"], "closed")
+                        # 票据一次性使用
+                        with self.assertRaises(Exception):
+                            with c.websocket_connect(f"/api/device-exec/ws?ticket={ticket}") as ws2:
+                                ws2.receive_json()
+                        # 维护人员票据强制只读
+                        tm = c.post("/api/device-exec/session", json={"device_id": did, "read_only": False}, headers=mh)
+                        self.assertEqual(tm.status_code, 200, tm.text)
+                        self.assertTrue(tm.json()["read_only"])
+                # 会话记录与审计（服务端在 WebSocket 关闭后异步落库，稍等片刻）
+                import time
+                time.sleep(0.4)
+                sessions = c.get("/api/device-exec/sessions", headers=ah).json()
+                self.assertTrue(any(s["device_name"] == "UT-EXEC-SW" for s in sessions))
+                latest = next(s for s in sessions if s["device_name"] == "UT-EXEC-SW")
+                self.assertEqual(latest["command_count"], 1)
+                self.assertEqual(latest["mode"], "readonly")
+                audits = db.query("SELECT action, detail FROM audit_logs WHERE action IN ('执行设备命令','设备命令被拦截','交互式终端会话') ORDER BY id DESC LIMIT 20")
+                self.assertTrue(any(a["action"] == "执行设备命令" for a in audits))
+                self.assertTrue(any(a["action"] == "设备命令被拦截" for a in audits))
+                self.assertTrue(any(a["action"] == "交互式终端会话" for a in audits))
+            finally:
+                db.execute("DELETE FROM device_exec_sessions WHERE device_name = 'UT-EXEC-SW' OR username LIKE 'ut_exec_%'")
+                db.execute("DELETE FROM devices WHERE id = ?", (did,))
+                db.execute("DELETE FROM credentials WHERE id = ?", (cred_id,))
+                for uid in (maint_uid, req_uid):
+                    try:
+                        c.delete(f"/api/auth/users/{uid}", headers=ah)
+                    except Exception:
+                        pass
+
+
 REAL_SNAPSHOTS = Path(_REAL_ENV).expanduser() if _REAL_ENV else None
 
 

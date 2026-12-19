@@ -20,6 +20,7 @@ const routes = [
   { path: '/snapshots', name: 'snapshots', component: () => import('./views/Snapshots.vue'), meta: { title: '快照管理', icon: 'FolderOpened', group: '运维作业', roles: MAINTAINER, usesNetwork: true } },
   { path: '/collect', name: 'collect', component: () => import('./views/Collect.vue'), meta: { title: '采集中心', icon: 'Download', group: '运维作业', roles: ADMIN } },
   { path: '/devices', name: 'devices', component: () => import('./views/Devices.vue'), meta: { title: '网络与设备', icon: 'Setting', group: '运维作业', roles: ADMIN } },
+  { path: '/exec', name: 'exec', component: () => import('./views/DeviceExec.vue'), meta: { title: '命令终端', icon: 'Cpu', group: '运维作业', roles: MAINTAINER } },
   { path: '/requests', name: 'requests', component: () => import('./views/Requests.vue'), meta: { title: '网络申请', icon: 'DocumentAdd', group: '服务与管理', roles: REQUESTER } },
   { path: '/users', name: 'users', component: () => import('./views/Users.vue'), meta: { title: '用户管理', icon: 'UserFilled', group: '服务与管理', roles: ADMIN } },
   { path: '/onboarding', name: 'onboarding', component: () => import('./views/Onboarding.vue'), meta: { title: '新手引导', icon: 'Compass', group: '服务与管理', roles: ADMIN } },

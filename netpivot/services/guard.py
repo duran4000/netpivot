@@ -280,7 +280,7 @@ def apply_headers(response: Any, https: bool = False, path: str = "") -> None:
         h.setdefault("Cross-Site-Opener-Policy", "same-origin")
         h.setdefault("Content-Security-Policy",
                      "default-src 'self'; img-src 'self' data: blob:; style-src 'self' 'unsafe-inline'; "
-                     "script-src 'self'; connect-src 'self'; font-src 'self' data:; frame-src 'self' blob:; "
+                     "script-src 'self'; connect-src 'self' ws: wss:; font-src 'self' data:; frame-src 'self' blob:; "
                      "object-src 'none'; base-uri 'self'; form-action 'self'")
         if https or bool_setting("sec_hsts"):
             h.setdefault("Strict-Transport-Security", "max-age=31536000; includeSubDomains")

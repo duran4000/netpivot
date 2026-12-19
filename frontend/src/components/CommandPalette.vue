@@ -70,7 +70,7 @@ let seq = 0
 
 const MENU_ROUTES = [
   '/dashboard', '/topology', '/ports', '/terminal', '/diagnose', '/ipam', '/analysis',
-  '/alerts', '/changes', '/inventory', '/snapshots', '/collect', '/devices',
+  '/alerts', '/changes', '/inventory', '/snapshots', '/collect', '/devices', '/exec',
   '/requests', '/users', '/onboarding', '/audit', '/system', '/settings',
 ]
 

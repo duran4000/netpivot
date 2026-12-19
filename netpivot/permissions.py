@@ -23,7 +23,8 @@ ROLE_LABELS = {
 ROLE_PERMISSIONS: dict[str, set[str]] = {
     ROLE_ADMIN: {"*"},
     ROLE_MAINTAINER: {
-        "data.view",       # 总览/拓扑/快照查看/资产/终端/分析查询 等只读
+        "data.view",             # 总览/拓扑/快照查看/资产/终端/分析查询 等只读
+        "device.exec.readonly",  # 设备只读查询命令执行 / 只读交互终端
     },
     ROLE_REQUESTER: {
         "request.submit",  # 提交并查看自己的网络申请
@@ -39,6 +40,7 @@ ALL_PERMISSIONS = {
     "users.manage": "用户与注册审批管理",
     "request.submit": "提交网络使用申请",
     "request.review": "审批网络使用申请",
+    "device.exec.readonly": "设备命令执行与交互终端（维护人员仅只读查询；管理员可完整模式）",
 }
 
 
@@ -86,6 +88,9 @@ def required_permission(method: str, path: str) -> str | None:
     # 站内通知：任意登录用户只能访问自己的通知
     if path.startswith("/api/notifications"):
         return None
+    # 设备命令执行与交互终端：维护人员只读、管理员完整（权限细粒度在接口内再次校验）
+    if path.startswith("/api/device-exec"):
+        return "device.exec.readonly"
     # 凭证仅管理员可见
     if path.startswith("/api/credentials"):
         return "data.manage"

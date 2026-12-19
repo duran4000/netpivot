@@ -309,6 +309,27 @@ CREATE TABLE IF NOT EXISTS stp_table (
 );
 
 -- ================= 运维增强：审计 / 告警 / 变更 / 指标 / 布局 / 通知 =================
+CREATE TABLE IF NOT EXISTS device_exec_sessions (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    username TEXT DEFAULT '',
+    role TEXT DEFAULT '',
+    client_ip TEXT DEFAULT '',
+    network_name TEXT DEFAULT '',
+    device_id INTEGER DEFAULT 0,
+    device_name TEXT DEFAULT '',
+    device_ip TEXT DEFAULT '',
+    vendor TEXT DEFAULT '',
+    mode TEXT DEFAULT 'readonly',
+    started_at TEXT DEFAULT (datetime('now', 'localtime')),
+    ended_at TEXT DEFAULT '',
+    duration_ms INTEGER DEFAULT 0,
+    command_count INTEGER DEFAULT 0,
+    status TEXT DEFAULT 'closed',
+    error TEXT DEFAULT '',
+    transcript TEXT DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS idx_exec_sessions_started ON device_exec_sessions(started_at);
+
 CREATE TABLE IF NOT EXISTS audit_logs (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     ts TEXT DEFAULT (datetime('now', 'localtime')),

@@ -30,6 +30,7 @@ NetPivot 是原 **TopoNet** 桌面程序（Python + PySide6）的 Web 化完全�
 | 操作审计 | 登录、改密、用户审批、IPAM 变更、网络申请审批、配置修改、告警处理、系统维护留痕，支持按动作/操作人/日期/关键字检索与 CSV 导出（仅管理员） |
 | 系统维护 | 运行自检（数据库完整性、目录可写、磁盘、任务、集成配置）、数据库备份下载/上传恢复/服务器备份恢复、巡检报告生成与预览/下载、自动巡检与告警通知设置（仅管理员） |
 | 大屏 / 暗色主题 | 全屏 NOC 大屏自动轮播（总览驾驶舱 / 网络拓扑 / 运行态势 / 告警与待办），支持全屏切换；全局暗色主题切换并记忆；Ctrl+K 全局命令面板搜索 IP/MAC/设备/端口/告警/变更并执行快捷动作 |
+| 设备命令终端 | 通过已登记设备的加密凭证 SSH/Telnet 执行单条命令（自动处理分页与交互提示）；WebSSH 交互式终端（xterm.js + WebSocket 行模式），支持维护人员只读查询、管理员只读/完整模式切换、高危命令统一拦截、交互历史、会话全文录制与审计；同一账号并发会话限制与空闲/总时长超时 |
 
 多厂商支持：华为、H3C/HP、思科、中兴、TP-Link、Linux；厂商识别优先基于 `display version` 特征，其次命令组合与提示符。接口解析额外采集华为系接口概览的入/出方向利用率与错包计数，用于端口面板与巡检风险识别。
 
@@ -210,6 +211,20 @@ npm run build
 - **HTTPS（TLS）**：可直接启用内置 TLS：`python -m netpivot --host 0.0.0.0 --port 8800 --ssl-certfile cert.pem --ssl-keyfile key.pem`（或环境变量 `NETPIVOT_SSL_CERT` / `NETPIVOT_SSL_KEY`）；生产环境更推荐前置 Nginx/Caddy 反向代理并设置 `--forwarded-allow-ips 127.0.0.1` 与「受信任反向代理」为本机地址。注意：多地址监听（127.0.0.1 + Tailscale）与 `--reload` 互斥，reload 模式仅监听主地址。
 - **一键公网加固**：安全加固页提供一键开启公网模式并收紧限流阈值，建议同时配置 IP 白名单、Host 白名单与 HTTPS，并在首次上线后立即修改 `admin` 默认密码。
 
+### 设备命令执行与 WebSSH 交互式终端
+
+「运维作业 → 命令终端」提供两种设备交互能力，二者均只允许操作设备台账中的已登记设备（使用设备绑定的加密凭证，未绑定则回退 `default` 凭证；设备锁定或未配置凭证时拒绝执行）：
+
+- **单次命令执行**：选择设备、输入单条命令、设置超时（5–120 秒）后执行，独立连接自动断开；提供按厂商区分的常用查询快捷命令、命令历史、输出复制。
+- **交互式终端（WebSSH）**：基于 xterm.js 的页面终端，通过一次性短线票据（60 秒有效、用后即毁）建立同源 WebSocket 行模式会话；支持回车执行、退格、↑/↓ 命令历史、Ctrl+C 清空输入；持久 netmiko 连接自动处理 `--More--` 分页提示；`/exit` 或断开按钮结束会话。
+- **权限与安全策略**：
+  - 维护人员仅允许只读查询命令（`display/show/ping/tracert/dir/...`），服务端强制校验并强制只读模式；
+  - 管理员可切换「只读模式 / 完整模式」，完整模式可进入配置视图，但所有角色统一禁止 `reboot/reset/reload/shutdown/erase/format/delete/save/write/undo`、本地用户/AAA/SNMP 团体修改等高风险命令，且禁止分号拼接与换行注入；
+  - 被拦截命令与执行失败/成功均写入操作审计（`执行设备命令` / `设备命令被拦截` / `交互式终端会话`）；
+  - 交互会话全文（命令、输出摘要、耗时、状态、来源 IP）录制到数据库 `device_exec_sessions` 表，可在「命令终端 → 会话记录」查看；
+  - 单账号最多 3 个并发交互会话；10 分钟无操作自动断开，单会话最长 1 小时；单命令输出上限 10 万字符；WebSocket 连接同样校验 IP 白名单。
+- **相关接口**：`POST /api/device-exec/run`、`POST /api/device-exec/session`（签发一次性 WS 票据）、`GET /api/device-exec/sessions`、`WS /api/device-exec/ws?ticket=...`。
+
 ## 系统托盘、Watchdog 与开机自启动
 
 推荐使用托盘模式启动（无需手动开控制台，服务崩溃或假死会被自动拉起）：
@@ -279,6 +294,7 @@ pythonw netpivot_tray.py
 - `GET /system/diagnostics`、`GET /system/backup`、`GET /system/backups`、`POST /system/restore`
 - `GET /requests/grid`（申请/审批弹窗用精简 C 段方块状态接口）
 - `GET/PUT /settings/security`、`POST /security/unblock`、`GET /security/events`（公网安全策略、封禁解除与安全事件）
+- `POST /device-exec/run`、`POST /device-exec/session`、`GET /device-exec/sessions`、`WS /device-exec/ws`（设备命令执行、交互式终端票据/会话/录制）
 
 ## 相对原 TopoNet 的主要改进
 
