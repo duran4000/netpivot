@@ -112,7 +112,7 @@
             </div>
           </div>
           <div class="term-tip muted">
-            支持：回车执行、退格删除、↑/↓ 历史命令、Ctrl+C 清空当前输入；命令以行模式发送并自动处理分页提示；输出全文实时显示并录制入库。
+            支持：回车执行、Tab 补全（命令/子命令/接口名）、退格删除、↑/↓ 历史命令、Ctrl+C 清空当前输入；命令以行模式发送并自动处理分页提示；输出全文实时显示并录制入库。
           </div>
         </el-tab-pane>
 
@@ -165,7 +165,7 @@ import {
 import { Terminal } from '@xterm/xterm'
 import { FitAddon } from '@xterm/addon-fit'
 import '@xterm/xterm/css/xterm.css'
-import { get, post } from '../api'
+import { get, post, shortPort } from '../api'
 import { appState, isAdmin as checkAdmin } from '../store'
 
 const isAdmin = computed(() => checkAdmin())
@@ -214,10 +214,29 @@ async function loadDevices() {
       const preferred = devices.value.find((d) => (d.network_names || []).includes(appState.currentNetwork))
       deviceId.value = (preferred || devices.value[0]).id
     }
+    loadInterfaces()
   } catch (e) {
     ElMessage.error(e.message)
   } finally {
     loadingDevices.value = false
+  }
+}
+
+// 拉取当前设备的接口名，用于交互终端 Tab 接口名补全（失败不影响使用）
+const interfaceNames = ref([])
+let interfacesLoadingFor = ''
+async function loadInterfaces() {
+  const dev = currentDevice.value
+  if (!dev || !dev.ip) return
+  const key = `${dev.id}|${dev.ip}`
+  if (interfacesLoadingFor === key && interfaceNames.value.length) return
+  interfacesLoadingFor = key
+  try {
+    const net = (dev.network_names || [])[0] || ''
+    const data = await get(`/api/ops/ports/panel?network=${encodeURIComponent(net)}&device_ip=${encodeURIComponent(dev.ip)}`)
+    interfaceNames.value = (data?.ports || []).map((p) => p.name).filter(Boolean)
+  } catch {
+    interfaceNames.value = []
   }
 }
 
@@ -313,6 +332,9 @@ watch([tab, termEl], async () => {
 })
 
 watch(deviceId, () => {
+  interfaceNames.value = []
+  interfacesLoadingFor = ''
+  loadInterfaces()
   if (!connected.value && !connecting.value) {
     lastResult.value = null
     errorOutput.value = ''
@@ -335,8 +357,177 @@ function redrawLine() {
   if (line) term.write(line)
 }
 
+// ---------- Tab 补全（命令/子命令/接口名，离线补全不依赖设备端回显） ----------
+const HUAWEI_TREE = {
+  display: {
+    children: {
+      version: {},
+      'current-configuration': {},
+      interface: { interfaces: true, children: { brief: {}, description: {} } },
+      ip: { children: { 'routing-table': {}, interface: { interfaces: true, children: { brief: {} } } } },
+      arp: {},
+      'mac-address': {},
+      lldp: { children: { neighbor: { children: { brief: {} } }, 'neighbor-information': { children: { list: {} } } } },
+      stp: { children: { brief: {} } },
+      vlan: { children: { summary: {} } },
+      'eth-trunk': {},
+      'cpu-usage': {},
+      'memory-usage': {},
+      users: {},
+      clock: {},
+      logbuffer: {},
+      device: {},
+      elabel: {},
+      'local-user': {},
+    },
+  },
+  ping: {},
+  tracert: {},
+  dir: {},
+  pwd: {},
+  'screen-length': { children: { '0': { children: { temporary: {} } } } },
+  quit: {},
+  return: {},
+}
+
+const CISCO_TREE = {
+  show: {
+    children: {
+      version: {},
+      ip: { children: { interface: { interfaces: true, children: { brief: {} } }, route: {} } },
+      interfaces: { interfaces: true, children: { status: {}, description: {} } },
+      arp: {},
+      mac: { children: { 'address-table': {} } },
+      lldp: { children: { neighbors: { children: { detail: {} } } } },
+      'spanning-tree': { children: { brief: {} } },
+      vlan: { children: { brief: {} } },
+      'running-config': {},
+      'startup-config': {},
+      logging: {},
+      clock: {},
+      cdp: { children: { neighbors: { children: { detail: {} } } } },
+    },
+  },
+  ping: {},
+  traceroute: {},
+  dir: {},
+  pwd: {},
+  terminal: { children: { length: {}, width: {} } },
+  quit: {},
+  exit: {},
+}
+
+const LINUX_TREE = {
+  uname: { children: { '-a': {} } },
+  hostname: {},
+  ip: { children: { addr: { children: { show: {} } }, route: { children: { show: {} } } } },
+  cat: {},
+  ls: {},
+  pwd: {},
+  ifconfig: {},
+  netstat: {},
+  whoami: {},
+  uptime: {},
+  df: {},
+  free: {},
+}
+
+function completionRoot() {
+  const v = String(currentDevice.value?.vendor || 'huawei').toLowerCase()
+  if (v === 'cisco') return CISCO_TREE
+  if (v === 'linux') return LINUX_TREE
+  return HUAWEI_TREE
+}
+
+function nodeChildren(node) {
+  const out = []
+  if (!node) return out
+  for (const [key, child] of Object.entries(node.children || {})) {
+    out.push({ value: key, node: child, hasChildren: !!(child && child.children && Object.keys(child.children).length) || !!child?.interfaces })
+  }
+  if (node.interfaces) {
+    for (const name of interfaceNames.value) {
+      out.push({ value: name, alias: shortPort(name).toLowerCase(), node: {}, hasChildren: false, isInterface: true })
+    }
+  }
+  return out
+}
+
+function resolvePath(tokens) {
+  let node = { children: completionRoot() }
+  for (const tok of tokens) {
+    const low = tok.toLowerCase()
+    const cands = nodeChildren(node)
+    let hit = cands.find((c) => c.value.toLowerCase() === low)
+    if (!hit) {
+      const pref = cands.filter((c) => c.value.toLowerCase().startsWith(low) || (c.alias && c.alias.startsWith(low)))
+      if (pref.length === 1) hit = pref[0]
+    }
+    if (!hit) return null
+    node = hit.node || {}
+  }
+  return node
+}
+
+function commonPrefix(list) {
+  if (!list.length) return ''
+  let p = list[0]
+  for (const s of list.slice(1)) {
+    while (p && !s.startsWith(p)) p = p.slice(0, -1)
+  }
+  return p
+}
+
+function handleTab() {
+  if (!term || !connected.value || busy) return
+  const trailing = /\s$/.test(line)
+  const trimmed = line.trim()
+  if (!trimmed && !trailing) {
+    // 空行按 Tab：列出顶层可用命令
+    const top = nodeChildren({ children: completionRoot() })
+    term.write('\r\n' + top.map((c) => c.value).join('   ') + '\r\n')
+    writePrompt()
+    return
+  }
+  const tokens = trimmed ? trimmed.split(/\s+/) : []
+  if (trailing) tokens.push('')
+  const partial = tokens[tokens.length - 1] || ''
+  const parentTokens = tokens.slice(0, -1)
+  const node = resolvePath(parentTokens)
+  if (!node) return
+  const low = partial.toLowerCase()
+  const cands = nodeChildren(node).filter(
+    (c) => c.value.toLowerCase().startsWith(low) || (c.alias && c.alias.startsWith(low)),
+  )
+  if (!cands.length) return
+  if (cands.length === 1) {
+    const c = cands[0]
+    const completed = c.value + (c.hasChildren ? ' ' : '')
+    line = line.slice(0, line.length - partial.length) + completed
+    redrawLine()
+    return
+  }
+  // 多候选：先补全公共前缀，公共前缀无法推进时列出候选
+  const values = cands.map((c) => c.value)
+  const common = commonPrefix(values)
+  if (common.length > partial.length) {
+    line = line.slice(0, line.length - partial.length) + common
+    redrawLine()
+    return
+  }
+  term.write('\r\n')
+  term.write(values.join('   '))
+  term.write('\r\n')
+  writePrompt()
+  term.write(line)
+}
+
 function handleTermData(data) {
   if (!connected.value || !ws || busy) return
+  if (data === '\t') {
+    handleTab()
+    return
+  }
   if (data === '\r') {
     const cmd = line.trim()
     term.write('\r\n')
@@ -401,6 +592,7 @@ async function connectTerminal() {
   statusText.value = '连接中…'
   await nextTick()
   ensureTerminal()
+  loadInterfaces()
   try { fitAddon.fit() } catch { /* ignore */ }
   term.reset()
   term.focus()
@@ -506,6 +698,7 @@ async function loadSessions() {
 function onTabChange(name) {
   if (name === 'sessions') loadSessions()
   if (name === 'interactive') {
+    loadInterfaces()
     nextTick(() => {
       ensureTerminal()
       setTimeout(() => { try { fitAddon.fit(); if (!connected.value) term.focus() } catch { /* ignore */ } }, 60)
