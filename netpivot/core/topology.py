@@ -181,7 +181,28 @@ def build_graph(network: str) -> dict[str, Any]:
             "dst_port": r.get("remote_interface") or "",
         })
 
-    # 3) 合并双向记录
+    # 3) 合并同一链路的重复记录（LLDP 简表与详表端口缩写不同，如 XGE0/0/1 与 XGigabitEthernet0/0/1）
+    def _prefer_port(x: str, y: str) -> str:
+        return x if len(x or "") >= len(y or "") else (y or "")
+
+    deduped: list[dict[str, Any]] = []
+    seen_directed: dict[tuple[str, str, str, str], int] = {}
+    for rec in directed:
+        key = (
+            rec["src"], rec["dst"],
+            normalize_interface(rec["src_port"]), normalize_interface(rec["dst_port"]),
+        )
+        if key not in seen_directed:
+            seen_directed[key] = len(deduped)
+            deduped.append(rec)
+        else:
+            # 重复记录保留更完整的端口名用于展示
+            prev = deduped[seen_directed[key]]
+            prev["src_port"] = _prefer_port(prev["src_port"], rec["src_port"])
+            prev["dst_port"] = _prefer_port(prev["dst_port"], rec["dst_port"])
+    directed = deduped
+
+    # 4) 合并双向记录
     edges: list[dict[str, Any]] = []
     used = [False] * len(directed)
     for i, a in enumerate(directed):
@@ -205,12 +226,13 @@ def build_graph(network: str) -> dict[str, Any]:
                 )
                 if same_ports:
                     link["mutual"] = True
-                    link["targetPort"] = b["src_port"] or a["dst_port"]
+                    link["sourcePort"] = _prefer_port(a["src_port"], b["dst_port"])
+                    link["targetPort"] = _prefer_port(a["dst_port"], b["src_port"])
                     used[j] = True
                     break
         edges.append(link)
 
-    # 4) 并行链路统计
+    # 5) 并行链路统计
     pair_count: dict[tuple[str, str], int] = defaultdict(int)
     for e in edges:
         key = tuple(sorted((e["source"], e["target"])))
@@ -224,7 +246,7 @@ def build_graph(network: str) -> dict[str, Any]:
         e["parallelCount"] = pair_count[key]
         e["aggregated"] = pair_count[key] > 1
 
-    # 5) 统计节点度数
+    # 6) 统计节点度数
     for n in nodes.values():
         n["degree"] = 0
         n["displayPort"] = ""

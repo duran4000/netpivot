@@ -5,7 +5,13 @@ import re
 from typing import Any
 
 from . import vendor as V
-from .normalizer import is_valid_ipv4, look_like_interface, normalize_mac
+from .normalizer import (
+    is_valid_ipv4,
+    look_like_interface,
+    normalize_device_name,
+    normalize_interface,
+    normalize_mac,
+)
 
 _ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
 _PAGER_RE = re.compile(r"^\s*(?:-{2,}\s*More\s*-{2,}|--More--|Press any key(?: to continue.*?)?|\x08+)\s*$", re.I)
@@ -311,14 +317,25 @@ def parse_lldp_brief(text: str) -> list[dict[str, Any]]:
 
 
 def merge_lldp(verbose: list[dict], brief: list[dict]) -> list[dict]:
-    """详细优先，简表仅补充详细未覆盖的本地接口。"""
-    covered = {r["local_interface"].lower() for r in verbose if r.get("local_interface")}
+    """详细优先，简表仅补充详细未覆盖的本地接口。
+
+    比较时对接口名做归一化，避免简表中的缩写端口（如 XGE0/0/1）被误判为
+    与详表中的长名端口（XGigabitEthernet0/0/1）不同而重复入库。
+    """
+    def _key(r: dict) -> tuple[str, str, str]:
+        return (
+            normalize_interface(r.get("local_interface") or ""),
+            normalize_device_name(r.get("remote_device_name") or ""),
+            normalize_interface(r.get("remote_interface") or ""),
+        )
+
+    covered = {_key(r)[0] for r in verbose if r.get("local_interface")}
     out = list(verbose)
-    seen = {(r["local_interface"].lower(), r["remote_device_name"].lower(), r["remote_interface"].lower()) for r in verbose}
+    seen = {_key(r) for r in verbose}
     for r in brief:
-        if r["local_interface"].lower() in covered:
+        key = _key(r)
+        if key[0] in covered:
             continue
-        key = (r["local_interface"].lower(), r["remote_device_name"].lower(), r["remote_interface"].lower())
         if key in seen:
             continue
         seen.add(key)

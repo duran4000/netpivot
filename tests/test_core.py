@@ -189,6 +189,22 @@ class ParserTests(unittest.TestCase):
         self.assertEqual(len(r["stp"]), 2)
         self.assertEqual(r["stp"][1]["state"], "DISCARDING")
 
+    def test_merge_lldp_dedup_abbreviated_ports(self):
+        verbose = [{
+            "local_interface": "XGigabitEthernet0/0/1", "remote_device_name": "TL-SW-1",
+            "remote_interface": "GE1/0/28", "remote_ip": "10.0.0.2",
+        }]
+        brief = [
+            {"local_interface": "XGE0/0/1", "remote_device_name": "TL-SW-1",
+             "remote_interface": "GE1/0/28", "remote_ip": ""},
+            {"local_interface": "XGE0/0/2", "remote_device_name": "TL-SW-2",
+             "remote_interface": "GE1/0/28", "remote_ip": ""},
+        ]
+        merged = parser.merge_lldp(verbose, brief)
+        # 简表中与详表缩写相同的接口应被去重，其余接口正常补充
+        self.assertEqual([r["local_interface"] for r in merged],
+                         ["XGigabitEthernet0/0/1", "XGE0/0/2"])
+
     def test_parse_cisco(self):
         r = parser.parse_snapshot_text(CISCO_SAMPLE, "10.0.0.1", "TEST")
         self.assertEqual(r["asset"]["hostname"], "Router")
@@ -239,6 +255,43 @@ class TopologyAndAnalysisTests(unittest.TestCase):
         ports = {e["sourcePort"], e["targetPort"]}
         self.assertIn("GigabitEthernet0/0/1", ports)
         self.assertIn("Ethernet0/0/48", ports)
+
+    def test_build_graph_dedups_abbreviated_duplicate_links(self):
+        net = "T_DUP"
+        try:
+            with db.session() as conn:
+                for table in ("device_assets", "lldp_neighbors"):
+                    conn.execute(f"DELETE FROM {table} WHERE network_name = ?", (net,))
+                conn.execute("""INSERT INTO device_assets(network_name, device_ip, hostname, vendor, model)
+                                VALUES (?,'10.9.0.1','SW-A','Huawei','S5335')""", (net,))
+                conn.execute("""INSERT INTO device_assets(network_name, device_ip, hostname, vendor, model)
+                                VALUES (?,'10.9.0.2','SW-B','Huawei','S5335')""", (net,))
+                # 同一物理链路在详表与简表中各出现一次，端口分别为长名与缩写
+                for local, remote in (
+                    ("XGigabitEthernet0/0/2", "GigabitEthernet0/0/4"),
+                    ("XGE0/0/2", "GE0/0/4"),
+                ):
+                    conn.execute("""INSERT INTO lldp_neighbors(network_name, device_ip, local_interface,
+                                    remote_device_name, remote_interface, remote_ip)
+                                    VALUES (?,'10.9.0.1',?,'SW-B',?,'10.9.0.2')""", (net, local, remote))
+                for local, remote in (
+                    ("GigabitEthernet0/0/4", "XGigabitEthernet0/0/2"),
+                    ("GE0/0/4", "XGE0/0/2"),
+                ):
+                    conn.execute("""INSERT INTO lldp_neighbors(network_name, device_ip, local_interface,
+                                    remote_device_name, remote_interface, remote_ip)
+                                    VALUES (?,'10.9.0.2',?,'SW-A',?,'10.9.0.1')""", (net, local, remote))
+            g = topology.build_graph(net)
+            self.assertEqual(g["stats"]["edges"], 1)
+            self.assertEqual(g["stats"]["aggregatedPairs"], 0)
+            e = g["edges"][0]
+            self.assertTrue(e["mutual"])
+            self.assertEqual(e["sourcePort"], "XGigabitEthernet0/0/2")
+            self.assertEqual(e["targetPort"], "GigabitEthernet0/0/4")
+        finally:
+            with db.session() as conn:
+                for table in ("device_assets", "lldp_neighbors"):
+                    conn.execute(f"DELETE FROM {table} WHERE network_name = ?", (net,))
 
     def test_mermaid_and_graphml(self):
         g = topology.build_graph("T")
