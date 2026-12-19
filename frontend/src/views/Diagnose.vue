@@ -122,8 +122,8 @@
               <el-descriptions-item label="接入设备">{{ result.terminal.switch_name }}（{{ result.terminal.switch_ip }}）</el-descriptions-item>
               <el-descriptions-item label="接入端口"><span class="mono">{{ result.terminal.interface || '-' }}</span></el-descriptions-item>
               <el-descriptions-item label="判定">
-                <el-tag size="small" :type="result.terminal.is_edge ? 'success' : 'warning'">
-                  {{ result.terminal.is_edge ? '末端接入端口' : result.terminal.type === 'L3_Gateway' ? '三层网关' : '上联/互联端口' }}
+                <el-tag size="small" :type="result.terminal.edge_kind === 'access' ? 'success' : 'warning'">
+                  {{ result.terminal.edge_kind === 'unmanaged' ? '对端未纳管设备' : result.terminal.is_edge ? '末端接入端口' : result.terminal.type === 'L3_Gateway' ? '三层网关' : '上联/互联端口' }}
                 </el-tag>
               </el-descriptions-item>
               <el-descriptions-item label="VLAN / 模式">{{ result.terminal.vlan || '-' }} · {{ result.terminal.port_mode || '-' }}</el-descriptions-item>

@@ -389,8 +389,8 @@
         <div class="detail-sub">接入定位与快捷操作</div>
         <div v-if="detail.terminal" class="detail-terminal">
           <div class="dt-line">
-            <el-tag size="small" :type="detail.terminal.is_edge ? 'success' : 'warning'">
-              {{ detail.terminal.is_edge ? '末端接入端口' : detail.terminal.type === 'L3_Gateway' ? '三层网关' : '上联/互联端口' }}
+            <el-tag size="small" :type="detail.terminal.edge_kind === 'access' ? 'success' : 'warning'">
+              {{ detail.terminal.edge_kind === 'unmanaged' ? '对端未纳管设备' : detail.terminal.is_edge ? '末端接入端口' : detail.terminal.type === 'L3_Gateway' ? '三层网关' : '上联/互联端口' }}
             </el-tag>
             <span><b>{{ detail.terminal.switch_name }}</b>（<span class="mono">{{ detail.terminal.switch_ip }}</span>）</span>
             <span class="mono">{{ detail.terminal.interface || '-' }}</span>

@@ -511,6 +511,13 @@ def init_db() -> None:
                     pass
         # 旧角色 user 统一迁移为 maintainer（维护人员）
         conn.execute("UPDATE users SET role = 'maintainer' WHERE role = 'user'")
+        # 历史数据修复：旧解析器把 10GE/100GE 等接口名误写入 ARP 的 vpn_instance，回填到 interface
+        conn.execute(
+            "UPDATE arp_table SET interface = vpn_instance, vpn_instance = '' "
+            "WHERE (interface IS NULL OR interface = '') AND ("
+            "vpn_instance GLOB '[0-9]GE*' OR vpn_instance GLOB '[0-9][0-9]GE*' "
+            "OR vpn_instance GLOB '[0-9][0-9][0-9]GE*')"
+        )
         # 初始化默认设置
         for k, v in config.SETTINGS_DEFAULTS.items():
             conn.execute("INSERT OR IGNORE INTO settings(key, value) VALUES (?, ?)", (k, v))

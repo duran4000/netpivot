@@ -8,7 +8,7 @@ from typing import Any
 
 from .. import db
 from .normalizer import (
-    in_subnet, normalize_device_name, normalize_interface, normalize_mac,
+    in_subnet, look_like_interface, normalize_device_name, normalize_interface, normalize_mac,
 )
 from . import topology as topo
 
@@ -71,23 +71,12 @@ def known_ips(network: str | None = None) -> list[str]:
 
 
 # ============ 终端追踪 ============
-_PORT_PREFIXES = [
-    ("hundredgigabitethernet", "hge"), ("hundredgige", "hge"), ("100ge", "hge"),
-    ("ten-gigabitethernet", "xge"), ("xgigabitethernet", "xge"), ("tengigabitethernet", "xge"), ("10ge", "xge"),
-    ("fortygigabitethernet", "fge"), ("fortygige", "fge"), ("40ge", "fge"),
-    ("twentyfivegige", "25ge"), ("twenty-fivegige", "25ge"), ("25ge", "25ge"),
-    ("gigabitethernet", "ge"), ("fastethernet", "fe"), ("ethernet", "eth"),
-    ("eth-trunk", "eth-trunk"), ("port-channel", "po"), ("bridge-aggregation", "bagg"),
-]
 _AGG_PORT_RE = re.compile(r"^(eth-trunk|port-channel|bridge-aggregation|ae|po)\d+", re.I)
 
 
 def _canon_port(name: str) -> str:
-    s = re.sub(r"\s+", "", (name or "").strip().lower())
-    for full, abbr in sorted(_PORT_PREFIXES, key=lambda x: -len(x[0])):
-        if s.startswith(full):
-            return abbr + s[len(full):]
-    return s
+    """接口名归一化：统一委托 normalizer，保证与拓扑/端口面板的口径一致。"""
+    return normalize_interface(name or "")
 
 
 def find_terminal(query: str, network: str | None = None) -> list[dict[str, Any]]:
@@ -114,11 +103,57 @@ def find_terminal(query: str, network: str | None = None) -> list[dict[str, Any]
         lldp_rows = db.query("SELECT * FROM lldp_neighbors")
         iface_rows = db.query("SELECT * FROM interface_table")
 
-    uplink_ports: set[tuple[str, str, str]] = set()
+    # 纳管设备主机名索引：判断 LLDP 对端是否为已纳管设备
+    host_index: dict[str, set[str]] = defaultdict(set)
+    net_host_index: dict[tuple[str, str], str] = {}
+    for ip_k, a in assets.items():
+        net_k = a.get("network_name", "") or ""
+        hn = normalize_device_name(a.get("hostname") or "")
+        if hn:
+            host_index[hn].add(ip_k)
+            net_host_index[(net_k, hn)] = ip_k
+
+    # LLDP 邻居映射：本地端口 -> 对端信息（含是否纳管），同端口多条记录合并取更完整信息
+    lldp_map: dict[tuple[str, str, str], dict[str, Any]] = {}
     for r in lldp_rows:
-        loc = (r.get("local_interface") or "").strip()
-        if loc and loc != "-":
-            uplink_ports.add((r.get("network_name", ""), r["device_ip"], _canon_port(loc)))
+        loc = _canon_port(r.get("local_interface") or "")
+        if not loc or loc == "-":
+            continue
+        net_r = r.get("network_name", "") or ""
+        sw_ip_r = r["device_ip"]
+        rname = (r.get("remote_device_name") or "").strip()
+        rip = (r.get("remote_ip") or "").strip()
+        ndev_ip = ""
+        if rip and rip in assets and rip != sw_ip_r:
+            ndev_ip = rip
+        elif rname:
+            hn = normalize_device_name(rname)
+            cand = net_host_index.get((net_r, hn), "")
+            if not cand:
+                ips = host_index.get(hn, set()) - {sw_ip_r}
+                cand = sorted(ips)[0] if ips else ""
+            if cand and cand != sw_ip_r:
+                ndev_ip = cand
+        info = {
+            "device": rname or rip or "-", "ip": rip,
+            "interface": r.get("remote_interface") or "",
+            "managed": bool(ndev_ip), "managed_ip": ndev_ip,
+        }
+        key = (net_r, sw_ip_r, loc)
+        prev = lldp_map.get(key)
+        if prev is None:
+            lldp_map[key] = info
+        else:
+            if len(info["device"]) > len(prev.get("device") or ""):
+                prev["device"] = info["device"]
+            if not prev.get("ip") and info.get("ip"):
+                prev["ip"] = info["ip"]
+            if len(info["interface"]) > len(prev.get("interface") or ""):
+                prev["interface"] = info["interface"]
+            if not prev.get("managed") and info.get("managed"):
+                prev["managed"] = True
+                prev["managed_ip"] = ndev_ip
+
     iface_map: dict[tuple[str, str, str], dict[str, Any]] = {}
     for r in iface_rows:
         iface_map[(r.get("network_name", ""), r["device_ip"], _canon_port(r.get("name") or ""))] = r
@@ -160,14 +195,35 @@ def find_terminal(query: str, network: str | None = None) -> list[dict[str, Any]
                 g["vlans"].append(v)
         return list(grouped.values())
 
+    def _arp_interface(arp: dict[str, Any]) -> str:
+        """ARP 接口名；兼容旧版解析把 10GE 接口误写入 vpn_instance 的历史数据。"""
+        iface = (arp.get("interface") or "").strip()
+        if not iface:
+            legacy = (arp.get("vpn_instance") or "").strip()
+            if legacy and look_like_interface(legacy):
+                iface = legacy
+        return iface
+
     def add_l2(hit: dict[str, Any], target_ip: str, target_mac: str, gw_ip: str, gw_name: str,
-               arp_vlan: str, net_hint: str) -> None:
+               arp_vlan: str, net_hint: str, arp_iface: str = "") -> None:
         sw_ip = hit["device_ip"]
         sw_asset = assets.get(sw_ip, {})
         net = sw_asset.get("network_name") or net_hint or ""
         iface = hit["interface"]
         canon = _canon_port(iface)
-        is_uplink = (net, sw_ip, canon) in uplink_ports or bool(_AGG_PORT_RE.match(iface))
+        neighbor = lldp_map.get((net, sw_ip, canon))
+        is_agg = bool(_AGG_PORT_RE.match(iface))
+        nb_managed = bool(neighbor and neighbor.get("managed"))
+        is_uplink = is_agg or nb_managed
+        # edge_kind: access=无 LLDP 邻居的非聚合口；unmanaged=对端是未纳管设备（纳管范围内最接近终端）；
+        #            uplink=与纳管设备互联或聚合口
+        if is_uplink:
+            edge_kind = "uplink"
+        elif neighbor:
+            edge_kind = "unmanaged"
+        else:
+            edge_kind = "access"
+        is_edge = edge_kind in ("access", "unmanaged")
         info = iface_map.get((net, sw_ip, canon), {})
         vlans = hit["vlans"]
         av = (arp_vlan or "").strip()
@@ -178,8 +234,19 @@ def find_terminal(query: str, network: str | None = None) -> list[dict[str, Any]
         else:
             vlan = av
         extra_parts: list[str] = []
-        if is_uplink:
-            extra_parts.append("存在 LLDP 邻居或为聚合口，判断为上联/互联端口")
+        if edge_kind == "unmanaged" and neighbor:
+            extra_parts.append(
+                f"端口对端为未纳管设备 {neighbor.get('device')}"
+                + (f" {neighbor.get('interface')}" if neighbor.get("interface") else "")
+                + "，终端可能位于该设备之后"
+            )
+        elif is_uplink:
+            if nb_managed and neighbor:
+                extra_parts.append(
+                    f"与纳管设备 {neighbor.get('device')}（{neighbor.get('managed_ip') or neighbor.get('ip') or '-'}）互联，判断为上联/互联端口"
+                )
+            else:
+                extra_parts.append("存在 LLDP 邻居或为聚合口，判断为上联/互联端口")
         if hit["types"]:
             extra_parts.append("MAC 类型: " + "/".join(sorted(hit["types"])))
         if info.get("description"):
@@ -191,7 +258,14 @@ def find_terminal(query: str, network: str | None = None) -> list[dict[str, Any]
             "switch_ip": sw_ip, "switch_name": sw_asset.get("hostname") or sw_ip,
             "interface": iface, "vlan": vlan, "last_seen": sw_asset.get("updated_at", ""),
             "type": "L2_Access",
-            "is_edge": not is_uplink, "is_uplink": is_uplink,
+            "edge_kind": edge_kind,
+            "is_edge": is_edge, "is_uplink": is_uplink,
+            "gateway_port_match": bool(gw_ip and sw_ip == gw_ip and arp_iface and canon == _canon_port(arp_iface)),
+            "mac_types": sorted(hit["types"]),
+            "neighbor_device": (neighbor or {}).get("device", ""),
+            "neighbor_interface": (neighbor or {}).get("interface", ""),
+            "neighbor_ip": (neighbor or {}).get("ip", ""),
+            "neighbor_managed": nb_managed,
             "gateway_ip": gw_ip, "gateway_name": gw_name,
             "port_desc": str(info.get("description") or ""),
             "port_status": " / ".join(x for x in (info.get("phy_status"), info.get("proto_status")) if x),
@@ -207,16 +281,21 @@ def find_terminal(query: str, network: str | None = None) -> list[dict[str, Any]
         gw_asset = assets.get(gw_ip, {})
         gw_name = gw_asset.get("hostname") or gw_ip
         gw_net = gw_asset.get("network_name", network or "")
+        arp_iface = _arp_interface(arp)
         hits = mac_hits(mac)
         for h in hits:
-            add_l2(h, ip, arp["mac_address"], gw_ip, gw_name, arp.get("vlan", ""), gw_net)
+            add_l2(h, ip, arp["mac_address"], gw_ip, gw_name, arp.get("vlan", ""), gw_net, arp_iface)
         if not hits:
             add_result({
                 "network": gw_net, "target_ip": ip, "target_mac": arp["mac_address"],
                 "switch_ip": gw_ip, "switch_name": gw_name,
-                "interface": arp["interface"], "vlan": arp.get("vlan", ""),
+                "interface": arp_iface, "vlan": arp.get("vlan", ""),
                 "last_seen": gw_asset.get("updated_at", ""),
-                "type": "L3_Gateway", "is_edge": False, "is_uplink": False,
+                "type": "L3_Gateway", "edge_kind": "gateway",
+                "is_edge": False, "is_uplink": False,
+                "gateway_port_match": bool(arp_iface),
+                "mac_types": [],
+                "neighbor_device": "", "neighbor_interface": "", "neighbor_ip": "", "neighbor_managed": False,
                 "gateway_ip": gw_ip, "gateway_name": gw_name,
                 "port_desc": "", "port_status": "", "port_speed": "", "port_mode": "",
                 "extra": f"ARP 类型: {arp.get('type','')}",
@@ -226,12 +305,17 @@ def find_terminal(query: str, network: str | None = None) -> list[dict[str, Any]
         for h in mac_hits(qmac):
             add_l2(h, "", q, "", "", "", network or "")
 
-    def _rank(r: dict[str, Any]) -> int:
-        if r["type"] == "L2_Access":
-            return 0 if r.get("is_edge") else 1
-        return 2
+    def _rank(r: dict[str, Any]) -> tuple:
+        if r["type"] == "L3_Gateway":
+            return (4, 1, 1, r.get("network", ""), r.get("switch_name", ""), r.get("interface", ""))
+        kind = r.get("edge_kind") or ("uplink" if r.get("is_uplink") else "access")
+        base = {"access": 0, "unmanaged": 1, "uplink": 2}.get(kind, 3)
+        # 同级别下优先：网关 ARP 接口一致的命中端口 > 动态 MAC 学习 > 其余
+        gw_match = 0 if r.get("gateway_port_match") else 1
+        dynamic = 0 if any(str(t).lower() == "dynamic" for t in (r.get("mac_types") or [])) else 1
+        return (base, gw_match, dynamic, r.get("network", ""), r.get("switch_name", ""), r.get("interface", ""))
 
-    results.sort(key=lambda r: (_rank(r), r.get("network", ""), r.get("switch_name", ""), r.get("interface", "")))
+    results.sort(key=_rank)
     return results
 
 

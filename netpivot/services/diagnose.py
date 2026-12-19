@@ -333,18 +333,39 @@ def diagnose(q: str, network: str = "") -> dict[str, Any]:
     chosen = next((r for r in results if r.get("is_edge")), results[0] if results else None)
     path_info = None
     if chosen:
-        judgement = "末端接入端口" if chosen.get("is_edge") else ("上联/互联端口" if chosen.get("type") == "L2_Access" else "三层网关")
-        st = "ok" if chosen.get("is_edge") else "warn"
+        kind = chosen.get("edge_kind") or (
+            "access" if chosen.get("is_edge") else ("gateway" if chosen.get("type") == "L3_Gateway" else "uplink"))
+        if kind == "access":
+            judgement = "末端接入端口"
+        elif kind == "unmanaged":
+            nb_txt = f"{chosen.get('neighbor_device') or '-'}" + (
+                f" {chosen.get('neighbor_interface')}" if chosen.get("neighbor_interface") else "")
+            judgement = f"下联未纳管设备（对端 {nb_txt}）"
+        elif kind == "uplink":
+            judgement = "上联/互联端口"
+        else:
+            judgement = "三层网关"
+        st = "ok" if kind == "access" else ("info" if kind == "unmanaged" else ("ok" if chosen.get("is_edge") else "warn"))
         detail = f"接入设备 {chosen.get('switch_name')}（{chosen.get('switch_ip')}）端口 {chosen.get('interface') or '-'}，判定：{judgement}"
         ev = [f"VLAN：{chosen.get('vlan') or '-'}",
               f"端口描述：{chosen.get('port_desc') or '-'}",
               f"端口状态：{chosen.get('port_status') or '-'}"]
+        if chosen.get("neighbor_device"):
+            ev.append(
+                "LLDP 对端："
+                + f"{chosen.get('neighbor_device')} {chosen.get('neighbor_interface') or ''}".strip()
+                + f"（{'已纳管' if chosen.get('neighbor_managed') else '未纳管'}）"
+            )
         if chosen.get("port_mode"):
             ev.append(f"端口模式：{chosen.get('port_mode')}")
         if chosen.get("port_speed"):
             ev.append(f"速率：{chosen.get('port_speed')}")
-        steps.append(_step("terminal", "接入端口定位", st, detail, ev,
-                           "" if chosen.get("is_edge") else "命中端口为上联/网关端口，建议核对终端 MAC 是否在多个端口学习到或查询其他定位结果"))
+        tips = ""
+        if kind == "unmanaged":
+            tips = "终端位于未纳管设备之后，建议完善该设备纳管或在其上进一步查询下联端口"
+        elif not chosen.get("is_edge"):
+            tips = "命中端口为上联/网关端口，建议核对终端 MAC 是否在多个端口学习到或查询其他定位结果"
+        steps.append(_step("terminal", "接入端口定位", st, detail, ev, tips))
         # 端口详情
         sw_ip = chosen.get("switch_ip") or ""
         iface = chosen.get("interface") or ""
@@ -414,7 +435,9 @@ def diagnose(q: str, network: str = "") -> dict[str, Any]:
     elif l2_hits:
         detail = "仅在一个末端接入端口学习到该 MAC" if edge_hits else "命中端口均为上联/互联端口（MAC 可能属于网络设备或共享设备）"
         steps.append(_step("drift", "MAC 漂移检查", "ok", f"未发现多端口同时学习到的 MAC 漂移：{detail}",
-                           [f"{r.get('switch_name')} {r.get('interface')} ({'接入' if r.get('is_edge') else '上联'})" for r in l2_hits[:5]]))
+                           [f"{r.get('switch_name')} {r.get('interface')} ("
+                            f"{'未纳管对端' if r.get('edge_kind') == 'unmanaged' else ('接入' if r.get('is_edge') else '上联')})"
+                            for r in l2_hits[:5]]))
 
     worst = _worst(steps)
     suggestions = [s["suggestion"] for s in steps if s.get("suggestion")]

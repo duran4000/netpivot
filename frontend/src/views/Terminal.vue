@@ -36,7 +36,7 @@
         </div>
 
         <el-alert v-if="results.length && !hasEdgeResult" type="warning" :closable="false" show-icon style="margin-bottom: 10px"
-          title="未识别到末端接入端口：所有命中端口均存在 LLDP 邻居或属于聚合口（上联/互联端口），或仅定位到三层网关。该目标可能是网络设备 / 共享或虚拟 MAC，或终端位于未纳管的接入设备之后。" />
+          title="未识别到末端接入端口：所有命中端口均为与纳管设备互联的上联/互联端口或聚合口，或仅定位到三层网关。该目标可能是网络设备 / 共享或虚拟 MAC，或终端位于未纳管的接入设备之后。" />
 
         <el-table v-if="results.length" :data="results" size="small" v-loading="loading"
                   :row-class-name="rowClassName" @row-click="selectResult">
@@ -61,7 +61,8 @@
           <el-table-column prop="vlan" label="VLAN" width="70" />
           <el-table-column label="定位判定" width="132">
             <template #default="{ row }">
-              <el-tag v-if="row.type === 'L2_Access' && row.is_edge" size="small" type="success">末端接入端口</el-tag>
+              <el-tag v-if="row.type === 'L2_Access' && row.edge_kind === 'unmanaged'" size="small" type="warning" effect="plain">对端未纳管设备</el-tag>
+              <el-tag v-else-if="row.type === 'L2_Access' && row.is_edge" size="small" type="success">末端接入端口</el-tag>
               <el-tag v-else-if="row.type === 'L2_Access'" size="small" type="warning">上联 / 互联端口</el-tag>
               <el-tag v-else size="small" type="warning">三层网关</el-tag>
             </template>
@@ -89,7 +90,7 @@
             <el-icon><Share /></el-icon>
             接入拓扑定位
             <el-tag v-if="selected?.network" size="small" type="info">{{ selected.network }}</el-tag>
-            <el-tag v-if="selected" size="small" :type="selected.is_edge ? 'success' : 'warning'">{{ judgementLabel(selected) }}</el-tag>
+            <el-tag v-if="selected" size="small" :type="selected.edge_kind === 'access' ? 'success' : 'warning'">{{ judgementLabel(selected) }}</el-tag>
           </div>
           <div class="toolbar-row">
             <el-switch v-model="focusPath" active-text="仅高亮接入路径" />
@@ -117,6 +118,13 @@
               <span class="sum-label">端口信息</span>
               <span class="sum-value">{{ [selected.port_status, selected.port_speed, selected.port_desc].filter(Boolean).join(' · ') }}</span>
             </div>
+            <div class="sum-item" v-if="selected.neighbor_device">
+              <span class="sum-label">LLDP 对端</span>
+              <span class="sum-value">{{ selected.neighbor_device }}<span v-if="selected.neighbor_interface" class="mono"> {{ selected.neighbor_interface }}</span></span>
+              <el-tag size="small" :type="selected.neighbor_managed ? 'success' : 'warning'" effect="plain">
+                {{ selected.neighbor_managed ? '已纳管设备' : '未纳管设备' }}
+              </el-tag>
+            </div>
           </div>
 
           <div class="toolbar-row" style="margin-bottom: 10px">
@@ -125,8 +133,10 @@
           </div>
           <el-alert v-if="selected.type === 'L3_Gateway'" type="warning" :closable="false" show-icon style="margin-bottom: 10px"
             title="仅定位到三层网关的 ARP 接口，未在 MAC 表中找到二层接入端口；下方拓扑已高亮网关设备。" />
+          <el-alert v-else-if="selected.edge_kind === 'unmanaged'" type="info" :closable="false" show-icon style="margin-bottom: 10px"
+            :title="`该端口对端为未纳管设备 ${selected.neighbor_device || '-'}${selected.neighbor_interface ? '（' + selected.neighbor_interface + '）' : ''}：终端位于该设备之后，这是当前纳管范围内最接近终端的端口；其余命中的上联端口为同 VLAN 泛洪学习结果。`" />
           <el-alert v-else-if="!selected.is_edge" type="warning" :closable="false" show-icon style="margin-bottom: 10px"
-            title="该端口存在 LLDP 邻居或属于聚合口，判断为上联 / 互联端口（非终端末端端口）；可点击其他定位结果查看实际接入端口。" />
+            title="该端口为与纳管设备互联的上联 / 互联端口或聚合口（非终端末端端口）；可点击其他定位结果查看实际接入端口。" />
           <el-alert v-else-if="selected.gateway_ip && pathNodeIds.length <= 1" type="info" :closable="false" show-icon style="margin-bottom: 10px"
             :title="`网关设备 ${selected.gateway_name || selected.gateway_ip} 与接入交换机之间未找到 LLDP 拓扑路径，已直接高亮接入端口。`" />
 
@@ -152,7 +162,7 @@
         <div class="tip-item"><b>3</b> 自动判断末端接入端口，并在拓扑图上高亮接入路径</div>
         <div class="muted" style="margin-top: 8px">
           示例：<span class="mono">192.0.2.10</span> 或 <span class="mono">00e0-fc09-bcf9</span>；也可从左侧边栏顶部快速搜索，或在拓扑节点详情中一键跳转。
-          当 MAC 同时出现在上联 / 互联端口时，系统会依据 LLDP 邻居与聚合口自动区分“末端接入端口”。
+          当 MAC 同时出现在多个端口时，系统会依据 LLDP 邻居是否为纳管设备与聚合口，区分“末端接入端口 / 对端未纳管设备 / 上联互联端口”。
         </div>
       </div>
     </div>
@@ -208,9 +218,10 @@ function fmtMac(v) {
 }
 function judgementLabel(row) {
   if (!row) return ''
-  if (row.type === 'L2_Access' && row.is_edge) return '末端接入端口'
-  if (row.type === 'L2_Access') return '上联 / 互联端口'
-  return '三层网关'
+  if (row.type === 'L3_Gateway') return '三层网关'
+  if (row.edge_kind === 'unmanaged') return '对端未纳管设备'
+  if (row.is_edge) return '末端接入端口'
+  return '上联 / 互联端口'
 }
 function rowClassName({ row }) {
   return row === selected.value ? 'selected-row' : ''

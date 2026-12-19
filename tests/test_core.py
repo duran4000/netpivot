@@ -15,7 +15,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from netpivot import db  # noqa: E402
 from netpivot.core import parser, sync, topology, analysis  # noqa: E402
 from netpivot.core import vendor as V  # noqa: E402
-from netpivot.core.normalizer import normalize_interface, normalize_mac, display_port  # noqa: E402
+from netpivot.core.normalizer import normalize_interface, normalize_mac, display_port, look_like_interface  # noqa: E402
 
 
 HUAWEI_SAMPLE = """[SW-CORE]display version
@@ -139,6 +139,9 @@ class NormalizerTests(unittest.TestCase):
         self.assertEqual(normalize_interface("Dia0"), "dialer0")
         self.assertEqual(normalize_interface("Dialer0"), "dialer0")
         self.assertEqual(normalize_interface("Tun135"), "tunnel135")
+        self.assertTrue(look_like_interface("10GE2/0/2"))
+        self.assertTrue(look_like_interface("100GE1/0/1"))
+        self.assertFalse(look_like_interface("S/6"))
 
     def test_mac(self):
         self.assertEqual(normalize_mac("00E0-FC09-BCF9"), "00e0fc09bcf9")
@@ -191,6 +194,15 @@ class ParserTests(unittest.TestCase):
         self.assertEqual(ifaces["GigabitEthernet0/0/2"]["description"], "to-host")
         self.assertEqual(len(r["stp"]), 2)
         self.assertEqual(r["stp"][1]["state"], "DISCARDING")
+
+    def test_parse_arp_numeric_ge_interface(self):
+        rows = parser.parse_arp_huawei("10.29.219.207   2cf0-5d46-540b        S/6             10GE2/0/2\n")
+        self.assertEqual(len(rows), 1)
+        r = rows[0]
+        self.assertEqual(r["interface"], "10GE2/0/2")
+        self.assertEqual(r["vlan"], "6")
+        self.assertEqual(r["type"], "Static")
+        self.assertEqual(r["vpn_instance"], "")
 
     def test_merge_lldp_dedup_abbreviated_ports(self):
         verbose = [{
@@ -339,6 +351,49 @@ class TopologyAndAnalysisTests(unittest.TestCase):
         self.assertEqual(res[0]["gateway_ip"], "10.0.0.1")
         v = analysis.vlan_distribution("T", 25)
         self.assertEqual(v["devices"], ["10.0.0.2"])
+
+    def test_terminal_unmanaged_neighbor_edge_ranking(self):
+        net = "T_UNM"
+        try:
+            with db.session() as conn:
+                for table in ("device_assets", "lldp_neighbors", "arp_table", "mac_table", "interface_table"):
+                    conn.execute(f"DELETE FROM {table} WHERE network_name = ?", (net,))
+                conn.execute("""INSERT INTO device_assets(network_name, device_ip, hostname, vendor, model)
+                                VALUES (?,'10.8.0.1','CORE-SW','Huawei','S5720')""", (net,))
+                conn.execute("""INSERT INTO device_assets(network_name, device_ip, hostname, vendor, model)
+                                VALUES (?,'10.8.0.2','ACCESS-SW','Huawei','S5735')""", (net,))
+                # 核心与接入交换机互联（纳管对端），接入交换机 0/0/8 下联未纳管设备
+                conn.execute("""INSERT INTO lldp_neighbors(network_name, device_ip, local_interface, remote_device_name, remote_interface, remote_ip)
+                                VALUES (?,'10.8.0.1','GigabitEthernet0/0/1','ACCESS-SW','GigabitEthernet0/0/24','10.8.0.2')""", (net,))
+                conn.execute("""INSERT INTO lldp_neighbors(network_name, device_ip, local_interface, remote_device_name, remote_interface, remote_ip)
+                                VALUES (?,'10.8.0.2','GigabitEthernet0/0/24','CORE-SW','GigabitEthernet0/0/1','10.8.0.1')""", (net,))
+                conn.execute("""INSERT INTO lldp_neighbors(network_name, device_ip, local_interface, remote_device_name, remote_interface, remote_ip)
+                                VALUES (?,'10.8.0.2','GigabitEthernet0/0/8','UNMANAGED-SWITCH','GE0/0/1','')""", (net,))
+                conn.execute("""INSERT INTO arp_table(network_name, device_ip, ip_address, mac_address, vlan, interface, type)
+                                VALUES (?,'10.8.0.1','10.8.0.50','2cf0-5d46-540b','6','GigabitEthernet0/0/1','Static')""", (net,))
+                conn.execute("""INSERT INTO mac_table(network_name, device_ip, mac_address, vlan, interface, type)
+                                VALUES (?,'10.8.0.1','2cf0-5d46-540b','6','GigabitEthernet0/0/1','dynamic')""", (net,))
+                conn.execute("""INSERT INTO mac_table(network_name, device_ip, mac_address, vlan, interface, type)
+                                VALUES (?,'10.8.0.2','2cf0-5d46-540b','6','GigabitEthernet0/0/8','dynamic')""", (net,))
+            res = analysis.find_terminal("10.8.0.50", net)
+            self.assertEqual(len(res), 2)
+            top = res[0]
+            # 下联未纳管设备的端口应排在上联端口之前，并标记为对端未纳管
+            self.assertEqual(top["switch_name"], "ACCESS-SW")
+            self.assertEqual(top["edge_kind"], "unmanaged")
+            self.assertTrue(top["is_edge"])
+            self.assertEqual(top["neighbor_device"], "UNMANAGED-SWITCH")
+            self.assertEqual(top["neighbor_interface"], "GE0/0/1")
+            self.assertFalse(top["neighbor_managed"])
+            up = res[1]
+            self.assertEqual(up["edge_kind"], "uplink")
+            self.assertFalse(up["is_edge"])
+            self.assertTrue(up["neighbor_managed"])
+            self.assertEqual(up["neighbor_device"], "ACCESS-SW")
+        finally:
+            with db.session() as conn:
+                for table in ("device_assets", "lldp_neighbors", "arp_table", "mac_table"):
+                    conn.execute(f"DELETE FROM {table} WHERE network_name = ?", (net,))
 
     def test_audit(self):
         a = analysis.audit("T")

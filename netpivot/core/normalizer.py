@@ -99,8 +99,11 @@ def display_port(name: str) -> str:
     return s
 
 
+_IFACE_NUM_OWN_RE = re.compile(r"^(?:100|50|40|25|10)GE\d+(?:/\d+)*(?:\.\d+)?$", re.I)
+
+
 def look_like_interface(token: str) -> bool:
-    return bool(_IFACE_OWN_RE.match(token or "")) or bool(
+    return bool(_IFACE_OWN_RE.match(token or "")) or bool(_IFACE_NUM_OWN_RE.match(token or "")) or bool(
         re.match(r"^(?:NULL|Vlanif|Vlan|LoopBack|InLoopBack|MEth|Tunnel|Eth-Trunk|Bridge-Aggregation|Port-Channel)\d", token or "", re.I)
     )
 
