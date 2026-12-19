@@ -675,30 +675,49 @@ def parse_stp_huawei(text: str) -> list[dict]:
 
 
 def merge_interfaces(brief: dict, desc: dict, detail: dict, config: dict, vendor_note: str = "") -> list[dict]:
+    """合并接口各来源信息：按归一化接口名去重，保留更完整的展示名。"""
     merged: dict[str, dict] = {}
+
+    def slot(raw_name: str) -> dict:
+        name = (raw_name or "").strip()
+        canon = normalize_interface(name) or name.lower()
+        rec = merged.get(canon)
+        if rec is None:
+            rec = {
+                "name": name, "phy_status": "", "proto_status": "", "speed": "", "duplex": "",
+                "description": "", "mode": "", "vlan": "",
+                "in_util": 0.0, "out_util": 0.0, "in_errors": 0, "out_errors": 0,
+            }
+            merged[canon] = rec
+        elif name and len(name) > len(rec.get("name") or ""):
+            # 长名优先用于展示（如 GigabitEthernet0/0/1 优先于 GE0/0/1）
+            rec["name"] = name
+        return rec
+
     for k, rec in brief.items():
-        merged[k] = {**rec}
+        r = slot(rec.get("name") or k)
+        for field in ("phy_status", "proto_status", "speed", "duplex", "description", "mode", "vlan"):
+            if rec.get(field):
+                r[field] = rec[field]
+        for field in ("in_util", "out_util"):
+            if rec.get(field):
+                r[field] = float(rec[field] or 0)
+        for field in ("in_errors", "out_errors"):
+            if rec.get(field):
+                r[field] = int(rec[field] or 0)
     for k, d in desc.items():
-        rec = merged.setdefault(k, {
-            "name": k, "phy_status": "", "proto_status": "", "speed": "", "duplex": "",
-            "description": "", "mode": "", "vlan": "",
-            "in_util": 0.0, "out_util": 0.0, "in_errors": 0, "out_errors": 0,
-        })
+        r = slot(k)
         if d:
-            rec["description"] = d
+            r["description"] = d
     for k, cfg in config.items():
-        rec = merged.setdefault(k, {
-            "name": cfg.get("name", k), "phy_status": "", "proto_status": "", "speed": "",
-            "duplex": "", "description": "", "mode": "", "vlan": "",
-            "in_util": 0.0, "out_util": 0.0, "in_errors": 0, "out_errors": 0,
-        })
+        r = slot(cfg.get("name") or k)
         for field in ("mode", "vlan", "speed", "duplex"):
             if cfg.get(field):
-                rec[field] = cfg[field]
-        if cfg.get("description") and not rec.get("description"):
-            rec["description"] = cfg["description"]
+                r[field] = cfg[field]
+        if cfg.get("description") and not r.get("description"):
+            r["description"] = cfg["description"]
     for k, dt in detail.items():
-        rec = merged.get(k)
+        rec = merged.get(normalize_interface(k))
         if rec is None:
             continue
         for field in ("speed", "duplex", "description"):

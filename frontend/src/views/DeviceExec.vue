@@ -254,7 +254,9 @@ async function loadInterfaces() {
   try {
     const net = (dev.network_names || [])[0] || ''
     const data = await get(`/api/ops/ports/panel?network=${encodeURIComponent(net)}&device_ip=${encodeURIComponent(dev.ip)}`)
-    interfaceNames.value = (data?.ports || []).map((p) => p.name).filter(Boolean)
+    interfaceNames.value = [...(data?.ports || []), ...(data?.logical_ports || [])]
+      .map((p) => p.name)
+      .filter(Boolean)
   } catch {
     interfaceNames.value = []
   }

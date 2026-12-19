@@ -136,6 +136,9 @@ class NormalizerTests(unittest.TestCase):
         self.assertEqual(normalize_interface("10GE1/0/1"), "xge1/0/1")
         self.assertEqual(normalize_interface("100GE1/0/1"), "hge1/0/1")
         self.assertEqual(normalize_interface("Ethernet0/0/1"), "eth0/0/1")
+        self.assertEqual(normalize_interface("Dia0"), "dialer0")
+        self.assertEqual(normalize_interface("Dialer0"), "dialer0")
+        self.assertEqual(normalize_interface("Tun135"), "tunnel135")
 
     def test_mac(self):
         self.assertEqual(normalize_mac("00E0-FC09-BCF9"), "00e0fc09bcf9")
@@ -204,6 +207,28 @@ class ParserTests(unittest.TestCase):
         # 简表中与详表缩写相同的接口应被去重，其余接口正常补充
         self.assertEqual([r["local_interface"] for r in merged],
                          ["XGigabitEthernet0/0/1", "XGE0/0/2"])
+
+    def test_merge_interfaces_dedup_abbreviated(self):
+        brief = {
+            "gigabitethernet0/0/1": {
+                "name": "GigabitEthernet0/0/1", "phy_status": "up", "proto_status": "up",
+                "speed": "1000M", "duplex": "full", "description": "", "mode": "", "vlan": "",
+                "in_util": 12.5, "out_util": 3.0, "in_errors": 0, "out_errors": 1,
+            },
+            "ge0/0/1": {
+                "name": "ge0/0/1", "phy_status": "up", "proto_status": "up",
+                "speed": "", "duplex": "", "description": "", "mode": "", "vlan": "",
+                "in_util": 0, "out_util": 0, "in_errors": 0, "out_errors": 0,
+            },
+        }
+        desc = {"ge0/0/1": "to-host", "ge0/0/2": "unused"}
+        merged = parser.merge_interfaces(brief, desc, {}, {})
+        names = sorted(x["name"] for x in merged)
+        self.assertEqual(names, ["GigabitEthernet0/0/1", "ge0/0/2"])
+        rec = next(x for x in merged if x["name"] == "GigabitEthernet0/0/1")
+        self.assertEqual(rec["description"], "to-host")
+        self.assertEqual(rec["in_util"], 12.5)
+        self.assertEqual(rec["out_errors"], 1)
 
     def test_parse_cisco(self):
         r = parser.parse_snapshot_text(CISCO_SAMPLE, "10.0.0.1", "TEST")
@@ -917,6 +942,20 @@ class OpsFeatureTests(unittest.TestCase):
                     "INSERT INTO interface_table(network_name, device_ip, name, phy_status, proto_status) VALUES (?,?,?,?,?)",
                     (net, "10.200.0.3", "GigabitEthernet0/0/24", "up", "up"),
                 )
+                # 逻辑接口（VLAN 接口 / NULL0）不应混入物理端口列表
+                db.execute(
+                    "INSERT INTO interface_table(network_name, device_ip, name, phy_status, proto_status) VALUES (?,?,?,?,?)",
+                    (net, "10.200.0.3", "Vlanif17", "up", "up"),
+                )
+                db.execute(
+                    "INSERT INTO interface_table(network_name, device_ip, name, phy_status, proto_status) VALUES (?,?,?,?,?)",
+                    (net, "10.200.0.3", "NULL0", "up", "up(s)"),
+                )
+                # 同一物理接口的缩写重复记录应合并
+                db.execute(
+                    "INSERT INTO interface_table(network_name, device_ip, name, phy_status, proto_status) VALUES (?,?,?,?,?)",
+                    (net, "10.200.0.3", "GE0/0/24", "up", "up"),
+                )
                 db.execute(
                     "INSERT INTO stp_table(network_name, device_ip, interface, role, state, vlan) VALUES (?,?,?,?,?,?)",
                     (net, "10.200.0.3", "GE0/0/24", "DESI", "FORWARDING", "0"),
@@ -946,6 +985,18 @@ class OpsFeatureTests(unittest.TestCase):
                 p24 = next(p for p in panel["ports"] if p["name"] == "GigabitEthernet0/0/24")
                 self.assertIsNotNone(p24["neighbor"])
                 self.assertEqual(p24["neighbor"]["ip"], "10.200.0.2")
+                # 物理端口与逻辑接口分开返回，且缩写重复接口已合并
+                physical_names = [p["name"] for p in panel["ports"]]
+                logical_names = sorted(p["name"] for p in panel["logical_ports"])
+                self.assertEqual(physical_names.count("GigabitEthernet0/0/24"), 1)
+                self.assertFalse(any(n in physical_names for n in ("GE0/0/24", "Vlanif17", "NULL0")))
+                self.assertEqual(logical_names, ["NULL0", "Vlanif17"])
+                self.assertEqual(panel["counts"]["total"], len(panel["ports"]))
+                self.assertEqual(panel["counts"]["up"], 2)
+                self.assertEqual(panel["counts"]["logical_total"], 2)
+                self.assertTrue(all(p["logical"] for p in panel["logical_ports"]))
+                self.assertTrue(all(not p["logical"] for p in panel["ports"]))
+                self.assertEqual(wall["totals"]["logical_ports"], 2)
 
                 # 一键排障（终端 IP）
                 d = c.get(f"/api/ops/diagnose?q=10.200.0.50&network={net}", headers=ah)

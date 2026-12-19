@@ -76,6 +76,7 @@
           <div class="wall-foot">
             <span>终端 <b>{{ d.counts.terminals }}</b></span>
             <span>活跃口 <b>{{ d.counts.with_terminals }}</b></span>
+            <span v-if="d.counts.logical_total">逻辑接口 <b>{{ d.counts.logical_total }}</b></span>
             <span :class="{ danger: d.counts.high_util || d.counts.errors }">
               异常 <b>{{ d.counts.high_util + d.counts.errors }}</b>
             </span>
@@ -102,6 +103,7 @@
           <span class="dc up"><b>{{ selectedDevice.counts.up }}</b> UP</span>
           <span class="dc down"><b>{{ selectedDevice.counts.down }}</b> DOWN</span>
           <span class="dc term"><b>{{ selectedDevice.counts.terminals }}</b> 终端</span>
+          <span class="dc logical"><b>{{ selectedDevice.counts.logical_total || 0 }}</b> 逻辑接口</span>
           <span class="dc warn"><b>{{ selectedDevice.counts.high_util }}</b> 高负载</span>
           <span class="dc err"><b>{{ selectedDevice.counts.errors }}</b> 错包</span>
         </div>
@@ -127,6 +129,10 @@
         </div>
       </div>
 
+      <div class="section-head">
+        <span class="section-title">物理端口</span>
+        <span class="muted">共 {{ selectedDevice.counts.total }} 个 · UP {{ selectedDevice.counts.up }}</span>
+      </div>
       <div class="port-grid">
         <div
           v-for="p in filteredPorts"
@@ -152,10 +158,47 @@
           </div>
         </div>
         <div v-if="!filteredPorts.length" class="empty-guide card card-pad" style="grid-column: 1 / -1">
-          <el-empty description="没有符合筛选条件的端口" :image-size="60" />
+          <el-empty description="没有符合筛选条件的物理端口" :image-size="60" />
         </div>
       </div>
-      <div v-if="selectedDevice.updated_at" class="muted panel-foot">快照更新时间：{{ selectedDevice.updated_at }} · 共 {{ selectedDevice.counts.total }} 个端口</div>
+
+      <template v-if="(selectedDevice.logical_ports || []).length">
+        <div class="section-head logical-head">
+          <span class="section-title">逻辑接口</span>
+          <span class="muted">VLAN 接口、NULL0、LoopBack、Tunnel、Dialer、聚合口等非物理端口，共 {{ selectedDevice.logical_ports.length }} 个</span>
+        </div>
+        <div class="port-grid">
+          <div
+            v-for="p in filteredLogicalPorts"
+            :key="p.id"
+            class="port-tile is-logical"
+            :class="[portClass(p), { selected: activePort && activePort.id === p.id }]"
+            :title="portTitle(p, selectedDevice)"
+            @click="openPort(p)"
+          >
+            <div class="pt-top">
+              <span class="pt-name mono">{{ p.name }}</span>
+              <span class="pt-dot"></span>
+            </div>
+            <div class="pt-mid">
+              <span v-if="p.terminal_count" class="pt-terms">{{ p.terminal_count }} 终端</span>
+              <span v-else-if="p.neighbor" class="pt-neighbor ellipsis">{{ p.neighbor.device }}</span>
+              <span v-else class="pt-empty">{{ p.description || p.phy_status || '-' }}</span>
+            </div>
+            <div class="pt-bottom">
+              <span>{{ logicalKind(p) }}</span>
+              <span v-if="Math.max(p.in_util, p.out_util) > 0">{{ Math.round(Math.max(p.in_util, p.out_util)) }}%</span>
+              <span v-if="p.in_errors || p.out_errors" class="pt-err">!{{ (p.in_errors || 0) + (p.out_errors || 0) }}</span>
+            </div>
+          </div>
+          <div v-if="!filteredLogicalPorts.length" class="empty-guide card card-pad" style="grid-column: 1 / -1">
+            <el-empty description="没有符合筛选条件的逻辑接口" :image-size="50" />
+          </div>
+        </div>
+      </template>
+      <div v-if="selectedDevice.updated_at" class="muted panel-foot">
+        快照更新时间：{{ selectedDevice.updated_at }} · 共 {{ selectedDevice.counts.total }} 个物理端口 · {{ selectedDevice.counts.logical_total || 0 }} 个逻辑接口
+      </div>
     </template>
 
     <el-drawer v-model="drawerVisible" size="480px" :title="activePort ? `端口详情 · ${activePort.name}` : '端口详情'">
@@ -167,6 +210,7 @@
           <span class="mono">{{ activePort.phy_status || '-' }}/{{ activePort.proto_status || '-' }}</span>
           <el-tag v-if="activePort.stp_blocking" size="small" type="danger">STP {{ activePort.stp_state }}</el-tag>
           <el-tag v-else-if="activePort.stp_state" size="small" type="info">STP {{ activePort.stp_state }}</el-tag>
+          <el-tag v-if="activePort.logical" size="small" type="info" effect="plain">逻辑接口 · {{ logicalKind(activePort) }}</el-tag>
           <el-tag v-if="activePort.neighbor" size="small" type="warning">LLDP 邻居</el-tag>
           <el-tag v-if="activePort.terminal_count" size="small" type="success">{{ activePort.terminal_count }} 个终端</el-tag>
         </div>
@@ -256,22 +300,47 @@ const filteredDevices = computed(() => {
   })
 })
 
+function portMatches(p, k) {
+  if (portFilter.value === 'used' && !p.terminal_count && !p.neighbor) return false
+  if (portFilter.value === 'down' && p.status !== 'down') return false
+  if (portFilter.value === 'problem') {
+    const bad = p.in_errors || p.out_errors || Math.max(p.in_util || 0, p.out_util || 0) >= 80 || p.stp_blocking
+    if (!bad) return false
+  }
+  if (!k) return true
+  const text = `${p.name} ${p.description} ${p.vlan} ${p.mode} ${p.neighbor?.device || ''} ${p.terminals.map((t) => `${t.ip} ${t.mac} ${t.hostname}`).join(' ')}`.toLowerCase()
+  return text.includes(k)
+}
+
 const filteredPorts = computed(() => {
   const d = selectedDevice.value
   if (!d) return []
   const k = portKeyword.value.trim().toLowerCase()
-  return d.ports.filter((p) => {
-    if (portFilter.value === 'used' && !p.terminal_count && !p.neighbor) return false
-    if (portFilter.value === 'down' && p.status !== 'down') return false
-    if (portFilter.value === 'problem') {
-      const bad = p.in_errors || p.out_errors || Math.max(p.in_util || 0, p.out_util || 0) >= 80 || p.stp_blocking
-      if (!bad) return false
-    }
-    if (!k) return true
-    const text = `${p.name} ${p.description} ${p.vlan} ${p.mode} ${p.neighbor?.device || ''} ${p.terminals.map((t) => `${t.ip} ${t.mac} ${t.hostname}`).join(' ')}`.toLowerCase()
-    return text.includes(k)
-  })
+  return (d.ports || []).filter((p) => portMatches(p, k))
 })
+
+const filteredLogicalPorts = computed(() => {
+  const d = selectedDevice.value
+  if (!d) return []
+  const k = portKeyword.value.trim().toLowerCase()
+  return (d.logical_ports || []).filter((p) => portMatches(p, k))
+})
+
+function logicalKind(p) {
+  const n = String(p?.name || '').toLowerCase()
+  if (n.includes('.')) return '子接口'
+  if (n.startsWith('vlan')) return 'VLAN 接口'
+  if (n.startsWith('null')) return 'NULL 接口'
+  if (n.startsWith('inloop') || n.startsWith('loopback') || /^lo\d/.test(n)) return 'LoopBack'
+  if (n.startsWith('tunnel') || n.startsWith('tun')) return 'Tunnel'
+  if (n.startsWith('dialer') || n.startsWith('dia')) return 'Dialer'
+  if (n.startsWith('cellular') || n.startsWith('cell')) return 'Cellular'
+  if (n.startsWith('eth-trunk') || n.startsWith('bridge-aggregation') || n.startsWith('bagg') || n.startsWith('port-channel') || /^po\d/.test(n)) return '聚合口'
+  if (n.startsWith('stack')) return '堆叠口'
+  if (n.startsWith('register') || /^reg\d/.test(n)) return 'Register'
+  if (n.startsWith('virtual')) return 'Virtual'
+  return p?.mode || '逻辑接口'
+}
 
 const primaryTerminal = computed(() => activePort.value?.terminals?.[0] || null)
 
@@ -284,6 +353,7 @@ function portClass(p) {
     'is-high': Math.max(p.in_util || 0, p.out_util || 0) >= 80,
     'is-err': (p.in_errors || 0) + (p.out_errors || 0) > 0,
     'is-block': p.stp_blocking,
+    'is-logical': p.logical,
   }
 }
 
@@ -313,7 +383,7 @@ async function loadWall() {
       const updated = (wall.value.devices || []).find((d) => `${d.network}|${d.device_ip}` === key)
       selectedDevice.value = updated || null
       if (activePort.value && updated) {
-        activePort.value = updated.ports.find((p) => p.id === activePort.value.id) || null
+        activePort.value = [...updated.ports, ...(updated.logical_ports || [])].find((p) => p.id === activePort.value.id) || null
       }
     }
   } catch (e) {
@@ -338,7 +408,7 @@ function openDevice(d) {
   router.replace({ path: '/ports', query: { network: d.network, device: d.device_ip } })
   const p = route.query.port
   if (typeof p === 'string' && p) {
-    const hit = d.ports.find((x) => x.name === p || shortPort(x.name) === p)
+    const hit = [...d.ports, ...(d.logical_ports || [])].find((x) => x.name === p || shortPort(x.name) === p)
     if (hit) openPort(hit)
   }
 }
@@ -551,6 +621,34 @@ onMounted(async () => {
 .dc.term b { color: #2563eb; }
 .dc.warn b { color: #d97706; }
 .dc.err b { color: #dc2626; }
+.dc.logical b { color: #7c3aed; }
+.section-head {
+  display: flex;
+  align-items: baseline;
+  gap: 10px;
+  flex-wrap: wrap;
+  margin: 4px 2px 8px;
+}
+.section-title {
+  font-size: 13px;
+  font-weight: 600;
+  color: #334155;
+}
+.section-head.logical-head {
+  margin-top: 18px;
+  padding-top: 14px;
+  border-top: 1px dashed #e2e8f0;
+}
+.port-tile.is-logical {
+  border-left-color: #8b5cf6;
+  border-top-style: dashed;
+  border-right-style: dashed;
+  border-bottom-style: dashed;
+  background: #faf8ff;
+}
+.port-tile.is-logical.st-down { opacity: 0.72; }
+.port-tile.is-logical.selected { border-color: #7c3aed; box-shadow: 0 0 0 2px rgba(124, 58, 237, 0.22); }
+.port-tile.is-logical .pt-name { font-size: 11.5px; }
 .panel-toolbar {
   margin-bottom: 12px;
   padding: 10px 14px;
@@ -677,4 +775,7 @@ html.dark .wall-name, html.dark .device-name, html.dark .pt-name { color: #f1f5f
 html.dark .port-tile { background: #111827; border-color: #1f2937; }
 html.dark .mini-ports { background: #0f172a; }
 html.dark .wall-foot b { color: #e5e7eb; }
+html.dark .port-tile.is-logical { background: #17132a; border-color: #322a52; }
+html.dark .section-title { color: #e2e8f0; }
+html.dark .section-head.logical-head { border-top-color: #1f2937; }
 </style>

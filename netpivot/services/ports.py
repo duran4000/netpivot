@@ -11,6 +11,35 @@ _UP_STATES = {"up", "connected"}
 _DOWN_STATES = {"down", "disabled", "administratively down", "notconnect", "err-disabled", "sfpabsent", "offline"}
 _BLOCK_STATES = {"discarding", "blocking", "blk"}
 
+# 逻辑接口（非物理端口）：VLAN 接口、NULL0、LoopBack、Tunnel、Dialer、聚合口等
+_LOGICAL_IFACE_RE = re.compile(
+    r"^(?:"
+    r"vlan(?:if|-?interface)?\d+.*|"
+    r"null\d*.*|"
+    r"inloop\S*|loopback\S*|lo\d+(?:/\d+)*\S*|"
+    r"tunnel\S*|"
+    r"dialer\S*|"
+    r"cellular\S*|"
+    r"virtual\S*|vt\d+\S*|"
+    r"nve\S*|vbdif\S*|vxlan\S*|"
+    r"eth-trunk\S*|bridge-aggregation\S*|bagg\S*|port-channel\S*|po\d+\S*|"
+    r"stack-port\S*|"
+    r"register\S*|reg\d+\S*|"
+    r"aux\S*|console\S*"
+    r")"
+)
+
+
+def is_logical_interface(name: str) -> bool:
+    """判断接口是否为逻辑接口（非物理端口）。"""
+    raw = (name or "").strip()
+    if not raw:
+        return False
+    # 子接口（如 GE0/0.1701）属于逻辑接口
+    if "." in raw:
+        return True
+    return bool(_LOGICAL_IFACE_RE.match(normalize_interface(raw)))
+
 
 def _natural_key(name: str) -> tuple:
     parts = [int(x) if x.isdigit() else x.lower() for x in re.split(r"(\d+)", name or "")]
@@ -93,10 +122,36 @@ def _collect_network(network: str) -> dict[str, Any]:
         net = a.get("network_name", "")
         ip = a["device_ip"]
         key = (net, ip)
-        ports: list[dict[str, Any]] = []
+        # 同一接口的长名/缩写重复记录先按归一化名称合并（长名优先展示）
+        merged_ifaces: dict[str, dict[str, Any]] = {}
         for r in sorted(iface_by_device.get(key, []), key=lambda x: _natural_key(x.get("name") or "")):
-            name = r.get("name") or ""
+            name = (r.get("name") or "").strip()
+            if not name:
+                continue
             canon = normalize_interface(name)
+            prev = merged_ifaces.get(canon)
+            if prev is None:
+                row = dict(r)
+                row["name"] = name
+                merged_ifaces[canon] = row
+                continue
+            if len(name) > len(prev.get("name") or ""):
+                prev["name"] = name
+            for field in ("phy_status", "proto_status", "speed", "duplex", "description", "mode", "vlan"):
+                if not prev.get(field) and r.get(field):
+                    prev[field] = r[field]
+            for field in ("in_util", "out_util"):
+                if not float(prev.get(field) or 0) and r.get(field):
+                    prev[field] = r[field]
+            for field in ("in_errors", "out_errors"):
+                if not int(prev.get(field) or 0) and r.get(field):
+                    prev[field] = r[field]
+
+        ports: list[dict[str, Any]] = []
+        logical_ports: list[dict[str, Any]] = []
+        for canon, r in sorted(merged_ifaces.items(), key=lambda kv: _natural_key(kv[1].get("name") or "")):
+            name = r.get("name") or ""
+            logical = is_logical_interface(name)
             st = _port_status(r.get("phy_status") or "", r.get("proto_status") or "")
             stp_info = stp_map.get((net, ip, canon)) or {}
             neighbor = lldp_map.get((net, ip, canon))
@@ -116,8 +171,9 @@ def _collect_network(network: str) -> dict[str, Any]:
             out_util = float(r.get("out_util") or 0)
             in_err = int(r.get("in_errors") or 0)
             out_err = int(r.get("out_errors") or 0)
-            ports.append({
+            port = {
                 "name": name, "canon": canon, "id": f"{ip}|{name}",
+                "kind": "logical" if logical else "physical", "logical": logical,
                 "phy_status": r.get("phy_status") or "", "proto_status": r.get("proto_status") or "",
                 "status": st, "speed": r.get("speed") or "", "duplex": r.get("duplex") or "",
                 "description": r.get("description") or "", "mode": r.get("mode") or "", "vlan": r.get("vlan") or "",
@@ -126,7 +182,11 @@ def _collect_network(network: str) -> dict[str, Any]:
                 "stp_blocking": str(stp_info.get("state", "")).lower() in _BLOCK_STATES,
                 "neighbor": neighbor,
                 "terminals": terminals, "terminal_count": len(terminals),
-            })
+            }
+            if logical:
+                logical_ports.append(port)
+            else:
+                ports.append(port)
         counts = {
             "total": len(ports),
             "up": sum(1 for p in ports if p["status"] == "up"),
@@ -136,12 +196,14 @@ def _collect_network(network: str) -> dict[str, Any]:
             "terminals": len({t["mac"] for p in ports for t in p["terminals"]}),
             "high_util": sum(1 for p in ports if max(p["in_util"], p["out_util"]) >= 80),
             "errors": sum(1 for p in ports if p["in_errors"] > 0 or p["out_errors"] > 0),
+            "logical_total": len(logical_ports),
+            "logical_up": sum(1 for p in logical_ports if p["status"] == "up"),
         }
         result[f"{net}|{ip}"] = {
             "network": net, "device_ip": ip, "hostname": a.get("hostname") or ip,
             "vendor": a.get("vendor") or "", "model": a.get("model") or "",
             "software_version": a.get("software_version") or "", "updated_at": a.get("updated_at") or "",
-            "counts": counts, "ports": ports,
+            "counts": counts, "ports": ports, "logical_ports": logical_ports,
         }
     return result
 
@@ -161,6 +223,7 @@ def wall(network: str = "") -> dict[str, Any]:
             "terminals": sum(d["counts"]["terminals"] for d in devices),
             "high_util": sum(d["counts"]["high_util"] for d in devices),
             "errors": sum(d["counts"]["errors"] for d in devices),
+            "logical_ports": sum(d["counts"]["logical_total"] for d in devices),
         },
     }
 
