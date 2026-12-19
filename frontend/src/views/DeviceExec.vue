@@ -99,6 +99,8 @@
             <div class="tt-right">
               <span class="status-dot" :class="wsStatus"></span>
               <span class="muted">{{ statusText }}</span>
+              <el-button :icon="CopyDocument" :disabled="!termLogCount" @click="copyTerminalLog">复制日志</el-button>
+              <el-button :icon="Download" :disabled="!termLogCount" @click="downloadTerminalLog">导出日志</el-button>
               <el-button v-if="!connected && !connecting" type="primary" :icon="Connection" :disabled="!deviceId" @click="connectTerminal">连接终端</el-button>
               <el-button v-else type="danger" :icon="SwitchButton" @click="disconnectTerminal">断开会话</el-button>
             </div>
@@ -146,21 +148,36 @@
               </template>
             </el-table-column>
             <el-table-column label="来源 IP" prop="client_ip" width="120" />
-            <el-table-column label="备注" min-width="150">
+            <el-table-column label="备注" min-width="140">
               <template #default="{ row }"><span class="muted">{{ row.error || '-' }}</span></template>
+            </el-table-column>
+            <el-table-column label="操作" width="150" fixed="right">
+              <template #default="{ row }">
+                <el-button link type="primary" size="small" @click="openSessionLog(row)">查看日志</el-button>
+                <el-button link type="primary" size="small" @click="copySessionLog(row)">复制</el-button>
+              </template>
             </el-table-column>
           </el-table>
         </el-tab-pane>
       </el-tabs>
     </div>
+
+    <el-dialog v-model="logDialog.visible" :title="logDialog.title" width="820px">
+      <pre class="session-log">{{ logDialog.text }}</pre>
+      <template #footer>
+        <el-button :icon="CopyDocument" @click="copyLogText(logDialog.text, '会话日志已复制到剪贴板')">复制日志</el-button>
+        <el-button :icon="Download" @click="downloadText(logDialog.text, logDialog.filename)">导出日志</el-button>
+        <el-button @click="logDialog.visible = false">关闭</el-button>
+      </template>
+    </el-dialog>
   </div>
 </template>
 
 <script setup>
-import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import { ElMessage } from 'element-plus'
 import {
-  Refresh, CaretRight, VideoPlay, Delete, Connection, SwitchButton, Monitor,
+  Refresh, CaretRight, VideoPlay, Delete, Connection, SwitchButton, Monitor, CopyDocument, Download,
 } from '@element-plus/icons-vue'
 import { Terminal } from '@xterm/xterm'
 import { FitAddon } from '@xterm/addon-fit'
@@ -270,13 +287,51 @@ function clearOutput() {
   errorOutput.value = ''
 }
 
-async function copyOutput() {
+async function copyLogText(text, okMsg = '已复制') {
+  if (!text) return false
   try {
-    await navigator.clipboard.writeText(displayOutput.value)
-    ElMessage.success('已复制输出')
+    await navigator.clipboard.writeText(text)
+    ElMessage.success(okMsg)
+    return true
   } catch {
-    ElMessage.warning('复制失败，请手动选择文本')
+    try {
+      const ta = document.createElement('textarea')
+      ta.value = text
+      ta.style.position = 'fixed'
+      ta.style.left = '-9999px'
+      document.body.appendChild(ta)
+      ta.select()
+      const ok = document.execCommand('copy')
+      document.body.removeChild(ta)
+      if (ok) {
+        ElMessage.success(okMsg)
+        return true
+      }
+    } catch { /* ignore */ }
+    ElMessage.warning('复制失败，请手动选择文本复制')
+    return false
   }
+}
+
+function downloadText(text, filename = 'netpivot-log.txt') {
+  if (!text) return
+  try {
+    const blob = new Blob([text], { type: 'text/plain;charset=utf-8' })
+    const url = URL.createObjectURL(blob)
+    const a = document.createElement('a')
+    a.href = url
+    a.download = filename
+    document.body.appendChild(a)
+    a.click()
+    a.remove()
+    setTimeout(() => URL.revokeObjectURL(url), 1000)
+  } catch {
+    ElMessage.warning('导出失败，请使用复制日志')
+  }
+}
+
+async function copyOutput() {
+  await copyLogText(displayOutput.value, '已复制输出')
 }
 
 // ---------- 交互式终端 ----------
@@ -295,6 +350,50 @@ let prompt = '> '
 let lineHistory = []
 let histIndex = -1
 let resizeHandler = null
+let termLog = []
+const termLogCount = ref(0)
+
+function pushLog(text) {
+  termLog.push(String(text ?? ''))
+  termLogCount.value = termLog.length
+}
+function resetTermLog() {
+  termLog = []
+  termLogCount.value = 0
+}
+async function copyTerminalLog() {
+  if (!termLog.length) return ElMessage.warning('暂无终端日志可复制')
+  await copyLogText(termLog.join('\n'), '终端日志已复制到剪贴板')
+}
+function downloadTerminalLog() {
+  if (!termLog.length) return ElMessage.warning('暂无终端日志可导出')
+  const ts = new Date().toISOString().replace(/[-:T]/g, '').slice(0, 14)
+  downloadText(termLog.join('\n'), `netpivot-device-log-${currentDevice.value?.name || currentDevice.value?.ip || 'device'}-${ts}.txt`)
+}
+
+const logDialog = reactive({ visible: false, title: '', text: '', filename: 'netpivot-session.txt' })
+async function fetchSessionLog(row) {
+  return await get(`/api/device-exec/sessions/${row.id}`)
+}
+async function openSessionLog(row) {
+  try {
+    const d = await fetchSessionLog(row)
+    logDialog.title = `会话日志 #${d.id} · ${d.device_name || d.device_ip} · ${d.started_at || ''}`
+    logDialog.text = d.text || ''
+    logDialog.filename = `netpivot-session-${d.id}.txt`
+    logDialog.visible = true
+  } catch (e) {
+    ElMessage.error(e.message)
+  }
+}
+async function copySessionLog(row) {
+  try {
+    const d = await fetchSessionLog(row)
+    await copyLogText(d.text || '', '会话日志已复制到剪贴板')
+  } catch (e) {
+    ElMessage.error(e.message)
+  }
+}
 
 function ensureTerminal() {
   if (term) return
@@ -535,6 +634,7 @@ function handleTermData(data) {
     histIndex = -1
     if (!cmd) { writePrompt(); return }
     if (!lineHistory.includes(cmd)) lineHistory.unshift(cmd)
+    pushLog(`${prompt}${cmd}`)
     busy = true
     try {
       ws.send(JSON.stringify({ type: 'command', command: cmd }))
@@ -596,6 +696,7 @@ async function connectTerminal() {
   try { fitAddon.fit() } catch { /* ignore */ }
   term.reset()
   term.focus()
+  resetTermLog()
   line = ''
   busy = true
   try {
@@ -618,17 +719,25 @@ async function connectTerminal() {
       try { msg = JSON.parse(ev.data) } catch { term.write(ev.data); return }
       if (msg.type === 'info') {
         writeInfo(msg.message || '会话已建立')
+        pushLog(`[NetPivot] ${msg.message || '会话已建立'}`)
       } else if (msg.type === 'output') {
-        if (msg.data) term.write(String(msg.data) + '\r\n')
+        if (msg.data) {
+          term.write(String(msg.data) + '\r\n')
+          pushLog(String(msg.data))
+        }
       } else if (msg.type === 'error') {
         writeErr(msg.message || '命令执行失败')
+        pushLog(`[拒绝/错误] ${msg.message || '命令执行失败'}`)
       } else if (msg.type === 'prompt') {
         prompt = msg.prompt || '> '
         if (!prompt.endsWith(' ')) prompt += ' '
         busy = false
         writePrompt()
       } else if (msg.type === 'closed') {
-        if (msg.message) writeInfo(msg.message)
+        if (msg.message) {
+          writeInfo(msg.message)
+          pushLog(`[会话结束] ${msg.message}`)
+        }
         cleanupWs()
       }
     }
@@ -806,6 +915,20 @@ onBeforeUnmount(() => {
   color: #93c5fd;
 }
 .term-tip { margin-top: 8px; font-size: 11.5px; }
+.session-log {
+  margin: 0;
+  background: #0b1220;
+  color: #dbeafe;
+  border-radius: 8px;
+  padding: 12px 14px;
+  max-height: 460px;
+  overflow: auto;
+  font-size: 12.5px;
+  line-height: 1.65;
+  white-space: pre-wrap;
+  word-break: break-word;
+  font-family: Consolas, "Courier New", Menlo, monospace;
+}
 .sess-toolbar {
   display: flex;
   justify-content: space-between;

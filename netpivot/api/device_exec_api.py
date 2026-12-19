@@ -62,6 +62,17 @@ def device_exec_sessions(limit: int = 20):
     return device_exec.list_sessions(limit)
 
 
+@router.get("/device-exec/sessions/{sid}")
+def device_exec_session_detail(sid: int, request: Request = None):
+    user = _current_user(request)
+    try:
+        return device_exec.get_session_detail(sid, user)
+    except PermissionError as exc:
+        raise HTTPException(403, str(exc)) from exc
+    except DeviceExecError as exc:
+        raise HTTPException(404, str(exc)) from exc
+
+
 # ================= WebSSH 交互式终端（行模式） =================
 @router.websocket("/device-exec/ws")
 async def device_exec_ws(websocket: WebSocket):

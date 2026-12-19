@@ -221,7 +221,7 @@ npm run build
   - 维护人员仅允许只读查询命令（`display/show/ping/tracert/dir/...`，兼容常见缩写 `disp/dis/display`、`sho/sh/show`、`ver`、`scr` 等），服务端强制校验并强制只读模式；
   - 管理员可切换「只读模式 / 完整模式」，完整模式可进入配置视图，但所有角色统一禁止 `reboot/reset/reload/shutdown/erase/format/delete/save/write/undo`、本地用户/AAA/SNMP 团体修改等高风险命令，且禁止分号拼接与换行注入；
   - 被拦截命令与执行失败/成功均写入操作审计（`执行设备命令` / `设备命令被拦截` / `交互式终端会话`）；
-  - 交互会话全文（命令、输出摘要、耗时、状态、来源 IP）录制到数据库 `device_exec_sessions` 表，可在「命令终端 → 会话记录」查看；
+  - 交互会话全文（命令、输出摘要、耗时、状态、来源 IP）录制到数据库 `device_exec_sessions` 表；终端页支持一键「复制日志 / 导出日志」，会话记录页可「查看日志 / 复制」历史会话（仅管理员或会话所属用户可查看他人无关会话）；
   - 单账号最多 3 个并发交互会话；10 分钟无操作自动断开，单会话最长 1 小时；单命令输出上限 10 万字符；WebSocket 连接同样校验 IP 白名单。
 - **相关接口**：`POST /api/device-exec/run`、`POST /api/device-exec/session`（签发一次性 WS 票据）、`GET /api/device-exec/sessions`、`WS /api/device-exec/ws?ticket=...`。
 
@@ -294,7 +294,7 @@ pythonw netpivot_tray.py
 - `GET /system/diagnostics`、`GET /system/backup`、`GET /system/backups`、`POST /system/restore`
 - `GET /requests/grid`（申请/审批弹窗用精简 C 段方块状态接口）
 - `GET/PUT /settings/security`、`POST /security/unblock`、`GET /security/events`（公网安全策略、封禁解除与安全事件）
-- `POST /device-exec/run`、`POST /device-exec/session`、`GET /device-exec/sessions`、`WS /device-exec/ws`（设备命令执行、交互式终端票据/会话/录制）
+- `POST /device-exec/run`、`POST /device-exec/session`、`GET /device-exec/sessions`、`GET /device-exec/sessions/{id}`、`WS /device-exec/ws`（设备命令执行、交互式终端票据/会话/录制与日志查看）
 
 ## 相对原 TopoNet 的主要改进
 

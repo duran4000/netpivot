@@ -1457,6 +1457,14 @@ class DeviceExecTests(unittest.TestCase):
                 latest = next(s for s in sessions if s["device_name"] == "UT-EXEC-SW")
                 self.assertEqual(latest["command_count"], 1)
                 self.assertEqual(latest["mode"], "readonly")
+                # 会话日志详情（管理员/会话所属用户可查看与复制）
+                detail = c.get(f"/api/device-exec/sessions/{latest['id']}", headers=ah)
+                self.assertEqual(detail.status_code, 200, detail.text)
+                text = detail.json()["text"]
+                self.assertIn("display version", text)
+                self.assertIn("VRP version output", text)
+                self.assertIn("会话ID", text)
+                self.assertEqual(c.get(f"/api/device-exec/sessions/{latest['id']}", headers=mh).status_code, 403)
                 audits = db.query("SELECT action, detail FROM audit_logs WHERE action IN ('执行设备命令','设备命令被拦截','交互式终端会话') ORDER BY id DESC LIMIT 20")
                 self.assertTrue(any(a["action"] == "执行设备命令" for a in audits))
                 self.assertTrue(any(a["action"] == "设备命令被拦截" for a in audits))

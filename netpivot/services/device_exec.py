@@ -392,5 +392,78 @@ def list_sessions(limit: int = 20) -> list[dict[str, Any]]:
     return rows
 
 
+def format_session_text(row: dict[str, Any]) -> str:
+    """把会话记录格式化为可复制的纯文本日志。"""
+    import json
+
+    lines: list[str] = []
+    lines.append("# NetPivot 设备操作会话日志")
+    lines.append(
+        f"会话ID: {row.get('id')} | 用户: {row.get('username', '')} ({row.get('role', '')}) "
+        f"| 来源IP: {row.get('client_ip') or '-'}"
+    )
+    lines.append(
+        f"设备: {row.get('device_name') or row.get('device_ip') or '-'} ({row.get('device_ip') or '-'}) "
+        f"| 厂商: {row.get('vendor') or '-'} | 网络: {row.get('network_name') or '-'}"
+    )
+    mode = "只读" if row.get("mode") == "readonly" else "完整"
+    lines.append(
+        f"模式: {mode} | 开始: {row.get('started_at', '')} | 结束: {row.get('ended_at', '')} "
+        f"| 时长: {(row.get('duration_ms') or 0) / 1000:.1f}s | 命令数: {row.get('command_count') or 0} "
+        f"| 状态: {row.get('status') or '-'}"
+    )
+    if row.get("error"):
+        lines.append(f"错误: {row.get('error')}")
+    lines.append("--- 会话记录 ---")
+    try:
+        items = json.loads(row.get("transcript") or "[]")
+    except Exception:  # noqa: BLE001
+        items = []
+    if not isinstance(items, list):
+        items = []
+    if not items:
+        lines.append("(无命令执行记录)")
+    for it in items:
+        if not isinstance(it, dict):
+            continue
+        ts = it.get("ts", "")
+        cmd = it.get("command", "")
+        lines.append(f"[{ts}] $ {cmd}")
+        if it.get("blocked"):
+            lines.append(f"[被安全策略拦截] {it['blocked']}")
+        elif it.get("error"):
+            lines.append(f"[执行失败] {it['error']}")
+        else:
+            out = it.get("output") or ""
+            if out:
+                lines.append(str(out))
+    return "\n".join(lines)
+
+
+def get_session_detail(session_id: Any, user: dict[str, Any]) -> dict[str, Any]:
+    """读取单次交互会话日志；仅管理员或会话所属用户可查看。"""
+    try:
+        sid = int(session_id)
+    except (TypeError, ValueError) as exc:
+        raise DeviceExecError("无效的会话编号") from exc
+    row = db.query_one("SELECT * FROM device_exec_sessions WHERE id = ?", (sid,))
+    if not row:
+        raise DeviceExecError("会话记录不存在")
+    role = (user or {}).get("role", "")
+    username = (user or {}).get("username", "")
+    if role != "admin" and row.get("username") != username:
+        raise PermissionError("仅管理员或会话所属用户可以查看该会话日志")
+    return {
+        "id": row.get("id"), "username": row.get("username"), "role": row.get("role"),
+        "client_ip": row.get("client_ip"), "network_name": row.get("network_name"),
+        "device_id": row.get("device_id"), "device_name": row.get("device_name"),
+        "device_ip": row.get("device_ip"), "vendor": row.get("vendor"), "mode": row.get("mode"),
+        "started_at": row.get("started_at"), "ended_at": row.get("ended_at"),
+        "duration_ms": row.get("duration_ms"), "command_count": row.get("command_count"),
+        "status": row.get("status"), "error": row.get("error"),
+        "text": format_session_text(row),
+    }
+
+
 def now_text() -> str:
     return datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
