@@ -70,7 +70,10 @@
               :key="p.id"
               class="mini-port"
               :class="portClass(p)"
-              :title="portTitle(p, d)"
+              :aria-label="portTitle(p, d)"
+              @mouseenter="showTip($event, p, d)"
+              @mousemove="moveTip"
+              @mouseleave="hideTip"
             ></span>
           </div>
           <div class="wall-foot">
@@ -139,7 +142,10 @@
           :key="p.id"
           class="port-tile"
           :class="[portClass(p), { selected: activePort && activePort.id === p.id }]"
-          :title="portTitle(p, selectedDevice)"
+          :aria-label="portTitle(p, selectedDevice)"
+          @mouseenter="showTip($event, p, selectedDevice)"
+          @mousemove="moveTip"
+          @mouseleave="hideTip"
           @click="openPort(p)"
         >
           <div class="pt-top">
@@ -173,7 +179,10 @@
             :key="p.id"
             class="port-tile is-logical"
             :class="[portClass(p), { selected: activePort && activePort.id === p.id }]"
-            :title="portTitle(p, selectedDevice)"
+            :aria-label="portTitle(p, selectedDevice)"
+            @mouseenter="showTip($event, p, selectedDevice)"
+            @mousemove="moveTip"
+            @mouseleave="hideTip"
             @click="openPort(p)"
           >
             <div class="pt-top">
@@ -263,11 +272,74 @@
         <div v-else class="muted" style="padding: 8px 0">该端口当前未学习到终端 MAC 地址；可查看 LLDP 邻居或端口描述判断连接对象。</div>
       </template>
     </el-drawer>
+
+    <!-- 端口悬浮信息卡 -->
+    <div
+      v-if="tip.visible && tip.port && tip.device"
+      ref="tipEl"
+      class="port-tip"
+      :style="{ left: tip.x + 'px', top: tip.y + 'px' }"
+    >
+      <div class="ptip-head">
+        <span class="ptip-name mono">{{ tip.port.name }}</span>
+        <span class="ptip-state" :class="'ps-' + tip.port.status">
+          {{ tip.port.status === 'up' ? 'UP' : tip.port.status === 'down' ? 'DOWN' : (tip.port.phy_status || '未知') }}
+        </span>
+      </div>
+      <div class="ptip-dev">
+        {{ tip.device.hostname }}<span v-if="tip.device.device_ip" class="mono"> · {{ tip.device.device_ip }}</span>
+      </div>
+      <div class="ptip-rows">
+        <div class="ptip-row">
+          <span class="ptip-k">类型</span>
+          <span class="ptip-v">{{ tip.port.logical ? `逻辑接口 · ${logicalKind(tip.port)}` : '物理端口' }}</span>
+        </div>
+        <div class="ptip-row">
+          <span class="ptip-k">状态</span>
+          <span class="ptip-v mono">{{ tip.port.phy_status || '-' }} / {{ tip.port.proto_status || '-' }}</span>
+        </div>
+        <div v-if="tip.port.speed || tip.port.duplex" class="ptip-row">
+          <span class="ptip-k">速率/双工</span>
+          <span class="ptip-v">{{ tip.port.speed || '-' }}{{ tip.port.duplex ? ' / ' + tip.port.duplex : '' }}</span>
+        </div>
+        <div v-if="tip.port.mode || tip.port.vlan" class="ptip-row">
+          <span class="ptip-k">模式/VLAN</span>
+          <span class="ptip-v">{{ tip.port.mode || '-' }} · {{ tip.port.vlan || '-' }}</span>
+        </div>
+        <div v-if="tip.port.description" class="ptip-row">
+          <span class="ptip-k">描述</span>
+          <span class="ptip-v">{{ tip.port.description }}</span>
+        </div>
+        <div v-if="Math.max(tip.port.in_util || 0, tip.port.out_util || 0) > 0" class="ptip-row">
+          <span class="ptip-k">利用率</span>
+          <span class="ptip-v">入 {{ tip.port.in_util || 0 }}% / 出 {{ tip.port.out_util || 0 }}%</span>
+        </div>
+        <div v-if="(tip.port.in_errors || 0) + (tip.port.out_errors || 0) > 0" class="ptip-row">
+          <span class="ptip-k">错包</span>
+          <span class="ptip-v err">入 {{ tip.port.in_errors || 0 }} / 出 {{ tip.port.out_errors || 0 }}</span>
+        </div>
+        <div v-if="tip.port.stp_state" class="ptip-row">
+          <span class="ptip-k">STP</span>
+          <span class="ptip-v" :class="{ err: tip.port.stp_blocking }">
+            {{ tip.port.stp_state }}{{ tip.port.stp_role ? ' (' + tip.port.stp_role + ')' : '' }}
+          </span>
+        </div>
+        <div v-if="tip.port.neighbor" class="ptip-row">
+          <span class="ptip-k">LLDP 对端</span>
+          <span class="ptip-v">{{ tip.port.neighbor.device }}<span v-if="tip.port.neighbor.interface" class="mono"> · {{ tip.port.neighbor.interface }}</span></span>
+        </div>
+        <div v-if="tip.port.terminal_count" class="ptip-row">
+          <span class="ptip-k">接入终端</span>
+          <span class="ptip-v">{{ tip.port.terminal_count }} 个<span v-if="tip.port.terminals?.[0]?.ip" class="mono"> · {{ tip.port.terminals[0].ip }}</span></span>
+        </div>
+      </div>
+      <div class="ptip-foot">点击查看完整详情与终端列表</div>
+    </div>
   </div>
 </template>
 
 <script setup>
-import { computed, onMounted, ref, watch } from 'vue'
+import { computed, onMounted, reactive, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { ElMessage } from 'element-plus'
 import { Refresh, Search, ArrowLeft } from '@element-plus/icons-vue'
@@ -373,6 +445,46 @@ function statusLabel(s) {
   return { free: '空闲', allocated: '已分配', reserved: '保留', observed: '未登记' }[s] || (s ? '未登记' : '-')
 }
 
+// ---------- 端口悬浮信息卡（多行结构化展示，自动避让视口边缘） ----------
+const tip = reactive({ visible: false, x: 0, y: 0, port: null, device: null })
+const tipEl = ref(null)
+let tipX = 0
+let tipY = 0
+
+function positionTip() {
+  if (!tip.visible) return
+  const el = tipEl.value
+  const w = el?.offsetWidth || 270
+  const h = el?.offsetHeight || 220
+  let x = tipX + 16
+  let y = tipY + 16
+  if (x + w > window.innerWidth - 8) x = tipX - w - 12
+  if (y + h > window.innerHeight - 8) y = tipY - h - 12
+  tip.x = Math.max(8, x)
+  tip.y = Math.max(8, y)
+}
+
+function showTip(ev, p, d) {
+  if (!p || !d) return
+  tipX = ev.clientX
+  tipY = ev.clientY
+  tip.port = p
+  tip.device = d
+  tip.visible = true
+  requestAnimationFrame(positionTip)
+}
+
+function moveTip(ev) {
+  if (!tip.visible) return
+  tipX = ev.clientX
+  tipY = ev.clientY
+  positionTip()
+}
+
+function hideTip() {
+  tip.visible = false
+}
+
 async function loadWall() {
   if (!network.value) return
   loading.value = true
@@ -421,6 +533,7 @@ function backToWall() {
 }
 
 function openPort(p) {
+  hideTip()
   activePort.value = p
   drawerVisible.value = true
 }
@@ -776,6 +889,83 @@ html.dark .port-tile { background: #111827; border-color: #1f2937; }
 html.dark .mini-ports { background: #0f172a; }
 html.dark .wall-foot b { color: #e5e7eb; }
 html.dark .port-tile.is-logical { background: #17132a; border-color: #322a52; }
+.port-tip {
+  position: fixed;
+  z-index: 3000;
+  width: 290px;
+  max-width: calc(100vw - 16px);
+  padding: 10px 12px 8px;
+  border-radius: 10px;
+  background: rgba(15, 23, 42, 0.96);
+  color: #e2e8f0;
+  font-size: 12px;
+  line-height: 1.5;
+  box-shadow: 0 12px 32px rgba(2, 6, 23, 0.38), 0 0 0 1px rgba(148, 163, 184, 0.18);
+  pointer-events: none;
+}
+.ptip-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 2px;
+}
+.ptip-name {
+  font-size: 13px;
+  font-weight: 600;
+  color: #f8fafc;
+  word-break: break-all;
+}
+.ptip-state {
+  flex-shrink: 0;
+  padding: 1px 7px;
+  border-radius: 999px;
+  font-size: 10.5px;
+  font-weight: 700;
+  letter-spacing: 0.02em;
+}
+.ptip-state.ps-up { background: rgba(34, 197, 94, 0.2); color: #86efac; }
+.ptip-state.ps-down { background: rgba(148, 163, 184, 0.2); color: #cbd5e1; }
+.ptip-state.ps-unknown { background: rgba(245, 158, 11, 0.2); color: #fcd34d; }
+.ptip-dev {
+  font-size: 11px;
+  color: #94a3b8;
+  padding-bottom: 6px;
+  margin-bottom: 6px;
+  border-bottom: 1px solid rgba(148, 163, 184, 0.18);
+  word-break: break-all;
+}
+.ptip-rows {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+.ptip-row {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+}
+.ptip-k {
+  flex: 0 0 58px;
+  color: #94a3b8;
+  font-size: 11px;
+  padding-top: 1px;
+}
+.ptip-v {
+  flex: 1;
+  min-width: 0;
+  color: #f1f5f9;
+  word-break: break-word;
+}
+.ptip-v.err { color: #fca5a5; font-weight: 600; }
+.ptip-foot {
+  margin-top: 7px;
+  padding-top: 6px;
+  border-top: 1px solid rgba(148, 163, 184, 0.18);
+  font-size: 10.5px;
+  color: #64748b;
+}
+
 html.dark .section-title { color: #e2e8f0; }
 html.dark .section-head.logical-head { border-top-color: #1f2937; }
 </style>
