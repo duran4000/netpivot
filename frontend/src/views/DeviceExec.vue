@@ -114,7 +114,8 @@
             </div>
           </div>
           <div class="term-tip muted">
-            支持：回车执行、Tab 补全（命令/子命令/接口名）、退格删除、↑/↓ 历史命令、Ctrl+C 清空当前输入；命令以行模式发送并自动处理分页提示；输出全文实时显示并录制入库。
+            支持：回车执行、Tab 补全（命令/子命令/接口名）、退格删除、↑/↓ 历史命令、Ctrl+C 清空当前输入；命令以行模式发送并自动处理分页提示；输出全文实时显示并录制入库。<br />
+            切换到其他菜单后会话保持连接，返回本页可继续操作；退出登录、关闭页面或空闲/超时会自动断开。
           </div>
         </el-tab-pane>
 
@@ -174,7 +175,7 @@
 </template>
 
 <script setup>
-import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
+import { computed, nextTick, onActivated, onBeforeUnmount, onDeactivated, onMounted, reactive, ref, watch } from 'vue'
 import { ElMessage } from 'element-plus'
 import {
   Refresh, CaretRight, VideoPlay, Delete, Connection, SwitchButton, Monitor, CopyDocument, Download,
@@ -184,6 +185,8 @@ import { FitAddon } from '@xterm/addon-fit'
 import '@xterm/xterm/css/xterm.css'
 import { get, post, shortPort } from '../api'
 import { appState, isAdmin as checkAdmin } from '../store'
+
+defineOptions({ name: 'DeviceExec' })
 
 const isAdmin = computed(() => checkAdmin())
 const devices = ref([])
@@ -816,6 +819,32 @@ function onTabChange(name) {
 }
 
 onMounted(loadDevices)
+
+// 页面通过 keep-alive 缓存：切换到其他菜单时保持终端连接与内容，返回时自适应尺寸并聚焦
+onActivated(() => {
+  if (tab.value === 'interactive') {
+    nextTick(() => {
+      ensureTerminal()
+      setTimeout(() => {
+        try { fitAddon.fit() } catch { /* ignore */ }
+        if (connected.value) {
+          try { term.focus() } catch { /* ignore */ }
+        }
+      }, 60)
+    })
+  }
+})
+
+onDeactivated(() => {
+  try { if (term) term.blur() } catch { /* ignore */ }
+})
+
+// 退出登录 / 登录失效时主动断开（组件真正销毁前也会触发）
+watch(() => appState.auth.token, (t) => {
+  if (!t && (connected.value || connecting.value || ws)) {
+    cleanupWs()
+  }
+})
 
 onBeforeUnmount(() => {
   if (ws && ws.readyState === WebSocket.OPEN) {
