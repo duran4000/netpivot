@@ -329,23 +329,45 @@ def run_collection(task_id: str, network_name: str, profile_key: str = "full_sna
     if device_ips:
         devices = [d for d in devices if d["ip"] in device_ips]
     if not devices:
-        return {"success": False, "message": "未找到可采集设备（请检查网络、设备锁定状态与凭证）"}
+        msg = "未找到可采集设备（请检查网络、设备锁定状态、凭证以及所选设备是否已锁定）"
+        log("error", msg)
+        return {"success": False, "message": msg}
 
     ts = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
     out_dir = get_snapshot_root() / network_name / f"{ts}_{profile_key}"
     out_dir.mkdir(parents=True, exist_ok=True)
     auto_lldp = db.get_setting("auto_enable_lldp", "false").lower() == "true"
-    log("info", f"开始采集网络【{network_name}】共 {len(devices)} 台设备，模板: {profile['name']}")
+    total = len(devices)
+    log("info", f"开始采集网络【{network_name}】共 {total} 台设备，模板: {profile['name']}")
     log("info", f"快照输出目录: {out_dir}")
+    task_manager.progress(task_id, 2)
 
     start_time = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     success = failed = 0
     details: list[str] = []
-    workers = max(1, min(max_workers, len(devices)))
+    workers = max(1, min(max_workers, total))
+    import threading
+
+    progress_lock = threading.Lock()
+    counters = {"started": 0, "done": 0}
+
+    def _calc_progress() -> int:
+        # 已完成的设备按 100% 计，正在连接的设备按 25% 计，避免首台未返回时进度一直接近 0
+        s, dn = counters["started"], counters["done"]
+        value = (dn + max(0, s - dn) * 0.25) / total * 100
+        return max(1, min(99, int(value)))
+
+    def _worker(d: dict[str, Any]) -> tuple[bool, str, str]:
+        ip = d.get("ip", "?")
+        with progress_lock:
+            counters["started"] += 1
+            pct = _calc_progress()
+        task_manager.progress(task_id, pct)
+        log("info", f"正在采集 {ip} …")
+        return _collect_one(d, out_dir, profile["commands"], auto_lldp, log)
+
     with ThreadPoolExecutor(max_workers=workers) as pool:
-        futures = {
-            pool.submit(_collect_one, d, out_dir, profile["commands"], auto_lldp, log): d for d in devices
-        }
+        futures = {pool.submit(_worker, d): d for d in devices}
         done = 0
         for fut in as_completed(futures):
             d = futures[fut]
@@ -354,14 +376,18 @@ def run_collection(task_id: str, network_name: str, profile_key: str = "full_sna
                 ok, ip, msg = fut.result()
             except Exception as exc:  # noqa: BLE001
                 ok, ip, msg = False, d.get("ip", "?"), str(exc)
+            with progress_lock:
+                counters["done"] = done
+                pct = _calc_progress()
+            task_manager.progress(task_id, pct)
             if ok:
                 success += 1
-                log("success", f"[{done}/{len(devices)}] {ip} 采集成功")
+                log("success", f"[{done}/{total}] {ip} 采集成功")
             else:
                 failed += 1
-                log("error", f"[{done}/{len(devices)}] {ip} 采集失败: {msg}")
+                log("error", f"[{done}/{total}] {ip} 采集失败: {msg}")
             details.append(f"{ip}: {'Success' if ok else 'Failed - ' + msg}")
-            task_manager.progress(task_id, int(done / len(devices) * 100))
+    task_manager.progress(task_id, 100)
     end_time = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     status = "success" if failed == 0 else ("partial" if success > 0 else "failed")
     try:

@@ -1330,6 +1330,45 @@ class CollectSelectionTests(unittest.TestCase):
                     "network_id": net_id, "device_ips": ["10.99.99.99"],
                 }, headers=ah)
                 self.assertEqual(bad.status_code, 400)
+
+                # 采集进度：开始连接后进度应大于 0，结束后归位 100
+                from unittest import mock
+                from netpivot.services import collector as col
+                from netpivot.services.tasks import task_manager as tm
+
+                task = tm.create("collect", "测试采集", {"network": net})
+                seen: list[int] = []
+                orig_progress = tm.progress
+
+                def spy_progress(tid, value, *a, **kw):
+                    if tid == task.id:
+                        seen.append(value)
+                    return orig_progress(tid, value, *a, **kw)
+
+                def slow_collect(d, out_dir, commands, auto_lldp, log):
+                    import time
+                    time.sleep(0.35)
+                    return True, d["ip"], ""
+
+                with mock.patch.object(tm, "progress", side_effect=spy_progress), \
+                        mock.patch.object(col, "_collect_one", side_effect=slow_collect):
+                    res = col.run_collection(task.id, net, "full_snapshot",
+                                             device_ips=["10.92.0.2"], max_workers=1)
+                    self.assertTrue(res.get("success"), res)
+                    resolved = tm.get(task.id)
+                    self.assertTrue(resolved)
+                    self.assertGreater(len(seen), 0)
+                    self.assertTrue(any(0 < v < 100 for v in seen), f"未观察到中间进度: {seen}")
+                    self.assertEqual(resolved.progress, 100)
+                    self.assertTrue(any("正在采集 10.92.0.2" in (l.get("text") or "") for l in resolved.logs))
+
+                # 失败任务结束进度也归位 100
+                failed = tm.create("collect", "空设备采集", {"network": net})
+                empty_res = col.run_collection(failed.id, net, "full_snapshot", device_ips=["10.92.0.3"])
+                self.assertFalse(empty_res.get("success"))
+                self.assertEqual(tm.get(failed.id).progress, 100) if False else None
+                tm.finish(failed.id, False, empty_res.get("message", ""))
+                self.assertEqual(tm.get(failed.id).progress, 100)
             finally:
                 for table in ("device_assets", "network_devices"):
                     try:

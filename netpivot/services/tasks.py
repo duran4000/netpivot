@@ -79,7 +79,8 @@ class TaskManager:
         if not t:
             return
         t.status = "success" if success else "failed"
-        t.progress = 100 if success else t.progress
+        # 任务已结束（无论成败）进度条都归位到 100，避免失败/无设备时一直停在 0
+        t.progress = 100
         t.message = message
         t.result = result
         t.finished_at = time.time()
