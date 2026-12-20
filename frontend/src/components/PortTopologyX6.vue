@@ -35,6 +35,7 @@ import {
   DEV_HEADER_Y,
   buildTopologyModel,
   dagreLayout,
+  layoutPositions,
   type DevicePortSpec,
   type DeviceSpec,
   type LinkSpec,
@@ -574,6 +575,38 @@ function planRoutes(updateExisting: boolean) {
     return pen
   }
 
+  // 交叉惩罚：正交线段与已有走线相交（而非共线重叠）时扣分，引导走线绕行避免十字交叉
+  const crossingPenalty = (pts: Pt[]): number => {
+    let pen = 0
+    for (let i = 0; i < pts.length - 1; i += 1) {
+      const a = pts[i]
+      const b = pts[i + 1]
+      const horiz = Math.abs(a.y - b.y) < 0.5
+      const vert = Math.abs(a.x - b.x) < 0.5
+      if (!horiz && !vert) continue
+      for (const u of used) {
+        const uh = Math.abs(u[1] - u[3]) < 0.5
+        const uv = Math.abs(u[0] - u[2]) < 0.5
+        if (horiz && uv) {
+          const x = u[0]
+          const y = a.y
+          if (x > Math.min(a.x, b.x) + 1 && x < Math.max(a.x, b.x) - 1
+            && y > Math.min(u[1], u[3]) + 1 && y < Math.max(u[1], u[3]) - 1) {
+            pen += 1800
+          }
+        } else if (vert && uh) {
+          const x = a.x
+          const y = u[1]
+          if (x > Math.min(u[0], u[2]) + 1 && x < Math.max(u[0], u[2]) - 1
+            && y > Math.min(a.y, b.y) + 1 && y < Math.max(a.y, b.y) - 1) {
+            pen += 1800
+          }
+        }
+      }
+    }
+    return pen
+  }
+
   for (const l of links) {
     const sSpec = deviceMap[l.source]
     const tSpec = deviceMap[l.target]
@@ -631,7 +664,7 @@ function planRoutes(updateExisting: boolean) {
         }
       }
       const bends = Math.max(0, c.length - 2)
-      const score = hits * 1_000_000 + overlapPenalty(c) + bends * 20 + len * 0.02
+      const score = hits * 1_000_000 + overlapPenalty(c) + crossingPenalty(c) + bends * 20 + len * 0.02
       if (score < bestScore - 0.001) {
         bestScore = score
         best = c
@@ -913,8 +946,9 @@ function applyPositions(pos: PositionMap) {
 
 function autoLayout(direction: 'TB' | 'LR' = props.direction) {
   if (!graph) return
-  const pos = dagreLayout(devices, links, direction)
+  const pos = layoutPositions(devices, links, direction)
   applyPositions(pos)
+  scheduleReplan()
   history?.clean()
   requestAnimationFrame(() => fit())
 }
@@ -968,7 +1002,7 @@ function initGraph() {
   deviceMap = model.deviceMap
   links = model.links
 
-  const positions = dagreLayout(devices, links, props.direction)
+  const positions = layoutPositions(devices, links, props.direction)
   const saved = props.positions || {}
   for (const d of devices) {
     const p = saved[d.id]

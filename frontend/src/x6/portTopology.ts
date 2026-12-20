@@ -545,21 +545,36 @@ interface TreeNeighbor {
 function portTreeLayout(devices: DeviceSpec[], links: LinkSpec[]): PositionMap | null {
   if (!devices.length) return null
   const byId = new Map(devices.map((d) => [d.id, d]))
-  const adj = new Map<string, TreeNeighbor[]>()
-  for (const d of devices) adj.set(d.id, [])
-  const seenPairs = new Set<string>()
-  const pairs: Array<[string, string]> = []
+  const GAP_X = 36
+  const GAP_Y = 92
+  const MAX_ROW_W = 2200
+
+  const roleWeight = (role: string) => {
+    if (role === 'core') return 4
+    if (role === 'aggregation') return 3
+    if (role === 'router' || role === 'firewall') return 2
+    return 1
+  }
+  const labelOf = (id: string) => String(byId.get(id)?.label || id)
+  const pairKey = (a: string, b: string) => (a < b ? `${a}|${b}` : `${b}|${a}`)
+
+  // 同一对设备合并为一条布局边，记录原始链路用于后续端口朝向与列序计算
+  const pairLinks = new Map<string, LinkSpec[]>()
   for (const l of links) {
     if (!byId.has(l.source) || !byId.has(l.target) || l.source === l.target) continue
-    const pair = l.source < l.target ? `${l.source}|${l.target}` : `${l.target}|${l.source}`
-    if (seenPairs.has(pair)) continue
-    seenPairs.add(pair)
-    pairs.push([l.source, l.target])
-    adj.get(l.source)!.push({ other: l.target, row: l.sourceRow, col: l.sourceCol })
-    adj.get(l.target)!.push({ other: l.source, row: l.targetRow, col: l.targetCol })
+    const key = pairKey(l.source, l.target)
+    if (!pairLinks.has(key)) pairLinks.set(key, [])
+    pairLinks.get(key)!.push(l)
+  }
+  const nbrs = new Map<string, string[]>()
+  for (const d of devices) nbrs.set(d.id, [])
+  for (const key of pairLinks.keys()) {
+    const [a, b] = key.split('|')
+    if (!nbrs.get(a)!.includes(b)) nbrs.get(a)!.push(b)
+    if (!nbrs.get(b)!.includes(a)) nbrs.get(b)!.push(a)
   }
 
-  // 连通分量
+  // 连通分量、根节点与 BFS 层级（用于决定链路两端端口所在行）
   const visited = new Set<string>()
   const components: string[][] = []
   for (const d of devices) {
@@ -570,187 +585,265 @@ function portTreeLayout(devices: DeviceSpec[], links: LinkSpec[]): PositionMap |
     while (stack.length) {
       const id = stack.pop()!
       comp.push(id)
-      for (const nb of adj.get(id) || []) {
-        if (!visited.has(nb.other)) {
-          visited.add(nb.other)
-          stack.push(nb.other)
+      for (const nb of nbrs.get(id) || []) {
+        if (!visited.has(nb)) {
+          visited.add(nb)
+          stack.push(nb)
         }
       }
     }
     components.push(comp)
   }
-  // 只处理森林（每个连通分量都是树），有环则回退 dagre
+
+  const depth = new Map<string, number>()
+  const parent = new Map<string, string | null>()
+  const children = new Map<string, string[]>()
+  const roots: string[] = []
   for (const comp of components) {
-    const set = new Set(comp)
-    if (comp.length > 1) {
-      let cnt = 0
-      for (const [a, b] of pairs) if (set.has(a) && set.has(b)) cnt += 1
-      if (cnt !== comp.length - 1) return null
-    }
-  }
-
-  const GAP_X = 44
-  const GAP_Y = 112
-  const placed = new Map<string, { x: number; y: number }>()
-  let cursorX = 0
-  let maxBottom = -Infinity
-  let minTop = Infinity
-
-  const roleWeight = (role: string) => {
-    if (role === 'core') return 4
-    if (role === 'aggregation') return 3
-    if (role === 'router' || role === 'firewall') return 2
-    return 1
-  }
-
-  for (const comp of components) {
-    const set = new Set(comp)
-    const compRoot =
-      comp
-        .slice()
-        .sort((a, b) => {
-          const da = (adj.get(a) || []).length
-          const db = (adj.get(b) || []).length
-          if (db !== da) return db - da
-          const ra = roleWeight(byId.get(a)!.role)
-          const rb = roleWeight(byId.get(b)!.role)
-          if (rb !== ra) return rb - ra
-          return parseInt(a.replace(/\D/g, ''), 10) - parseInt(b.replace(/\D/g, ''), 10)
-        })[0]
-
-    // 建立父子关系
-    const parent = new Map<string, string | null>([[compRoot, null]])
-    const children = new Map<string, TreeNeighbor[]>()
-    const queue = [compRoot]
+    const root = comp
+      .slice()
+      .sort((a, b) => {
+        const da = byId.get(a)!
+        const db = byId.get(b)!
+        const ma = (da.managed ? 1 : 0) - (db.managed ? 1 : 0)
+        if (ma !== 0) return -ma
+        const ra = roleWeight(da.role) - roleWeight(db.role)
+        if (ra !== 0) return -ra
+        const dega = (nbrs.get(a) || []).length
+        const degb = (nbrs.get(b) || []).length
+        if (degb !== dega) return degb - dega
+        return naturalCompare(labelOf(a), labelOf(b))
+      })[0]
+    roots.push(root)
+    parent.set(root, null)
+    depth.set(root, 0)
+    children.set(root, [])
+    const queue = [root]
     while (queue.length) {
       const cur = queue.shift()!
-      const kids = (adj.get(cur) || []).filter((nb) => nb.other !== parent.get(cur))
-      kids.sort((a, b) => {
-        if (a.row !== b.row) return a.row === 'top' ? -1 : 1
-        if (a.col !== b.col) return a.col - b.col
-        return parseInt(a.other.replace(/\D/g, ''), 10) - parseInt(b.other.replace(/\D/g, ''), 10)
-      })
-      children.set(cur, kids)
-      for (const k of kids) {
-        if (!set.has(k.other) || parent.has(k.other)) return null
-        parent.set(k.other, cur)
-        queue.push(k.other)
+      for (const nb of nbrs.get(cur) || []) {
+        if (parent.has(nb)) continue
+        parent.set(nb, cur)
+        depth.set(nb, (depth.get(cur) || 0) + 1)
+        children.set(nb, [])
+        children.get(cur)!.push(nb)
+        queue.push(nb)
       }
     }
-    if (parent.size !== comp.length) return null
+  }
 
-    // 子树宽度（按子节点自然顺序横向排开）
-    const subW = new Map<string, number>()
-    const calcW = (id: string): number => {
-      const d = byId.get(id)!
-      const kids = children.get(id) || []
-      if (!kids.length) {
-        subW.set(id, d.width)
-        return d.width
-      }
-      let sum = 0
-      kids.forEach((k, i) => {
-        sum += calcW(k.other) + (i ? GAP_X : 0)
-      })
-      const w = Math.max(d.width, sum)
-      subW.set(id, w)
-      return w
+  // 两遍法第一步：按层级重新分配端口行，父节点链路端口放底排、子节点端口放顶排，
+  // 这样所有父子链路都从父卡片下沿引出、进入子卡片上沿，避免绕卡片大回环。
+  const forced = new Map<string, Map<string, 'top' | 'bottom'>>()
+  const forceRow = (id: string, portKey: string, row: 'top' | 'bottom') => {
+    if (!id || !portKey) return
+    if (!forced.has(id)) forced.set(id, new Map())
+    forced.get(id)!.set(portKey, row)
+  }
+  for (const l of links) {
+    const dS = depth.get(l.source)
+    const dT = depth.get(l.target)
+    if (dS === undefined || dT === undefined || l.source === l.target) continue
+    if (dS < dT) {
+      forceRow(l.source, l.sourcePortKey, 'bottom')
+      forceRow(l.target, l.targetPortKey, 'top')
+    } else if (dT < dS) {
+      forceRow(l.source, l.sourcePortKey, 'top')
+      forceRow(l.target, l.targetPortKey, 'bottom')
     }
-    const compW = calcW(compRoot)
-
-    const rel = new Map<string, { x: number; y: number }>()
-    const place = (id: string, left: number, y: number): number => {
-      const d = byId.get(id)!
-      const kids = children.get(id) || []
-      const sw = subW.get(id)!
-      if (!kids.length) {
-        rel.set(id, { x: left + (sw - d.width) / 2, y })
-        return left + sw
-      }
-      let total = 0
-      kids.forEach((k, i) => {
-        total += subW.get(k.other)! + (i ? GAP_X : 0)
-      })
-      let x = left + Math.max(0, (sw - total) / 2)
-      const start = x
-      kids.forEach((k, i) => {
-        if (i) x += GAP_X
-        const kd = byId.get(k.other)!
-        const dir = k.row === 'top' ? -1 : 1
-        const ky = dir < 0 ? y - GAP_Y - kd.height : y + d.height + GAP_Y
-        x = place(k.other, x, ky)
-      })
-      const center = (start + x) / 2
-      rel.set(id, { x: center - d.width / 2, y })
-      return left + sw
+  }
+  for (const d of devices) {
+    if (!d.ports.length) continue
+    const fm = forced.get(d.id) || new Map<string, 'top' | 'bottom'>()
+    const top: DevicePortSpec[] = []
+    const bottom: DevicePortSpec[] = []
+    const rest: DevicePortSpec[] = []
+    for (const p of d.ports) {
+      const f = fm.get(p.key)
+      if (f === 'top') top.push(p)
+      else if (f === 'bottom') bottom.push(p)
+      else rest.push(p)
     }
-    place(compRoot, 0, 0)
+    for (const p of rest) {
+      if (top.length <= bottom.length) top.push(p)
+      else bottom.push(p)
+    }
+    top.sort((a, b) => naturalCompare(a.key, b.key))
+    bottom.sort((a, b) => naturalCompare(a.key, b.key))
+    const cols = Math.max(top.length, bottom.length, 1)
+    const hasBottom = bottom.length > 0
+    const width = PORT_PAD_X * 2 + cols * PORT_CELL_W + (cols - 1) * PORT_GAP_X
+    const height = hasBottom ? DEV_NODE_2ROW_H : DEV_NODE_1ROW_H
+    d.width = width
+    d.height = height
+    const assign = (arr: DevicePortSpec[], row: 'top' | 'bottom') => {
+      arr.forEach((p, col) => {
+        const cellX = PORT_PAD_X + col * (PORT_CELL_W + PORT_GAP_X)
+        const cellY = row === 'top' ? PORT_TOP_Y : PORT_BOTTOM_Y
+        p.row = row
+        p.col = col
+        p.cellX = cellX
+        p.cellY = cellY
+        p.x = cellX + PORT_CELL_W / 2
+        p.y = row === 'top' ? 0 : height
+      })
+    }
+    assign(top, 'top')
+    assign(bottom, 'bottom')
+    d.ports = [...top, ...bottom]
+  }
+  for (const l of links) {
+    const s = byId.get(l.source)
+    const t = byId.get(l.target)
+    if (!s || !t) continue
+    const sp = l.sourcePortKey ? s.portByKey[l.sourcePortKey] : null
+    const tp = l.targetPortKey ? t.portByKey[l.targetPortKey] : null
+    l.sourceRow = sp ? sp.row : ''
+    l.targetRow = tp ? tp.row : ''
+    l.sourceCol = sp ? sp.col : 0
+    l.targetCol = tp ? tp.col : 0
+  }
 
-    // 计算组件包围盒并做水平打包
+  // 子节点按父节点上的端口列号从左到右排序，使扇出连线顺序与端口顺序一致、互不交叉
+  const pairCol = new Map<string, number>()
+  for (const [key, ls] of pairLinks.entries()) {
+    const [a, b] = key.split('|')
+    for (const [id, other] of [[a, b], [b, a]] as Array<[string, string]>) {
+      const cols = ls.map((l) => (l.source === id ? l.sourceCol : l.targetCol))
+      pairCol.set(`${id}>${other}`, cols.reduce((s, x) => s + x, 0) / Math.max(1, cols.length))
+    }
+  }
+  for (const id of children.keys()) {
+    children.get(id)!.sort((a, b) => {
+      const ca = pairCol.get(`${id}>${a}`) ?? 0
+      const cb = pairCol.get(`${id}>${b}`) ?? 0
+      if (Math.abs(ca - cb) > 0.01) return ca - cb
+      return naturalCompare(labelOf(a), labelOf(b))
+    })
+  }
+
+  interface Block {
+    id: string
+    w: number
+    h: number
+    kids: Array<{ id: string; block: Block }>
+    grid: boolean
+    cols: number
+    rowW: number
+    rowH: number
+    cellW: number
+    cellH: number
+  }
+  const placed = new Map<string, { x: number; y: number }>()
+  const compLayouts: Array<{ positions: Map<string, { x: number; y: number }>; w: number; h: number }> = []
+  const measureCache = new Map<string, Block>()
+  const measure = (id: string): Block => {
+    const cached = measureCache.get(id)
+    if (cached) return cached
+    const d = byId.get(id)!
+    const kidIds = children.get(id) || []
+    if (!kidIds.length) {
+      const b: Block = { id, w: d.width, h: d.height, kids: [], grid: false, cols: 1, rowW: d.width, rowH: 0, cellW: 0, cellH: 0 }
+      measureCache.set(id, b)
+      return b
+    }
+    const kids = kidIds.map((k) => ({ id: k, block: measure(k) }))
+    const allLeaf = kidIds.every((k) => (children.get(k) || []).length === 0)
+    const allUnmanaged = kidIds.every((k) => !byId.get(k)!.managed)
+    const grid = allLeaf && kids.length > 3 && (allUnmanaged || kids.length > 8)
+    let rowW = 0
+    let rowH = 0
+    let cols = kids.length
+    let cellW = 0
+    let cellH = 0
+    if (grid) {
+      cols = allUnmanaged ? (kids.length <= 8 ? 2 : 3) : Math.max(2, Math.ceil(Math.sqrt(kids.length)))
+      cellW = Math.max(...kids.map((k) => k.block.w)) + GAP_X
+      cellH = Math.max(...kids.map((k) => k.block.h)) + GAP_Y
+      const rows = Math.ceil(kids.length / cols)
+      rowW = cols * cellW - GAP_X
+      rowH = rows * cellH - GAP_Y
+    } else {
+      rowW = kids.reduce((s, k) => s + k.block.w, 0) + GAP_X * Math.max(0, kids.length - 1)
+      rowH = Math.max(...kids.map((k) => k.block.h))
+    }
+    const b: Block = { id, w: Math.max(d.width, rowW), h: d.height + GAP_Y + rowH, kids, grid, cols, rowW, rowH, cellW, cellH }
+    measureCache.set(id, b)
+    return b
+  }
+  const place = (id: string, left: number, top: number, out: Map<string, { x: number; y: number }>) => {
+    const d = byId.get(id)!
+    const m = measure(id)
+    out.set(id, { x: Math.round(left + (m.w - d.width) / 2), y: Math.round(top) })
+    if (!m.kids.length) return
+    const blockTop = top + d.height + GAP_Y
+    if (m.grid) {
+      const gridLeft = left + (m.w - m.rowW) / 2
+      m.kids.forEach((k, i) => {
+        const r = Math.floor(i / m.cols)
+        const c = i % m.cols
+        const cx = gridLeft + c * m.cellW + (m.cellW - GAP_X - k.block.w) / 2
+        const cy = blockTop + r * m.cellH + (m.cellH - GAP_Y - k.block.h) / 2
+        place(k.id, cx, cy, out)
+      })
+    } else {
+      let x = left + (m.w - m.rowW) / 2
+      for (const k of m.kids) {
+        place(k.id, x, blockTop + (m.rowH - k.block.h) / 2, out)
+        x += k.block.w + GAP_X
+      }
+    }
+  }
+  for (const comp of components) {
+    const root = roots[components.indexOf(comp)]
+    const positions = new Map<string, { x: number; y: number }>()
+    measure(root)
+    place(root, 0, 0, positions)
     let minX = Infinity
-    let maxX = -Infinity
     let minY = Infinity
+    let maxX = -Infinity
     let maxY = -Infinity
-    for (const id of comp) {
-      const p = rel.get(id)!
+    for (const [id, p] of positions.entries()) {
       const d = byId.get(id)!
       minX = Math.min(minX, p.x)
-      maxX = Math.max(maxX, p.x + d.width)
       minY = Math.min(minY, p.y)
+      maxX = Math.max(maxX, p.x + d.width)
       maxY = Math.max(maxY, p.y + d.height)
     }
-    for (const id of comp) {
-      const p = rel.get(id)!
-      placed.set(id, {
-        x: Math.round(cursorX - minX + p.x),
-        y: Math.round(-minY + p.y),
-      })
-    }
-    cursorX += maxX - minX
-    // 校验组件间/内部节点无重叠（留 12px 间隔）
-    const ids = comp.slice()
-    for (let i = 0; i < ids.length; i += 1) {
-      for (let j = i + 1; j < ids.length; j += 1) {
-        const a = placed.get(ids[i])!
-        const da = byId.get(ids[i])!
-        const b = placed.get(ids[j])!
-        const db = byId.get(ids[j])!
-        const overlapX = a.x < b.x + db.width + 12 && b.x < a.x + da.width + 12
-        const overlapY = a.y < b.y + db.height + 12 && b.y < a.y + da.height + 12
-        if (overlapX && overlapY) return null
-      }
-    }
-    // 校验组件内也没有因为上下层级错位导致的重叠
-    let cMinX = Infinity
-    let cMaxX = -Infinity
-    let cMaxY = -Infinity
-    for (const id of comp) {
-      const p = placed.get(id)!
-      const d = byId.get(id)!
-      cMinX = Math.min(cMinX, p.x)
-      cMaxX = Math.max(cMaxX, p.x + d.width)
-      cMaxY = Math.max(cMaxY, p.y + d.height)
-      if (p.y < 0) return null
-    }
-    minTop = Math.min(minTop, 0)
-    maxBottom = Math.max(maxBottom, cMaxY)
-    cursorX = cMaxX + 120
+    compLayouts.push({
+      positions: new Map([...positions.entries()].map(([id, p]) => [id, { x: p.x - minX, y: p.y - minY }])),
+      w: maxX - minX,
+      h: maxY - minY,
+    })
   }
 
-  // 把整体平移到正坐标
-  let allMinX = Infinity
-  let allMinY = Infinity
-  for (const p of placed.values()) {
-    allMinX = Math.min(allMinX, p.x)
-    allMinY = Math.min(allMinY, p.y)
+  // 组件按行紧凑打包，避免整图被拉成一条过长的横线
+  compLayouts.sort((a, b) => b.w * b.h - a.w * a.h)
+  const rows: Array<{ items: typeof compLayouts; w: number; h: number }> = []
+  for (const cl of compLayouts) {
+    let row = rows[rows.length - 1]
+    if (!row || (row.items.length && row.w + 90 + cl.w > MAX_ROW_W)) {
+      row = { items: [], w: 0, h: 0 }
+      rows.push(row)
+    }
+    row.w += (row.items.length ? 90 : 0) + cl.w
+    row.h = Math.max(row.h, cl.h)
+    row.items.push(cl)
+  }
+  const totalW = Math.max(...rows.map((r) => r.w))
+  let y = 0
+  for (const row of rows) {
+    let x = (totalW - row.w) / 2
+    for (const cl of row.items) {
+      for (const [id, p] of cl.positions.entries()) {
+        placed.set(id, { x: Math.round(x + p.x + 32), y: Math.round(y + p.y + 32) })
+      }
+      x += cl.w + 90
+    }
+    y += row.h + 80
   }
   const out: PositionMap = {}
-  for (const [id, p] of placed) {
-    out[id] = { x: Math.round(p.x - allMinX + 32), y: Math.round(p.y - allMinY + 32) }
-  }
-  void compW
-  void maxBottom
-  void minTop
+  for (const [id, p] of placed) out[id] = p
   return out
 }
 
