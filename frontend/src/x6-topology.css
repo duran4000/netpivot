@@ -13,8 +13,18 @@
 }
 
 /* 手工连线模式：端口可拖拽连到另一台设备的端口 */
-.np-x6-wrap.np-x6-connect-mode .np-port-slot {
+.np-x6-wrap.np-x6-connect-mode .np-port-slot,
+.np-x6-wrap.np-x6-connect-mode .x6-port,
+.np-x6-wrap.np-x6-connect-mode .x6-port-body {
   cursor: crosshair;
+}
+.np-x6-wrap.np-x6-connect-mode .x6-port-body:hover {
+  filter: drop-shadow(0 0 4px #0ea5e9);
+}
+.np-x6-wrap.np-x6-connect-mode .x6-port-body.is-connect-target {
+  stroke: #16a34a !important;
+  stroke-width: 2px !important;
+  filter: drop-shadow(0 0 5px #16a34a);
 }
 .np-x6-wrap.np-x6-connect-mode .np-port-slot:hover {
   box-shadow: 0 0 0 2px #0ea5e9;

@@ -1039,24 +1039,57 @@ function endConnectDrag() {
   clearConnectHover()
   window.removeEventListener('pointermove', onConnectMove)
   window.removeEventListener('pointerup', onConnectUp)
+  window.removeEventListener('mousemove', onConnectMove as any)
+  window.removeEventListener('mouseup', onConnectUp as any)
 }
 
-function slotEndpointAt(clientX: number, clientY: number): { nodeId: string; portKey: string; el: HTMLElement } | null {
-  const target = document.elementFromPoint(clientX, clientY) as HTMLElement | null
-  const slot = target?.closest?.('.np-port-slot') as HTMLElement | null
-  const dev = slot?.closest('.np-device') as HTMLElement | null
-  const nodeId = dev?.dataset.nodeId || ''
-  const portKey = slot?.dataset.key || ''
-  if (!slot || !nodeId || !portKey) return null
-  return { nodeId, portKey, el: slot }
+interface PortEndpoint {
+  nodeId: string
+  portKey: string
+  el: HTMLElement
+  rect: DOMRect
+}
+
+function resolveEndpoint(el: Element | null): PortEndpoint | null {
+  if (!el) return null
+  const slot = (el as HTMLElement).closest?.('.np-port-slot') as HTMLElement | null
+  if (slot) {
+    const dev = slot.closest('.np-device') as HTMLElement | null
+    const nodeId = dev?.dataset.nodeId || ''
+    const portKey = slot.dataset.key || ''
+    if (!nodeId || !portKey) return null
+    return { nodeId, portKey, el: slot, rect: slot.getBoundingClientRect() }
+  }
+  // X6 端口圆点（SVG）：<g class="x6-port" port="p3"> / <circle class="x6-port-body" port="p3">
+  const portNode = el.closest?.('.x6-port-body, .x6-port') as Element | null
+  if (portNode) {
+    const x6Node = portNode.closest('.x6-node') as HTMLElement | null
+    const nodeId = x6Node?.getAttribute('data-cell-id') || ''
+    const portId = portNode.getAttribute('port') || (portNode.closest('[port]')?.getAttribute('port') || '')
+    const spec = deviceMap[nodeId]
+    const p = spec?.ports.find((x) => x.portId === portId)
+    if (!spec || !p) return null
+    const slotEl = x6Node?.querySelector(`.np-port-slot[data-key="${CSS.escape(p.key)}"]`) as HTMLElement | null
+    const target = slotEl || (portNode as HTMLElement)
+    return {
+      nodeId, portKey: p.key, el: target,
+      rect: (portNode.querySelector('.x6-port-body') || portNode).getBoundingClientRect(),
+    }
+  }
+  return null
+}
+
+function endpointAt(clientX: number, clientY: number): PortEndpoint | null {
+  return resolveEndpoint(document.elementFromPoint(clientX, clientY))
 }
 
 function onConnectMove(ev: PointerEvent) {
   if (!connectSource || !wrapRef.value) return
+  ev.preventDefault()
   const rect = wrapRef.value.getBoundingClientRect()
   dragLine.x2 = ev.clientX - rect.left
   dragLine.y2 = ev.clientY - rect.top
-  const ep = slotEndpointAt(ev.clientX, ev.clientY)
+  const ep = endpointAt(ev.clientX, ev.clientY)
   const valid = ep && ep.el !== connectSource.el && ep.nodeId !== connectSource.nodeId
   clearConnectHover()
   if (valid && ep) {
@@ -1067,8 +1100,9 @@ function onConnectMove(ev: PointerEvent) {
 
 function onConnectUp(ev: PointerEvent) {
   if (!connectSource) return
+  ev.preventDefault()
   const src = connectSource
-  const ep = slotEndpointAt(ev.clientX, ev.clientY)
+  const ep = endpointAt(ev.clientX, ev.clientY)
   endConnectDrag()
   if (!ep || ep.el === src.el) return
   if (ep.nodeId === src.nodeId) {
@@ -1086,28 +1120,27 @@ function onConnectUp(ev: PointerEvent) {
   })
 }
 
-function onConnectDown(ev: PointerEvent) {
+function onConnectDown(ev: Event) {
   if (!props.connectMode || !wrapRef.value) return
-  const target = ev.target as HTMLElement | null
-  const slot = target?.closest?.('.np-port-slot') as HTMLElement | null
-  if (!slot) return
-  const dev = slot.closest('.np-device') as HTMLElement | null
-  const nodeId = dev?.dataset.nodeId || ''
-  const portKey = slot.dataset.key || ''
-  if (!nodeId || !portKey) return
+  const target = ev.target as Element | null
+  const ep = resolveEndpoint(target)
+  if (!ep) return
   ev.preventDefault()
   ev.stopPropagation()
-  if (typeof ev.stopImmediatePropagation === 'function') ev.stopImmediatePropagation()
+  if (typeof (ev as Event).stopImmediatePropagation === 'function') ev.stopImmediatePropagation()
   const rect = wrapRef.value.getBoundingClientRect()
-  const sr = slot.getBoundingClientRect()
-  connectSource = { nodeId, portKey, el: slot }
+  const sr = ep.rect
+  connectSource = { nodeId: ep.nodeId, portKey: ep.portKey, el: ep.el }
   dragLine.x1 = sr.left + sr.width / 2 - rect.left
   dragLine.y1 = sr.top + sr.height / 2 - rect.top
   dragLine.x2 = dragLine.x1
   dragLine.y2 = dragLine.y1
   dragLine.active = true
+  // 同时阻止 X6 把端口上的按压缩成设备拖拽
   window.addEventListener('pointermove', onConnectMove)
   window.addEventListener('pointerup', onConnectUp)
+  window.addEventListener('mousemove', onConnectMove as any)
+  window.addEventListener('mouseup', onConnectUp as any)
 }
 
 function disposeGraph() {
@@ -1148,7 +1181,8 @@ function initGraph() {
     panning: { enabled: true, modifiers: null, eventTypes: ['leftMouseDown'] },
     mousewheel: { enabled: true, modifiers: null, zoomAtMousePosition: true, factor: 1.1, minScale: 0.2, maxScale: 2.5 },
     interacting: {
-      nodeMovable: true,
+      // 手工连线模式下禁用节点拖拽，避免在端口上按下时拖动整台设备
+      nodeMovable: !props.connectMode,
       edgeMovable: false,
       edgeLabelMovable: false,
       arrowheadMovable: false,
@@ -1234,6 +1268,7 @@ watch(
 onMounted(() => {
   window.addEventListener('keydown', onKeydown)
   wrapRef.value?.addEventListener('pointerdown', onConnectDown, true)
+  wrapRef.value?.addEventListener('mousedown', onConnectDown, true)
   initGraph()
 })
 
@@ -1241,12 +1276,17 @@ watch(
   () => props.connectMode,
   (val) => {
     if (!val) endConnectDrag()
+    if (graph) {
+      const interacting = (graph.options as any).interacting
+      if (interacting) interacting.nodeMovable = !val
+    }
   },
 )
 
 onBeforeUnmount(() => {
   window.removeEventListener('keydown', onKeydown)
   wrapRef.value?.removeEventListener('pointerdown', onConnectDown, true)
+  wrapRef.value?.removeEventListener('mousedown', onConnectDown, true)
   endConnectDrag()
   disposeGraph()
 })
