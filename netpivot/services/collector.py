@@ -158,37 +158,113 @@ def _auth_failed(text: str) -> str | None:
     return None
 
 
-def _send_with_paging(conn, cmd: str, read_timeout: int = 90) -> str:
+PAGER_PATTERNS = ("press any key", "---- more", "--more--", "more:")
+
+
+def _looks_like_prompt(line: str, prompt: str) -> bool:
+    """判断一行是否为设备提示符（如 <HUAWEI> / [HUAWEI] / TL-SW#）。"""
+    if not prompt or not line:
+        return False
+    last = line.strip()
+    if last == prompt or last.endswith(prompt):
+        return True
+    for suffix in ("#", ">", "$"):
+        if last.endswith(prompt + suffix):
+            return True
+    return prompt in last and last.endswith(("#", ">", "$")) and len(last) <= len(prompt) + 24
+
+
+def _strip_prompt_and_command(text: str, cmd: str, prompt: str) -> str:
+    raw = text.replace("\r\n", "\n").replace("\r", "\n")
+    lines = raw.split("\n")
+    # 去掉首行命令回显与末尾提示符行
+    if lines and cmd.strip() and cmd.strip() in lines[0]:
+        lines = lines[1:]
+    cleaned: list[str] = []
+    for ln in lines:
+        low = ln.lower()
+        if "press any key to continue" in low:
+            continue
+        cleaned.append(ln)
+    while cleaned and not cleaned[-1].strip():
+        cleaned.pop()
+    if cleaned and _looks_like_prompt(cleaned[-1], prompt):
+        cleaned.pop()
+    return "\n".join(cleaned).strip()
+
+
+def _send_with_paging_manual(conn, cmd: str, prompt: str, read_timeout: int = 60) -> str:
+    """逐段读取输出并自动应答分页提示（TP-Link 'Press any key to continue' / '---- More ----'）。"""
+    buf = ""
+    deadline = time.time() + read_timeout
+    idle_since = time.time()
+    newline = "\r\n" if getattr(conn, "protocol", "") == "telnet" else "\n"
+    conn.write_channel(cmd + newline)
+    last_pager_response = 0.0
+    while time.time() < deadline:
+        try:
+            chunk = conn.read_channel()
+        except Exception:  # noqa: BLE001
+            break
+        if chunk:
+            buf += chunk
+            idle_since = time.time()
+            low_chunk = chunk[-300:].lower()
+            if any(p in low_chunk for p in PAGER_PATTERNS) and time.time() - last_pager_response > 0.1:
+                # 发送空格翻页（部分设备也接受回车，但空格最通用且不会中断输出）
+                conn.write_channel(" ")
+                last_pager_response = time.time()
+                time.sleep(0.12)
+                continue
+            lines = [ln.strip() for ln in buf.replace("\r\n", "\n").replace("\r", "\n").split("\n") if ln.strip()]
+            last = lines[-1] if lines else ""
+            if _looks_like_prompt(last, prompt):
+                break
+        else:
+            # 无新数据：若已空闲且末行是提示符则结束，避免设备不出提示符时干等
+            if buf and time.time() - idle_since > 1.2:
+                lines = [ln.strip() for ln in buf.replace("\r\n", "\n").replace("\r", "\n").split("\n") if ln.strip()]
+                last = lines[-1] if lines else ""
+                if _looks_like_prompt(last, prompt):
+                    break
+            time.sleep(0.08)
+    return _strip_prompt_and_command(buf, cmd, prompt)
+
+
+def _send_with_paging(conn, cmd: str, read_timeout: int = 60, manual_only: bool = False) -> str:
     """发送命令，处理分页提示（---- More ---- / Press any key）。"""
+    prompt = ""
+    try:
+        prompt = (getattr(conn, "base_prompt", "") or conn.find_prompt(strip_prompt=True) or "").strip()
+    except Exception:  # noqa: BLE001
+        prompt = ""
+        if manual_only:
+            raise
+    if manual_only or (getattr(conn, "protocol", "") == "telnet" and getattr(conn, "device_type", "").startswith("tplink")):
+        # TP-Link 等设备不支持关闭分页，直接走逐段读取 + 自动翻页，避免 send_command 卡在分页提示直到超时
+        return _send_with_paging_manual(conn, cmd, prompt, read_timeout=read_timeout)
     try:
         return conn.send_command(cmd, read_timeout=read_timeout, strip_prompt=True, strip_command=True)
     except Exception:
         pass
     # 手工分页回退
     conn.read_channel()
-    conn.write_channel(cmd + "\r\n")
-    buf = ""
-    deadline = time.time() + read_timeout
-    while time.time() < deadline:
-        chunk = conn.read_channel()
-        if chunk:
-            buf += chunk
-        tail = buf[-200:].lower()
-        if "press any key" in tail or "---- more" in tail or "--more--" in tail:
-            conn.write_channel(" ")
-            time.sleep(0.2)
-            continue
-        if conn.find_prompt() and conn.find_prompt() in buf.strip().split("\n")[-1]:
-            break
-        if not chunk:
-            time.sleep(0.2)
-    return buf.replace("Press any key to continue (Q to quit)", "").strip()
+    return _send_with_paging_manual(conn, cmd, prompt, read_timeout=read_timeout)
 
 
 def _collect_one(dev: dict[str, Any], out_dir: Path, abstract_commands: list[str],
-                 auto_enable_lldp: bool, log: Callable[[str, str], None]) -> tuple[bool, str, str]:
+                 auto_enable_lldp: bool, log: Callable[[str, str], None],
+                 on_stage: Callable[[str, float, str], None] | None = None) -> tuple[bool, str, str]:
     """采集单台设备。返回 (成功, ip, 消息)。"""
     ip = dev["ip"]
+
+    def report_stage(frac: float, text: str = "") -> None:
+        if on_stage:
+            try:
+                on_stage(ip, frac, text)
+            except Exception:  # noqa: BLE001
+                pass
+
     try:
         from netmiko import ConnectHandler
     except ImportError:
@@ -207,7 +283,7 @@ def _collect_one(dev: dict[str, Any], out_dir: Path, abstract_commands: list[str
     device_params: dict[str, Any] = {
         "device_type": device_type, "ip": ip, "username": username, "password": password,
         "port": 22 if protocol == "ssh" else 23, "global_delay_factor": 2, "fast_cli": False,
-        "banner_timeout": 60, "conn_timeout": 30, "auth_timeout": 30,
+        "banner_timeout": 25, "conn_timeout": 15, "auth_timeout": 20,
         "session_log": str(out_dir / f"{ip}_session.log"),
     }
     if secret:
@@ -217,7 +293,9 @@ def _collect_one(dev: dict[str, Any], out_dir: Path, abstract_commands: list[str
     full_output = ""
     notes: list[str] = []
     try:
+        report_stage(0.3, "connecting")
         conn = ConnectHandler(**device_params)
+        report_stage(0.42, "connected")
         # 认证失败检查
         try:
             time.sleep(0.5)
@@ -257,16 +335,17 @@ def _collect_one(dev: dict[str, Any], out_dir: Path, abstract_commands: list[str
             except Exception as exc:  # noqa: BLE001
                 notes.append(f"检查 LLDP 失败: {exc}")
 
-        for cmd_key in abstract_commands:
-            cmd = vendor_cmds.get(cmd_key)
-            if not cmd:
-                continue
+        cmd_list = [vendor_cmds.get(k) for k in abstract_commands if vendor_cmds.get(k)]
+        total_cmds = max(1, len(cmd_list))
+        manual_paging = vendor_key == "tplink"
+        for idx, cmd in enumerate(cmd_list):
             try:
                 prompt = conn.find_prompt()
             except Exception:
                 prompt = ""
+            report_stage(0.42 + 0.55 * (idx / total_cmds), f"cmd:{idx + 1}/{total_cmds}:{cmd}")
             try:
-                output = _send_with_paging(conn, cmd, read_timeout=90)
+                output = _send_with_paging(conn, cmd, read_timeout=60, manual_only=manual_paging)
             except Exception as exc:  # noqa: BLE001
                 # 重连重试一次
                 log("warning", f"[{ip}] 命令 '{cmd}' 执行异常: {exc}，尝试重连重试")
@@ -291,7 +370,7 @@ def _collect_one(dev: dict[str, Any], out_dir: Path, abstract_commands: list[str
                 except Exception:
                     prompt = ""
                 try:
-                    output = _send_with_paging(conn, cmd, read_timeout=90)
+                    output = _send_with_paging(conn, cmd, read_timeout=60, manual_only=manual_paging)
                 except Exception as exc2:  # noqa: BLE001
                     output = f"!!! 命令 '{cmd}' 执行失败: {exc2} !!!"
                     notes.append(f"命令失败: {cmd}")
@@ -301,6 +380,8 @@ def _collect_one(dev: dict[str, Any], out_dir: Path, abstract_commands: list[str
             if full_output:
                 full_output += "\n"
             full_output += f"{prompt}{cmd}\n{output}\n"
+            report_stage(0.42 + 0.55 * ((idx + 1) / total_cmds), f"done:{idx + 1}/{total_cmds}:{cmd}")
+        report_stage(0.98, "writing")
         return True, ip, "；".join(notes) if notes else "采集成功"
     except Exception as exc:  # noqa: BLE001
         return False, ip, f"连接/采集失败: {exc}"
@@ -349,44 +430,74 @@ def run_collection(task_id: str, network_name: str, profile_key: str = "full_sna
     import threading
 
     progress_lock = threading.Lock()
+    stages: dict[str, float] = {d.get("ip", "?"): 0.0 for d in devices}
     counters = {"started": 0, "done": 0}
+    collect_started_at = time.time()
 
     def _calc_progress() -> int:
-        # 已完成的设备按 100% 计，正在连接的设备按 25% 计，避免首台未返回时进度一直接近 0
-        s, dn = counters["started"], counters["done"]
-        value = (dn + max(0, s - dn) * 0.25) / total * 100
+        # 各设备按阶段占比累计（连接 25%→42%，逐条命令推进，写入 98%），全部完成后置 100%
+        with progress_lock:
+            value = sum(stages.values()) / total * 100
         return max(1, min(99, int(value)))
+
+    def _on_stage(ip: str, frac: float, text: str) -> None:
+        with progress_lock:
+            prev = stages.get(ip, 0.0)
+            stages[ip] = max(prev, frac)
+        task_manager.progress(task_id, _calc_progress())
+        if text == "connected":
+            log("info", f"[{ip}] 已连接设备，开始执行采集命令")
+        elif text.startswith("done:"):
+            _, nums, cmd = text.split(":", 2)
+            log("info", f"[{ip}] 完成 {nums} {cmd}")
 
     def _worker(d: dict[str, Any]) -> tuple[bool, str, str]:
         ip = d.get("ip", "?")
         with progress_lock:
             counters["started"] += 1
-            pct = _calc_progress()
-        task_manager.progress(task_id, pct)
+            stages[ip] = 0.25
+        task_manager.progress(task_id, _calc_progress())
         log("info", f"正在采集 {ip} …")
-        return _collect_one(d, out_dir, profile["commands"], auto_lldp, log)
+        return _collect_one(d, out_dir, profile["commands"], auto_lldp, log, on_stage=_on_stage)
 
-    with ThreadPoolExecutor(max_workers=workers) as pool:
-        futures = {pool.submit(_worker, d): d for d in devices}
-        done = 0
-        for fut in as_completed(futures):
-            d = futures[fut]
-            done += 1
-            try:
-                ok, ip, msg = fut.result()
-            except Exception as exc:  # noqa: BLE001
-                ok, ip, msg = False, d.get("ip", "?"), str(exc)
+    stop_heartbeat = threading.Event()
+
+    def _heartbeat():
+        while not stop_heartbeat.wait(10):
             with progress_lock:
-                counters["done"] = done
-                pct = _calc_progress()
-            task_manager.progress(task_id, pct)
-            if ok:
-                success += 1
-                log("success", f"[{done}/{total}] {ip} 采集成功")
-            else:
-                failed += 1
-                log("error", f"[{done}/{total}] {ip} 采集失败: {msg}")
-            details.append(f"{ip}: {'Success' if ok else 'Failed - ' + msg}")
+                done_now = counters["done"]
+            if done_now >= total:
+                break
+            elapsed = int(time.time() - collect_started_at)
+            log("info", f"采集进行中：已完成 {done_now}/{total} 台，已耗时 {elapsed}s")
+
+    hb = threading.Thread(target=_heartbeat, daemon=True, name=f"collect-hb-{task_id}")
+    hb.start()
+    try:
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            futures = {pool.submit(_worker, d): d for d in devices}
+            done = 0
+            for fut in as_completed(futures):
+                d = futures[fut]
+                done += 1
+                try:
+                    ok, ip, msg = fut.result()
+                except Exception as exc:  # noqa: BLE001
+                    ok, ip, msg = False, d.get("ip", "?"), str(exc)
+                if ok:
+                    success += 1
+                    log("success", f"[{done}/{total}] {ip} 采集成功")
+                else:
+                    failed += 1
+                    log("error", f"[{done}/{total}] {ip} 采集失败: {msg}")
+                details.append(f"{ip}: {'Success' if ok else 'Failed - ' + msg}")
+                with progress_lock:
+                    counters["done"] = done
+                    stages[d.get("ip", "?")] = 1.0
+                task_manager.progress(task_id, _calc_progress())
+    finally:
+        stop_heartbeat.set()
+        hb.join(timeout=1)
     task_manager.progress(task_id, 100)
     end_time = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     status = "success" if failed == 0 else ("partial" if success > 0 else "failed")

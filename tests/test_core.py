@@ -1345,10 +1345,16 @@ class CollectSelectionTests(unittest.TestCase):
                         seen.append(value)
                     return orig_progress(tid, value, *a, **kw)
 
-                def slow_collect(d, out_dir, commands, auto_lldp, log):
+                def slow_collect(d, out_dir, commands, auto_lldp, log, on_stage=None):
                     import time
-                    time.sleep(0.35)
-                    return True, d["ip"], ""
+                    ip = d["ip"]
+                    time.sleep(0.1)
+                    if on_stage:
+                        on_stage(ip, 0.42, "connected")
+                    time.sleep(0.2)
+                    if on_stage:
+                        on_stage(ip, 0.7, "done:1/2:show version")
+                    return True, ip, ""
 
                 with mock.patch.object(tm, "progress", side_effect=spy_progress), \
                         mock.patch.object(col, "_collect_one", side_effect=slow_collect):
@@ -1366,7 +1372,6 @@ class CollectSelectionTests(unittest.TestCase):
                 failed = tm.create("collect", "空设备采集", {"network": net})
                 empty_res = col.run_collection(failed.id, net, "full_snapshot", device_ips=["10.92.0.3"])
                 self.assertFalse(empty_res.get("success"))
-                self.assertEqual(tm.get(failed.id).progress, 100) if False else None
                 tm.finish(failed.id, False, empty_res.get("message", ""))
                 self.assertEqual(tm.get(failed.id).progress, 100)
             finally:
@@ -1378,6 +1383,35 @@ class CollectSelectionTests(unittest.TestCase):
                 db.execute("DELETE FROM backup_tasks WHERE network_name = ?", (net,))
                 db.execute("DELETE FROM devices WHERE ip IN ('10.92.0.1', '10.92.0.2')")
                 c.delete(f"/api/networks/{net_id}", headers=ah)
+
+    def test_tplink_pager_auto_advance(self):
+        """TP-Link 设备分页提示应自动翻页并结束，不能卡住直到超时。"""
+        from netpivot.services import collector as col
+
+        class FakeConn:
+            protocol = "telnet"
+            device_type = "tplink_jetstream_telnet"
+            base_prompt = "TL-SW"
+
+            def __init__(self):
+                self.writes = []
+                self.chunks = ["show lldp neighbor-information interface\r\nPort 1/0/1 ...\r\nPress any key to continue (Q to quit)"]
+
+            def write_channel(self, text):
+                self.writes.append(text)
+                if text == " ":
+                    self.chunks.append("\r\nPort 1/0/2 neighbor ...\r\nTL-SW#")
+
+            def read_channel(self):
+                return self.chunks.pop(0) if self.chunks else ""
+
+        conn = FakeConn()
+        out = col._send_with_paging_manual(conn, "show lldp neighbor-information interface", "TL-SW", read_timeout=5)
+        self.assertIn(" ", conn.writes)
+        self.assertIn("Port 1/0/1", out)
+        self.assertIn("Port 1/0/2", out)
+        self.assertNotIn("Press any key", out)
+        self.assertNotIn("TL-SW#", out)
 
 
 class ManualLinkTests(unittest.TestCase):
