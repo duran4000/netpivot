@@ -324,11 +324,12 @@ function ensureRouter() {
       // 每条链路在通道内有确定的偏移，避免多条不同端口的链路共用同一条线段
       const sDir = data?.sourceRow === 'top' ? -1 : data?.sourceRow === 'bottom' ? 1 : 0
       const tDir = data?.targetRow === 'top' ? -1 : data?.targetRow === 'bottom' ? 1 : 0
-      // 引出长度：同卡片内按端口列号严格递增（避免同排引出段贴合），跨卡片再按节点编号错开（避免不同卡片的入线段共线）
+      // 引出长度：上下相对（父底排→子顶排）的链路统一用短桩，其余链路按端口列号错开
       const sNum = parseInt(String(data?.source || '').replace(/\D/g, ''), 10) || 0
       const tNum = parseInt(String(data?.target || '').replace(/\D/g, ''), 10) || 0
-      const sStub = EDGE_STUB + (data?.sourceCol ?? 0) * 6 + (sNum % 4) * 7
-      const tStub = EDGE_STUB + (data?.targetCol ?? 0) * 6 + (tNum % 4) * 7
+      const oriented = sDir !== 0 && tDir !== 0 && sDir !== tDir
+      const sStub = oriented ? EDGE_STUB : EDGE_STUB + (data?.sourceCol ?? 0) * 6 + (sNum % 4) * 7
+      const tStub = oriented ? EDGE_STUB : EDGE_STUB + (data?.targetCol ?? 0) * 6 + (tNum % 4) * 7
       const S: Pt = sDir ? { x: start.x, y: start.y + sDir * sStub } : { ...start }
       const T: Pt = tDir ? { x: end.x, y: end.y + tDir * tStub } : { ...end }
 
@@ -523,19 +524,22 @@ function planRoutes(updateExisting: boolean) {
     }
     const tracks: number[] = []
     if (!merged.length) return tracks
+    // 通道内可用子通道数量与链路数相关：链路越多，可错开的平行走线越多，避免被迫共用轨道产生交叉
+    const gapTrackCount = Math.max(4, Math.min(14, links.length + 2))
     const pushGap = (lo: number, hi: number) => {
-      const margin = Math.min(6, Math.max(2, (hi - lo) / 6))
+      // 通道上下留出比端口短桩更大的边距，保证走线始终落在两端短桩之间（单调向下，不出现回折）
+      const margin = Math.min(16, Math.max(11, (hi - lo) / 6))
       const a = lo + margin
       const b = hi - margin
       if (b <= a) {
         tracks.push((lo + hi) / 2)
         return
       }
-      for (let k = 0; k < 4; k += 1) tracks.push(a + ((b - a) * k) / 3)
+      for (let k = 0; k < gapTrackCount; k += 1) tracks.push(a + ((b - a) * k) / (gapTrackCount - 1))
     }
-    for (let k = 0; k < 3; k += 1) tracks.push(merged[0][0] - EDGE_STUB - 10 - k * 14)
+    for (let k = 0; k < 4; k += 1) tracks.push(merged[0][0] - EDGE_STUB - 10 - k * 12)
     for (let i = 0; i < merged.length - 1; i += 1) pushGap(merged[i][1], merged[i + 1][0])
-    for (let k = 0; k < 3; k += 1) tracks.push(merged[merged.length - 1][1] + EDGE_STUB + 10 + k * 14)
+    for (let k = 0; k < 4; k += 1) tracks.push(merged[merged.length - 1][1] + EDGE_STUB + 10 + k * 12)
     return tracks
   }
 
@@ -592,14 +596,14 @@ function planRoutes(updateExisting: boolean) {
           const y = a.y
           if (x > Math.min(a.x, b.x) + 1 && x < Math.max(a.x, b.x) - 1
             && y > Math.min(u[1], u[3]) + 1 && y < Math.max(u[1], u[3]) - 1) {
-            pen += 1800
+            pen += 5000
           }
         } else if (vert && uh) {
           const x = a.x
           const y = u[1]
           if (x > Math.min(u[0], u[2]) + 1 && x < Math.max(u[0], u[2]) - 1
             && y > Math.min(a.y, b.y) + 1 && y < Math.max(a.y, b.y) - 1) {
-            pen += 1800
+            pen += 5000
           }
         }
       }
@@ -607,6 +611,14 @@ function planRoutes(updateExisting: boolean) {
     return pen
   }
 
+  interface RouteTask {
+    link: LinkSpec
+    start: Pt
+    end: Pt
+    S: Pt
+    T: Pt
+  }
+  const tasks: RouteTask[] = []
   for (const l of links) {
     const sSpec = deviceMap[l.source]
     const tSpec = deviceMap[l.target]
@@ -623,16 +635,30 @@ function planRoutes(updateExisting: boolean) {
     const end: Pt = tPort
       ? { x: tPos.x + tPort.x, y: tPos.y + tPort.y }
       : { x: tPos.x + tSpec.width / 2, y: tPos.y + tSpec.height / 2 }
-
     const sDir = l.sourceRow === 'top' ? -1 : l.sourceRow === 'bottom' ? 1 : 0
     const tDir = l.targetRow === 'top' ? -1 : l.targetRow === 'bottom' ? 1 : 0
     const sNum = parseInt(String(l.source).replace(/\D/g, ''), 10) || 0
     const tNum = parseInt(String(l.target).replace(/\D/g, ''), 10) || 0
-    const sStub = EDGE_STUB + l.sourceCol * 6 + (sNum % 4) * 7
-    const tStub = EDGE_STUB + l.targetCol * 6 + (tNum % 4) * 7
-    const S: Pt = sDir ? { x: start.x, y: start.y + sDir * sStub } : { ...start }
-    const T: Pt = tDir ? { x: end.x, y: end.y + tDir * tStub } : { ...end }
-
+    const oriented = sDir !== 0 && tDir !== 0 && sDir !== tDir
+    const sStub = oriented ? EDGE_STUB : EDGE_STUB + l.sourceCol * 6 + (sNum % 4) * 7
+    const tStub = oriented ? EDGE_STUB : EDGE_STUB + l.targetCol * 6 + (tNum % 4) * 7
+    tasks.push({
+      link: l,
+      start,
+      end,
+      S: sDir ? { x: start.x, y: start.y + sDir * sStub } : { ...start },
+      T: tDir ? { x: end.x, y: end.y + tDir * tStub } : { ...end },
+    })
+  }
+  // 先布设跨度最大（最外侧）的链路，再布设内侧链路：
+  // 外侧连线走靠近设备的浅通道，内侧连线走更深通道，形成嵌套而不交叉的扇出
+  tasks.sort((a, b) => {
+    const da = Math.abs(a.T.x - a.S.x)
+    const db = Math.abs(b.T.x - b.S.x)
+    if (Math.abs(da - db) > 1) return db - da
+    return Math.abs(b.T.y - b.S.y) - Math.abs(a.T.y - a.S.y)
+  })
+  for (const { link: l, start, end, S, T } of tasks) {
     const cands: Pt[][] = []
     const add = (pts: Pt[]) => {
       const simp = simplify(pts)
@@ -644,9 +670,15 @@ function planRoutes(updateExisting: boolean) {
       }
       cands.push(simp)
     }
+    const sDir2 = l.sourceRow === 'top' ? -1 : l.sourceRow === 'bottom' ? 1 : 0
+    const tDir2 = l.targetRow === 'top' ? -1 : l.targetRow === 'bottom' ? 1 : 0
+    const verticalFacing = sDir2 !== 0 && tDir2 !== 0 && sDir2 !== tDir2
     add([S, T])
-    add([S, { x: T.x, y: S.y }, T])
-    add([S, { x: S.x, y: T.y }, T])
+    // 上下相对的树形链路不走单折 L 型（会导致扇出轨道深浅交错而交叉），统一走通道轨道形成嵌套扇出
+    if (!verticalFacing) {
+      add([S, { x: T.x, y: S.y }, T])
+      add([S, { x: S.x, y: T.y }, T])
+    }
     for (const xl of xTracks) add([S, { x: xl, y: S.y }, { x: xl, y: T.y }, T])
     for (const yl of yTracks) add([S, { x: S.x, y: yl }, { x: T.x, y: yl }, T])
 
