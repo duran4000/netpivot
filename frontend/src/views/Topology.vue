@@ -203,6 +203,9 @@
             <el-button size="small" type="warning" plain :loading="impactLoading" @click="simulateEdge(selectedEdge)">
               模拟该链路断开
             </el-button>
+            <el-button v-if="selectedEdge.manual && selectedEdge.manualId" size="small" type="danger" plain @click="deleteManualEdge(selectedEdge)">
+              删除该手工链路
+            </el-button>
           </div>
           <template v-if="impactResult">
             <div class="impact-box" :class="{ safe: impactResult.summary.affected_total === 0 }">
@@ -449,6 +452,28 @@ async function saveLayout() {
     ElMessage.error(e.message)
   } finally {
     savingLayout.value = false
+  }
+}
+
+async function deleteManualEdge(edge) {
+  if (!edge?.manualId || !network.value) return
+  const kind = edge.linkType === 'manual' || edge.kind === 'manual' ? '手工链路' : '补充链路'
+  try {
+    await ElMessageBox.confirm(
+      `确定删除${kind}：${nodeName(edge.source)}(${edge.sourcePort || '-'}) ⇄ ${nodeName(edge.target)}(${edge.targetPort || '-'}) 吗？`,
+      '删除链路',
+      { type: 'warning' },
+    )
+  } catch {
+    return
+  }
+  try {
+    await del(`/api/topology/${encodeURIComponent(network.value)}/manual-links/${edge.manualId}`)
+    ElMessage.success('链路已删除')
+    selectedEdge.value = null
+    await loadGraph()
+  } catch (e) {
+    ElMessage.error(e.message || String(e))
   }
 }
 

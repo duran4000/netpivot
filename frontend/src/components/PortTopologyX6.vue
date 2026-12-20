@@ -692,6 +692,14 @@ function planRoutes(updateExisting: boolean) {
       add([S, { x: T.x, y: S.y }, T])
       add([S, { x: S.x, y: T.y }, T])
     }
+    // 两端点之间的局部折点候选：即使全局通道被其他行的设备占用，也可就近拐一个必要的弯
+    // （避免为找全局空轨道而绕出多余的“几”字/U 形弯）
+    for (let k = 1; k <= 5; k += 1) {
+      const yl = S.y + ((T.y - S.y) * k) / 6
+      add([S, { x: S.x, y: yl }, { x: T.x, y: yl }, T])
+      const xl = S.x + ((T.x - S.x) * k) / 6
+      add([S, { x: xl, y: S.y }, { x: xl, y: T.y }, T])
+    }
     for (const xl of xTracks) add([S, { x: xl, y: S.y }, { x: xl, y: T.y }, T])
     for (const yl of yTracks) add([S, { x: S.x, y: yl }, { x: T.x, y: yl }, T])
 

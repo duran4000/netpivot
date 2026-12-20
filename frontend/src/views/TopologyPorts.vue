@@ -171,6 +171,9 @@
           <div class="action-col">
             <el-button size="small" plain @click="focusNeighbor(selectedEdge, 'source')">定位源设备</el-button>
             <el-button size="small" plain @click="focusNeighbor(selectedEdge, 'target')">定位目的设备</el-button>
+            <el-button v-if="selectedEdge.manual && selectedEdge.manualId" size="small" type="danger" plain @click="deleteManualLink(selectedEdge)">
+              删除链路
+            </el-button>
           </div>
         </template>
 
@@ -418,6 +421,28 @@ function loadAll() {
 
 function onManualLinksChanged() {
   loadData()
+}
+
+async function deleteManualLink(link: LinkSpec) {
+  if (!link?.manualId || !network.value) return
+  const kind = link.linkType === 'manual' ? '手工链路' : '补充链路'
+  try {
+    await ElMessageBox.confirm(
+      `确定删除${kind}：${nodeName(link.source)}(${shortPort(link.sourcePortName) || '-'}) ⇄ ${nodeName(link.target)}(${shortPort(link.targetPortName) || '-'}) 吗？`,
+      '删除链路',
+      { type: 'warning' },
+    )
+  } catch {
+    return
+  }
+  try {
+    await del(`/api/topology/${encodeURIComponent(network.value)}/manual-links/${link.manualId}`)
+    ElMessage.success('链路已删除')
+    selectedEdge.value = null
+    await loadData()
+  } catch (e: any) {
+    ElMessage.error(e?.message || String(e))
+  }
 }
 
 function toggleConnectMode() {
