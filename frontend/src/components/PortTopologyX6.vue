@@ -56,8 +56,10 @@ const props = withDefaults(
     direction?: 'TB' | 'LR'
     search?: string
     connectMode?: boolean
+    pathNodeIds?: string[]
+    pathEdgeIds?: string[]
   }>(),
-  { wall: null, positions: null, direction: 'TB', search: '', connectMode: false },
+  { wall: null, positions: null, direction: 'TB', search: '', connectMode: false, pathNodeIds: () => [], pathEdgeIds: () => [] },
 )
 
 const emit = defineEmits<{
@@ -804,24 +806,53 @@ function clearHighlightClasses() {
   for (const node of graph.getNodes()) {
     const view = graph.findViewByCell(node)
     if (!view) continue
-    view.removeClass(['np-dim', 'np-hl', 'np-selected', 'np-neighbor', 'np-search-hit'])
+    view.removeClass(['np-dim', 'np-hl', 'np-selected', 'np-neighbor', 'np-search-hit', 'np-path-node', 'np-path-dim'])
   }
   for (const edge of graph.getEdges()) {
     const view = graph.findViewByCell(edge)
     if (!view) continue
-    view.removeClass(['np-edge-dim', 'np-edge-hl', 'np-edge-hover'])
+    view.removeClass(['np-edge-dim', 'np-edge-hl', 'np-edge-hover', 'np-path-edge', 'np-path-dim'])
   }
+  graph.container.querySelectorAll('.np-port-slot.is-search-hit').forEach((el) => el.classList.remove('is-search-hit'))
+}
+
+function applyPathClasses() {
+  if (!graph) return
+  const pn = new Set(props.pathNodeIds || [])
+  const pe = new Set(props.pathEdgeIds || [])
+  if (!pn.size && !pe.size) return
+  for (const node of graph.getNodes()) {
+    const view = graph.findViewByCell(node)
+    if (!view) continue
+    if (pn.has(node.id)) view.addClass('np-path-node')
+    else view.addClass('np-path-dim')
+  }
+  for (const edge of graph.getEdges()) {
+    const view = graph.findViewByCell(edge)
+    if (!view) continue
+    if (pe.has(edge.id)) view.addClass('np-path-edge')
+    else view.addClass('np-path-dim')
+  }
+}
+
+function deviceMatchesQuery(d: DeviceSpec, q: string): boolean {
+  const base = `${d.label} ${d.ip} ${d.vendor} ${d.model}`.toLowerCase()
+  if (base.includes(q)) return true
+  return d.ports.some((p) => {
+    const hay = `${p.name} ${p.short} ${p.description} ${p.speed} ${p.neighbor?.device || ''} ${p.neighbor?.interface || ''} ${p.neighbor?.ip || ''}`.toLowerCase()
+    return hay.includes(q)
+  })
 }
 
 function applyHighlights() {
   if (!graph) return
   clearHighlightClasses()
+  applyPathClasses()
   const q = (props.search || '').trim().toLowerCase()
   const hits = new Set<string>()
   if (q) {
     for (const d of devices) {
-      const hay = `${d.label} ${d.ip} ${d.vendor} ${d.model}`.toLowerCase()
-      if (hay.includes(q)) hits.add(d.id)
+      if (deviceMatchesQuery(d, q)) hits.add(d.id)
     }
   }
 
@@ -875,6 +906,18 @@ function applyHighlights() {
       const data = edge.getData() as LinkSpec | undefined
       const on = Boolean(data && hits.has(data.source) && hits.has(data.target))
       viewClass(edge, 'np-edge-dim', !on)
+    }
+    // 同时高亮匹配的端口格（支持按端口名 / 描述 / 对端搜索）
+    for (const d of devices) {
+      if (!hits.has(d.id)) continue
+      for (const p of d.ports) {
+        const hay = `${p.name} ${p.short} ${p.description} ${p.speed} ${p.neighbor?.device || ''} ${p.neighbor?.interface || ''} ${p.neighbor?.ip || ''}`.toLowerCase()
+        if (!hay.includes(q)) continue
+        const slot = graph.container.querySelector(
+          `.np-device[data-node-id="${CSS.escape(d.id)}"] .np-port-slot[data-key="${CSS.escape(p.key)}"]`,
+        )
+        slot?.classList.add('is-search-hit')
+      }
     }
   }
   refreshEdgeEndMarks()
@@ -1268,9 +1311,15 @@ watch(
     if (!graph) return
     const text = (q || '').trim().toLowerCase()
     if (!text || selectedNodeId || selectedEdgeId) return
-    const hit = devices.find((d) => `${d.label} ${d.ip} ${d.vendor} ${d.model}`.toLowerCase().includes(text))
+    const hit = devices.find((d) => deviceMatchesQuery(d, text))
     if (hit) focusNode(hit.id)
   },
+)
+
+watch(
+  () => [props.pathNodeIds, props.pathEdgeIds],
+  () => applyHighlights(),
+  { deep: true },
 )
 
 onMounted(() => {
@@ -1299,6 +1348,26 @@ onBeforeUnmount(() => {
   disposeGraph()
 })
 
+function selectEdgeById(edgeId: string) {
+  if (!graph || !edgeId) return
+  if (!graph.getCellById(edgeId)) return
+  selectEdge(edgeId)
+}
+
+function undo() {
+  if (history?.canUndo()) {
+    history.undo()
+    scheduleReplan()
+  }
+}
+
+function redo() {
+  if (history?.canRedo()) {
+    history.redo()
+    scheduleReplan()
+  }
+}
+
 defineExpose({
   fit,
   zoomIn,
@@ -1309,6 +1378,9 @@ defineExpose({
   clearSelection: clearSelectionFromOutside,
   focusNode,
   selectNodeById: selectNode,
+  selectEdgeById,
+  undo,
+  redo,
   exportPNG,
   exportSVG,
 })

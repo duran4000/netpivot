@@ -19,6 +19,8 @@
         <el-radio-button value="LR" title="横向层次布局">横向</el-radio-button>
       </el-radio-group>
       <el-button size="small" @click="runAutoLayout">自动布局</el-button>
+      <el-button size="small" title="撤销 (Ctrl+Z)" @click="canvasRef?.undo()">↶</el-button>
+      <el-button size="small" title="重做 (Ctrl+Y)" @click="canvasRef?.redo()">↷</el-button>
       <el-button v-if="canManage" size="small" type="warning" plain @click="manualDialog = true">补充链路</el-button>
       <el-button v-if="canManage" size="small" :type="connectMode ? 'primary' : 'default'" plain @click="toggleConnectMode">
         {{ connectMode ? '退出连线' : '手工连线' }}
@@ -26,7 +28,7 @@
       <span v-if="connectMode" class="muted" style="font-size: 12px; color: #0ea5e9">
         从一台设备的端口按住拖拽到另一台设备的端口即可建立手工链路
       </span>
-      <el-input v-model="search" placeholder="搜索设备名称 / IP" clearable style="width: 200px">
+      <el-input v-model="search" placeholder="搜索设备 / IP / 端口 / 描述 / 对端" clearable style="width: 240px">
         <template #prefix><el-icon><Search /></el-icon></template>
       </el-input>
       <el-checkbox v-model="showUnmanaged">未纳管设备</el-checkbox>
@@ -37,6 +39,7 @@
       <div class="flex1"></div>
       <span class="muted">
         设备 {{ stat.devices }} · 端口 {{ stat.ports }} · 链路 {{ stat.links }}
+        <template v-if="stat.manual"> · 手工/补充 {{ stat.manual }}</template>
       </span>
       <el-dropdown @command="onExport">
         <el-button type="primary" size="default" :icon="Download">
@@ -62,6 +65,8 @@
           :direction="direction"
           :search="search"
           :connect-mode="connectMode"
+          :path-node-ids="activePath.nodeIds"
+          :path-edge-ids="activePath.edgeIds"
           @select-node="onSelectNode"
           @select-edge="onSelectEdge"
           @select-cleared="onSelectCleared"
@@ -75,6 +80,8 @@
           <span class="legend-item"><i class="led linked"></i>有链路端口</span>
           <span class="legend-item"><i class="line mutual"></i>双向确认</span>
           <span class="legend-item"><i class="line oneway"></i>单向</span>
+          <span class="legend-item"><i class="line manual"></i>手工链路</span>
+          <span class="legend-item"><i class="line transit"></i>经传输补充链路</span>
           <span class="legend-tip">拖节点调整 · 空白处拖动平移 · 滚轮缩放 · Ctrl+Z 撤销</span>
         </div>
       </div>
@@ -120,6 +127,7 @@
               在终端追踪中查询该 IP
             </el-button>
             <el-button v-if="selectedNode.ip" size="small" plain @click="goDiagnose(selectedNode.ip)">一键排障诊断</el-button>
+            <el-button v-if="selectedNode.ip" size="small" plain @click="copyText(`${selectedNode.label} ${selectedNode.ip}`)">复制设备信息</el-button>
           </div>
 
           <div class="detail-sub">端口级链路</div>
@@ -171,6 +179,7 @@
           <div class="action-col">
             <el-button size="small" plain @click="focusNeighbor(selectedEdge, 'source')">定位源设备</el-button>
             <el-button size="small" plain @click="focusNeighbor(selectedEdge, 'target')">定位目的设备</el-button>
+            <el-button size="small" plain @click="copyText(edgeCopyText(selectedEdge))">复制链路信息</el-button>
             <el-button v-if="selectedEdge.manual && selectedEdge.manualId" size="small" type="danger" plain @click="deleteManualLink(selectedEdge)">
               删除链路
             </el-button>
@@ -185,8 +194,37 @@
             <el-descriptions-item label="端口总数">{{ stat.ports }}</el-descriptions-item>
             <el-descriptions-item label="链路总数">{{ stat.links }}</el-descriptions-item>
             <el-descriptions-item label="双向确认">{{ stat.mutual }}</el-descriptions-item>
+            <el-descriptions-item label="手工 / 补充链路">{{ stat.manual }}</el-descriptions-item>
             <el-descriptions-item label="未取到端口的链路">{{ stat.portless }}</el-descriptions-item>
           </el-descriptions>
+
+          <div class="detail-sub">路径查询（LLDP + 手工 / 补充链路）</div>
+          <div class="path-box">
+            <el-select v-model="pathFrom" filterable placeholder="起点设备" size="small" style="width: 100%">
+              <el-option v-for="n in pathNodeOptions" :key="n.id" :label="n.label" :value="n.id" />
+            </el-select>
+            <el-select v-model="pathTo" filterable placeholder="终点设备" size="small" style="width: 100%">
+              <el-option v-for="n in pathNodeOptions" :key="n.id" :label="n.label" :value="n.id" />
+            </el-select>
+            <div class="path-actions">
+              <el-button size="small" type="primary" plain :disabled="!pathFrom || !pathTo || pathFrom === pathTo" @click="runPathQuery">
+                查询最短路径
+              </el-button>
+              <el-button v-if="activePath.edgeIds.length" size="small" text @click="clearPath">清除高亮</el-button>
+              <el-button v-if="pathFrom || pathTo" size="small" text @click="swapPath">对调起终点</el-button>
+            </div>
+            <template v-if="pathResult">
+              <div class="path-summary" :class="{ fail: !pathResult.found }">{{ pathResult.summary }}</div>
+              <div v-if="pathResult.found" class="path-hops">
+                <div v-for="(h, i) in pathResult.hops" :key="i" class="path-hop" @click="canvasRef?.selectEdgeById(h.edgeId)">
+                  <span class="hop-idx">{{ i + 1 }}</span>
+                  <span class="hop-text">{{ h.text }}</span>
+                  <el-tag size="small" :type="h.tagType" effect="plain">{{ h.tag }}</el-tag>
+                </div>
+              </div>
+            </template>
+          </div>
+
           <div class="detail-sub">操作提示</div>
           <ul class="tips">
             <li>节点面板展示设备真实端口排布，圆点表示端口状态</li>
@@ -235,7 +273,7 @@
 </template>
 
 <script setup lang="ts">
-import { computed, nextTick, onMounted, reactive, ref, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { Refresh, Search, Download, ArrowDown } from '@element-plus/icons-vue'
@@ -295,7 +333,7 @@ const effectivePositions = computed<PositionMap>(() => ({
 
 const stat = computed(() => {
   const g = displayGraph.value
-  if (!g) return { devices: 0, managed: 0, ports: 0, links: 0, mutual: 0, portless: 0 }
+  if (!g) return { devices: 0, managed: 0, ports: 0, links: 0, mutual: 0, portless: 0, manual: 0 }
   const ips = new Set(g.nodes.map((n) => n.ip).filter(Boolean))
   let ports = 0
   for (const d of wall.value?.devices || []) {
@@ -308,8 +346,100 @@ const stat = computed(() => {
     links: g.edges.length,
     mutual: g.edges.filter((e) => e.mutual).length,
     portless: g.edges.filter((e) => !e.sourcePort || !e.targetPort).length,
+    manual: g.edges.filter((e) => e.manual).length,
   }
 })
+
+// ---------- 路径查询（LLDP + 手工/补充链路） ----------
+const pathFrom = ref('')
+const pathTo = ref('')
+const activePath = reactive({ nodeIds: [] as string[], edgeIds: [] as string[] })
+const pathResult = ref<{
+  found: boolean
+  summary: string
+  hops: Array<{ edgeId: string; text: string; tag: string; tagType: 'primary' | 'warning' | 'success' | 'info' }>
+} | null>(null)
+
+const pathNodeOptions = computed(() => {
+  const nodes = [...(displayGraph.value?.nodes || [])]
+  nodes.sort((a, b) => {
+    const am = a.managed !== b.managed ? (a.managed ? -1 : 1) : 0
+    if (am) return am
+    return String(a.label || '').localeCompare(String(b.label || ''))
+  })
+  return nodes.map((n) => ({ id: n.id, label: `${n.label}${n.ip ? ' · ' + n.ip : ''}${n.managed ? '' : '（未纳管）'}` }))
+})
+
+function clearPath() {
+  activePath.nodeIds = []
+  activePath.edgeIds = []
+  pathResult.value = null
+}
+
+function swapPath() {
+  const a = pathFrom.value
+  pathFrom.value = pathTo.value
+  pathTo.value = a
+  clearPath()
+}
+
+function runPathQuery() {
+  const g = displayGraph.value
+  if (!g || !pathFrom.value || !pathTo.value) return
+  if (pathFrom.value === pathTo.value) {
+    ElMessage.warning('起点和终点不能是同一台设备')
+    return
+  }
+  const adj = new Map<string, Array<{ node: string; edge: TopoEdge }>>()
+  for (const n of g.nodes) adj.set(n.id, [])
+  for (const e of g.edges) {
+    if (!adj.has(e.source) || !adj.has(e.target)) continue
+    adj.get(e.source)!.push({ node: e.target, edge: e })
+    adj.get(e.target)!.push({ node: e.source, edge: e })
+  }
+  const prev = new Map<string, { node: string; edge: TopoEdge }>()
+  const queue = [pathFrom.value]
+  prev.set(pathFrom.value, { node: '', edge: null as any })
+  while (queue.length && !prev.has(pathTo.value)) {
+    const cur = queue.shift()!
+    for (const nb of adj.get(cur) || []) {
+      if (prev.has(nb.node)) continue
+      prev.set(nb.node, { node: cur, edge: nb.edge })
+      queue.push(nb.node)
+    }
+  }
+  if (!prev.has(pathTo.value)) {
+    clearPath()
+    pathResult.value = { found: false, summary: `未找到从「${nodeName(pathFrom.value)}」到「${nodeName(pathTo.value)}」的连通路径（可检查是否缺少 LLDP 或手工/补充链路）`, hops: [] }
+    return
+  }
+  const nodeIds: string[] = []
+  const edges: TopoEdge[] = []
+  let cur = pathTo.value
+  while (cur) {
+    nodeIds.unshift(cur)
+    const p = prev.get(cur)!
+    if (!p.node) break
+    edges.unshift(p.edge)
+    cur = p.node
+  }
+  activePath.nodeIds = nodeIds
+  activePath.edgeIds = edges.map((e) => e.id)
+  const hops = edges.map((e) => {
+    const isManual = Boolean(e.manual)
+    const kindManual = isManual && (e.linkType === 'manual' || e.kind === 'manual')
+    const tag = isManual ? (kindManual ? '手工' : '经传输') : (e.mutual ? 'LLDP' : 'LLDP(单向)')
+    const tagType: 'primary' | 'warning' | 'success' | 'info' = isManual ? (kindManual ? 'primary' : 'warning') : 'success'
+    const text = `${nodeName(e.source)} [${shortPort(e.sourcePort) || '-'}] ⇄ ${nodeName(e.target)} [${shortPort(e.targetPort) || '-'}]`
+    return { edgeId: e.id, text, tag, tagType }
+  })
+  const manualCount = edges.filter((e) => e.manual).length
+  pathResult.value = {
+    found: true,
+    summary: `共 ${edges.length} 跳，经过 ${nodeIds.length} 台设备${manualCount ? `（其中手工/补充链路 ${manualCount} 条）` : ''}`,
+    hops,
+  }
+}
 
 const nodeNameMap = computed(() => {
   const m: Record<string, string> = {}
@@ -394,6 +524,9 @@ async function loadData() {
   loading.value = true
   selectedNode.value = null
   selectedEdge.value = null
+  clearPath()
+  pathFrom.value = ''
+  pathTo.value = ''
   tempPositions.value = {}
   try {
     const [g, w, ly] = await Promise.all([
@@ -421,6 +554,37 @@ function loadAll() {
 
 function onManualLinksChanged() {
   loadData()
+}
+
+function edgeCopyText(link: LinkSpec) {
+  const base = `${nodeName(link.source)} [${link.sourcePortName || '-'}] ⇄ ${nodeName(link.target)} [${link.targetPortName || '-'}]`
+  if (!link.manual) return base
+  const kind = link.linkType === 'manual' ? '手工链路' : '补充链路'
+  const extra = [link.transportLabel, link.circuitNo, link.transportDesc, link.bandwidth, link.remark].filter(Boolean).join(' · ')
+  return `${base} | ${kind}：${extra}`
+}
+
+async function copyText(text: string) {
+  try {
+    await navigator.clipboard.writeText(text)
+    ElMessage.success('已复制')
+  } catch {
+    ElMessage.warning('复制失败，请手动复制')
+  }
+}
+
+function onGlobalKeydown(e: KeyboardEvent) {
+  if (e.key !== 'Escape') return
+  if (connectMode.value) {
+    connectMode.value = false
+    connectDialog.visible = false
+    e.preventDefault()
+    return
+  }
+  if (activePath.edgeIds.length) {
+    clearPath()
+    e.preventDefault()
+  }
 }
 
 async function deleteManualLink(link: LinkSpec) {
@@ -570,6 +734,7 @@ watch(
 )
 
 onMounted(async () => {
+  window.addEventListener('keydown', onGlobalKeydown)
   if (!appState.networks.length) {
     try {
       await refreshOverview()
@@ -581,6 +746,10 @@ onMounted(async () => {
   if (qNet && networks.value.some((n) => n.network === qNet)) setCurrentNetwork(qNet)
   if (!network.value) network.value = appState.networks[0]?.network || ''
   await loadData()
+})
+
+onBeforeUnmount(() => {
+  window.removeEventListener('keydown', onGlobalKeydown)
 })
 </script>
 
@@ -665,6 +834,83 @@ onMounted(async () => {
   height: 0;
   border-top: 2px solid #64748b;
 }
+.legend-item .line.manual {
+  border-top-color: #0ea5e9;
+  border-top-style: dashed;
+}
+.legend-item .line.transit {
+  border-top-color: #8b5cf6;
+  border-top-style: dashed;
+}
+.path-box {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin-bottom: 8px;
+}
+.path-actions {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex-wrap: wrap;
+}
+.path-summary {
+  font-size: 12px;
+  color: #15803d;
+  background: #f0fdf4;
+  border: 1px solid #bbf7d0;
+  border-radius: 6px;
+  padding: 5px 8px;
+  line-height: 1.5;
+}
+.path-summary.fail {
+  color: #b45309;
+  background: #fffbeb;
+  border-color: #fde68a;
+}
+.path-hops {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  max-height: 170px;
+  overflow: auto;
+}
+.path-hop {
+  display: flex;
+  align-items: flex-start;
+  gap: 6px;
+  padding: 4px 6px;
+  border: 1px solid #e2e8f0;
+  border-radius: 6px;
+  cursor: pointer;
+  font-size: 11.5px;
+  background: #fff;
+}
+.path-hop:hover {
+  border-color: #86efac;
+  background: #f0fdf4;
+}
+.hop-idx {
+  flex: 0 0 18px;
+  height: 18px;
+  line-height: 18px;
+  text-align: center;
+  border-radius: 50%;
+  background: #dcfce7;
+  color: #15803d;
+  font-weight: 600;
+  font-size: 10.5px;
+}
+.hop-text {
+  flex: 1;
+  min-width: 0;
+  word-break: break-all;
+  line-height: 1.45;
+  color: #334155;
+}
+html.dark .path-hop { background: #111827; border-color: #1f2937; }
+html.dark .hop-text { color: #e2e8f0; }
+html.dark .path-summary { background: #052e16; border-color: #166534; color: #86efac; }
 .legend-item .line.oneway {
   border-top: 2px dashed #d97706;
 }

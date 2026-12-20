@@ -300,6 +300,25 @@
   transition: stroke 0.12s, opacity 0.12s;
 }
 
+.np-x6-wrap .x6-edge.np-path-edge path:last-child {
+  stroke: #16a34a !important;
+  stroke-width: 3px !important;
+  filter: drop-shadow(0 0 3px rgba(22, 163, 74, 0.45));
+}
+.np-x6-wrap .x6-edge.np-path-dim {
+  opacity: 0.18;
+}
+.np-x6-wrap .x6-node.np-path-dim {
+  opacity: 0.25;
+}
+.np-x6-wrap .x6-node.np-path-node .np-device {
+  box-shadow: 0 0 0 2px rgba(22, 163, 74, 0.55);
+}
+.np-x6-wrap .np-port-slot.is-search-hit {
+  box-shadow: 0 0 0 2px #f59e0b;
+  background: rgba(245, 158, 11, 0.14);
+  border-radius: 4px;
+}
 .np-x6-wrap .x6-edge.np-edge-hover path:last-child {
   stroke-width: 2.8px !important;
 }

@@ -25,6 +25,7 @@ export interface TopoEdge {
   parallelIndex?: number
   parallelCount?: number
   manual?: boolean
+  kind?: string
   linkType?: string
   manualId?: number
   transportLabel?: string
