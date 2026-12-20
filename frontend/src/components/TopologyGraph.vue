@@ -186,6 +186,240 @@ function buildElements() {
   return elements
 }
 
+// ---------- 层次化自动布局（树形紧凑排布，减少连线交叉与重叠） ----------
+const ROLE_RANK = { core: 5, router: 4, firewall: 4, aggregation: 3, server: 2, access: 1, terminal: 0, unknown: 0 }
+
+function nodeBoxSize(n) {
+  const raw = n.data('raw') || {}
+  const role = String(raw.role || n.data('role') || '').toLowerCase()
+  if (n.hasClass('unmanaged')) return { w: 126, h: 42 }
+  if (role === 'router') return { w: 150, h: 60 }
+  if (role === 'firewall') return { w: 150, h: 70 }
+  if (role === 'terminal') return { w: 140, h: 50 }
+  return { w: 132, h: 48 }
+}
+
+function computeTidyLayout(nodes, edges) {
+  const nodeMap = new Map(nodes.map((n) => [n.id(), n]))
+  const adj = new Map()
+  for (const id of nodeMap.keys()) adj.set(id, new Set())
+  for (const e of edges) {
+    const s = e.source().id()
+    const t = e.target().id()
+    if (s === t || !nodeMap.has(s) || !nodeMap.has(t)) continue
+    adj.get(s).add(t)
+    adj.get(t).add(s)
+  }
+  // 连通分量
+  const seen = new Set()
+  const comps = []
+  for (const id of nodeMap.keys()) {
+    if (seen.has(id)) continue
+    const comp = []
+    const queue = [id]
+    seen.add(id)
+    while (queue.length) {
+      const cur = queue.shift()
+      comp.push(cur)
+      for (const nb of adj.get(cur)) {
+        if (!seen.has(nb)) {
+          seen.add(nb)
+          queue.push(nb)
+        }
+      }
+    }
+    comps.push(comp)
+  }
+
+  const COMP_GAP = 70
+  const MAX_ROW_W = 1500
+  const sizeOf = (id) => nodeBoxSize(nodeMap.get(id))
+  const compLayouts = []
+
+  for (const comp of comps) {
+    if (comp.length === 1) {
+      compLayouts.push({ positions: new Map([[comp[0], { x: 0, y: 0 }]]), w: sizeOf(comp[0]).w, h: sizeOf(comp[0]).h })
+      continue
+    }
+    // 选根：优先已纳管、高层级角色（core/aggregation），其次度数
+    let root = comp[0]
+    let best = -Infinity
+    for (const id of comp) {
+      const n = nodeMap.get(id)
+      const raw = n.data('raw') || {}
+      const role = String(raw.role || n.data('role') || '').toLowerCase()
+      const score = (n.hasClass('unmanaged') ? 0 : 10000) + (ROLE_RANK[role] ?? 0) * 1000 + adj.get(id).size * 10
+      if (score > best) {
+        best = score
+        root = id
+      }
+    }
+    // BFS 生成树（按角色/名称排序，保证确定性）
+    const parent = new Map([[root, null]])
+    const children = new Map()
+    const bfs = [root]
+    while (bfs.length) {
+      const cur = bfs.shift()
+      const kids = []
+      const nbs = [...adj.get(cur)].filter((x) => !parent.has(x))
+      nbs.sort((a, b) => {
+        const ra = ROLE_RANK[(nodeMap.get(a).data('raw')?.role || '')] ?? 0
+        const rb = ROLE_RANK[(nodeMap.get(b).data('raw')?.role || '')] ?? 0
+        if (ra !== rb) return rb - ra
+        const la = String(nodeMap.get(a).data('raw')?.label || a)
+        const lb = String(nodeMap.get(b).data('raw')?.label || b)
+        return la.localeCompare(lb)
+      })
+      for (const nb of nbs) {
+        parent.set(nb, cur)
+        kids.push(nb)
+        bfs.push(nb)
+      }
+      children.set(cur, kids)
+    }
+    for (const id of parent.keys()) if (!children.has(id)) children.set(id, [])
+
+    // 树形紧凑排布：同一父节点下的叶子节点较多时按网格折叠，避免过宽
+    const GAP_X = 20
+    const LEAF_GAP_X = 12
+    const LEAF_GAP_Y = 12
+    const RANK_GAP = 46
+    const measureCache = new Map()
+
+    function measure(id) {
+      if (measureCache.has(id)) return measureCache.get(id)
+      const size = sizeOf(id)
+      const kids = children.get(id) || []
+      const leafKids = kids.filter((k) => (children.get(k) || []).length === 0)
+      const branchKids = kids.filter((k) => (children.get(k) || []).length > 0)
+      const blocks = []
+      for (const k of branchKids) {
+        const m = measure(k)
+        blocks.push({ type: 'sub', id: k, w: m.w, h: m.h })
+      }
+      if (leafKids.length && leafKids.length <= 3) {
+        for (const k of leafKids) {
+          const sz = sizeOf(k)
+          blocks.push({ type: 'leaf', id: k, w: sz.w, h: sz.h })
+        }
+      } else if (leafKids.length > 3) {
+        const sizes = leafKids.map(sizeOf)
+        // 以纵向扩展换横向收紧：每组叶子最多约 2-3 列，避免整图过宽导致缩放后看不清
+        const cols = Math.min(leafKids.length, Math.max(2, Math.ceil(Math.sqrt(leafKids.length / 2))))
+        const cellW = Math.max(...sizes.map((s) => s.w)) + LEAF_GAP_X
+        const cellH = Math.max(...sizes.map((s) => s.h)) + LEAF_GAP_Y
+        const rows = Math.ceil(leafKids.length / cols)
+        blocks.push({
+          type: 'grid', ids: leafKids, cols, cellW, cellH,
+          w: cols * cellW - LEAF_GAP_X, h: rows * cellH - LEAF_GAP_Y,
+        })
+      }
+      const rowW = blocks.reduce((s, b) => s + b.w, 0) + GAP_X * Math.max(0, blocks.length - 1)
+      const rowH = blocks.reduce((m, b) => Math.max(m, b.h), 0)
+      const m = {
+        id, size, kids, blocks, rowW, rowH,
+        w: Math.max(size.w, rowW),
+        h: kids.length ? size.h + RANK_GAP + rowH : size.h,
+      }
+      measureCache.set(id, m)
+      return m
+    }
+
+    const positions = new Map()
+    function place(id, left, top) {
+      const m = measure(id)
+      const size = m.size
+      const cxCenter = left + m.w / 2
+      const cyCenter = top + size.h / 2
+      positions.set(id, { x: cxCenter, y: cyCenter })
+      if (!m.kids.length) return
+      const childTop = top + size.h + RANK_GAP
+      let cx = left + (m.w - m.rowW) / 2
+      for (const b of m.blocks) {
+        if (b.type === 'sub') {
+          place(b.id, cx, childTop)
+        } else if (b.type === 'leaf') {
+          positions.set(b.id, { x: cx + b.w / 2, y: childTop + b.h / 2 })
+        } else if (b.type === 'grid') {
+          b.ids.forEach((kid, i) => {
+            const r = Math.floor(i / b.cols)
+            const c = i % b.cols
+            positions.set(kid, {
+              x: cx + c * b.cellW + (b.cellW - LEAF_GAP_X) / 2,
+              y: childTop + r * b.cellH + (b.cellH - LEAF_GAP_Y) / 2,
+            })
+          })
+        }
+        cx += b.w + GAP_X
+      }
+    }
+    const rootM = measure(root)
+    place(root, 0, 0)
+    // 归一化到左上角 (0,0)
+    let minX = Infinity
+    let minY = Infinity
+    let maxX = -Infinity
+    let maxY = -Infinity
+    for (const [id, p] of positions.entries()) {
+      const sz = sizeOf(id)
+      minX = Math.min(minX, p.x - sz.w / 2)
+      maxX = Math.max(maxX, p.x + sz.w / 2)
+      minY = Math.min(minY, p.y - sz.h / 2)
+      maxY = Math.max(maxY, p.y + sz.h / 2)
+    }
+    for (const [id, p] of positions.entries()) {
+      positions.set(id, { x: p.x - minX, y: p.y - minY })
+    }
+    compLayouts.push({ positions, w: maxX - minX, h: maxY - minY, rootW: rootM.w })
+  }
+
+  // 组件按行紧凑排布
+  compLayouts.sort((a, b) => b.w * b.h - a.w * a.h)
+  const rows = []
+  for (const cl of compLayouts) {
+    let row = rows[rows.length - 1]
+    if (!row || (row.w + COMP_GAP + cl.w > MAX_ROW_W && row.items.length)) {
+      row = { items: [], w: 0, h: 0 }
+      rows.push(row)
+    }
+    row.w += (row.items.length ? COMP_GAP : 0) + cl.w
+    row.h = Math.max(row.h, cl.h)
+    row.items.push(cl)
+  }
+  const totalW = Math.max(...rows.map((r) => r.w))
+  let y = 0
+  const out = new Map()
+  for (const row of rows) {
+    let x = (totalW - row.w) / 2
+    for (const cl of row.items) {
+      for (const [id, p] of cl.positions.entries()) {
+        out.set(id, { x: x + p.x, y: y + p.y })
+      }
+      x += cl.w + COMP_GAP
+    }
+    y += row.h + COMP_GAP
+  }
+  return out
+}
+
+function runLayeredLayout(direction = 'TB') {
+  if (!cy) return
+  const nodes = cy.nodes().filter((n) => !n.hasClass('group-box'))
+  const edges = cy.edges().filter((e) => !e.source().hasClass('group-box') && !e.target().hasClass('group-box'))
+  if (!nodes.length) return
+  const pos = computeTidyLayout(nodes, edges)
+  const horiz = direction === 'LR'
+  cy.batch(() => {
+    for (const [id, p] of pos.entries()) {
+      const n = cy.getElementById(id)
+      if (!n.length) continue
+      // LR 横向：层级方向为 X（原 y → x），兄弟方向为 Y（原 x → y）
+      n.position({ x: horiz ? p.y : p.x, y: horiz ? p.x : p.y })
+    }
+  })
+  cy.fit(undefined, 36)
+}
+
 function layoutOptions(name) {
   const base = { fit: true, padding: 36, animate: false }
   if (name === 'TB' || name === 'LR') {
@@ -204,6 +438,11 @@ function layoutOptions(name) {
 
 function runLayout(name = props.layout) {
   if (!cy) return
+  // 纵向/横向层次布局使用自研树形紧凑排布（减少连线交叉与重叠）；按楼层分组仍走 dagre 复合图
+  if ((name === 'TB' || name === 'LR') && !props.groupByFloor) {
+    runLayeredLayout(name)
+    return
+  }
   cy.layout(layoutOptions(name)).run()
 }
 

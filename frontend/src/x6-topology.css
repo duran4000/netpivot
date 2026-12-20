@@ -1,0 +1,473 @@
+/* AntV X6 端口级拓扑画布样式（全局，类名统一 np-x6 / np-dev 前缀，避免影响现有页面） */
+
+.np-x6-wrap {
+  position: relative;
+  width: 100%;
+  height: 100%;
+  min-height: 420px;
+  overflow: hidden;
+  border-radius: 8px;
+  background: #f8fafc;
+  background-image: radial-gradient(rgba(148, 163, 184, 0.35) 1px, transparent 1px);
+  background-size: 16px 16px;
+}
+
+.np-x6-canvas {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+}
+
+.np-x6-canvas .x6-graph {
+  width: 100%;
+  height: 100%;
+  background: transparent;
+}
+
+.np-x6-canvas .x6-graph-svg {
+  outline: none;
+}
+
+/* ================= 设备节点（HTML 节点） ================= */
+.np-x6-wrap .np-device {
+  position: relative;
+  box-sizing: border-box;
+  width: 100%;
+  height: 100%;
+  border: 1px solid #dbe3ee;
+  border-top: 3px solid var(--np-role-color, #cbd5e1);
+  border-radius: 10px;
+  background: #ffffff;
+  color: #0f172a;
+  box-shadow: 0 2px 8px rgba(15, 23, 42, 0.08);
+  font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', sans-serif;
+  user-select: none;
+  overflow: hidden;
+  transition: box-shadow 0.15s, border-color 0.15s;
+}
+
+.np-x6-wrap .np-device.role-core { --np-role-color: #ff6b6b; }
+.np-x6-wrap .np-device.role-router { --np-role-color: #ffd43b; }
+.np-x6-wrap .np-device.role-firewall { --np-role-color: #ff8787; }
+.np-x6-wrap .np-device.role-aggregation { --np-role-color: #4dabf7; }
+.np-x6-wrap .np-device.role-server { --np-role-color: #69db7c; }
+.np-x6-wrap .np-device.role-access { --np-role-color: #adb5bd; }
+.np-x6-wrap .np-device.role-terminal { --np-role-color: #0ea5e9; }
+.np-x6-wrap .np-device.role-unknown { --np-role-color: #cbd5e1; }
+
+.np-x6-wrap .np-device.is-unmanaged {
+  background: #fbfcfe;
+  border-style: dashed;
+  border-top-style: solid;
+}
+
+/* 设备信息带位于上下两行端口之间 */
+.np-x6-wrap .np-dev-head {
+  position: absolute;
+  left: 0;
+  right: 0;
+  box-sizing: border-box;
+  padding: 2px 10px;
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+  gap: 1px;
+  border-top: 1px solid #eef2f7;
+  border-bottom: 1px solid #eef2f7;
+  background: rgba(248, 250, 252, 0.8);
+  overflow: hidden;
+}
+
+.np-x6-wrap .np-device.is-compact .np-dev-head {
+  top: 0;
+  height: 100%;
+  border-top: none;
+  border-bottom: none;
+  background: transparent;
+}
+
+.np-x6-wrap .np-dev-title-row {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+}
+
+.np-x6-wrap .np-dev-dot {
+  flex: 0 0 auto;
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--np-role-color, #cbd5e1);
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--np-role-color, #cbd5e1) 22%, transparent);
+}
+
+.np-x6-wrap .np-device.is-unmanaged .np-dev-dot {
+  background: transparent;
+  border: 1.5px dashed #6b7280;
+  box-shadow: none;
+}
+
+.np-x6-wrap .np-dev-name {
+  flex: 1;
+  min-width: 0;
+  font-size: 12px;
+  font-weight: 600;
+  line-height: 1.2;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.np-x6-wrap .np-dev-sub {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  padding-left: 13px;
+  font-size: 10px;
+  color: #64748b;
+  line-height: 1.2;
+  white-space: nowrap;
+  overflow: hidden;
+}
+
+.np-x6-wrap .np-dev-ip {
+  font-family: Consolas, 'Cascadia Code', Menlo, monospace;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.np-x6-wrap .np-dev-role {
+  flex: 0 0 auto;
+  padding: 0 4px;
+  border-radius: 3px;
+  background: #eef2f7;
+  color: #475569;
+  font-size: 9.5px;
+}
+
+.np-x6-wrap .np-dev-tag {
+  flex: 0 0 auto;
+  padding: 0 4px;
+  border-radius: 3px;
+  background: #fef3c7;
+  color: #b45309;
+  font-size: 9.5px;
+}
+
+.np-x6-wrap .np-dev-hidden {
+  flex: 0 0 auto;
+  padding: 0 4px;
+  border-radius: 3px;
+  background: #eef2f7;
+  color: #64748b;
+  font-size: 9.5px;
+}
+
+/* ================= 端口格（最多两行，双行标签：类型前缀 + 端口号） ================= */
+.np-x6-wrap .np-port-slot {
+  position: absolute;
+  box-sizing: border-box;
+  width: 48px;
+  height: 30px;
+  border-radius: 5px;
+  border: 1px solid #e2e8f0;
+  background: #f8fafc;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 1px;
+  padding: 0 2px;
+  overflow: hidden;
+  transition: background 0.12s, border-color 0.12s, box-shadow 0.12s;
+}
+
+.np-x6-wrap .np-port-slot.no-prefix {
+  justify-content: center;
+}
+
+.np-x6-wrap .np-port-slot.is-linked {
+  border-color: #93c5fd;
+  background: #eff6ff;
+}
+
+.np-x6-wrap .np-port-slot.state-blocking {
+  border-color: #fdba74;
+  background: #fff7ed;
+}
+
+.np-x6-wrap .np-port-slot.state-warn {
+  border-color: #fca5a5;
+  background: #fef2f2;
+}
+
+.np-x6-wrap .np-port-slot.is-edge-end {
+  z-index: 6;
+  border-color: #2563eb;
+  background: #dbeafe;
+  box-shadow: 0 0 0 2px rgba(37, 99, 235, 0.38), 0 0 0 5px rgba(37, 99, 235, 0.14);
+}
+
+.np-x6-wrap .np-port-prefix {
+  max-width: 100%;
+  font-family: Consolas, 'Cascadia Code', Menlo, monospace;
+  font-size: 7px;
+  line-height: 1;
+  letter-spacing: 0.2px;
+  color: #7c8aa0;
+  text-transform: uppercase;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  pointer-events: none;
+}
+
+.np-x6-wrap .np-port-num {
+  max-width: 100%;
+  font-family: Consolas, 'Cascadia Code', Menlo, monospace;
+  font-size: 8.5px;
+  font-weight: 600;
+  line-height: 1.15;
+  color: #334155;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  pointer-events: none;
+}
+
+.np-x6-wrap .np-port-slot.is-edge-end .np-port-num {
+  color: #1d4ed8;
+}
+
+.np-x6-wrap .np-port-slot.is-edge-end .np-port-prefix {
+  color: #2563eb;
+}
+
+/* X6 端口锚点（落在端口格靠外侧的边缘，圆点即 LED） */
+.np-x6-wrap .x6-port-body {
+  cursor: pointer;
+  transition: stroke 0.12s;
+}
+
+.np-x6-wrap .x6-port:hover .x6-port-body {
+  stroke: #2563eb !important;
+  stroke-width: 2px;
+}
+
+/* ================= 连线 ================= */
+.np-x6-wrap .x6-edge path {
+  cursor: pointer;
+  transition: stroke 0.12s, opacity 0.12s;
+}
+
+.np-x6-wrap .x6-edge.np-edge-hover path:last-child {
+  stroke-width: 2.8px !important;
+}
+
+.np-x6-wrap .x6-edge.np-edge-hl path:last-child {
+  stroke: #2563eb !important;
+  stroke-width: 2.6px !important;
+  opacity: 1 !important;
+  stroke-dasharray: none !important;
+}
+
+.np-x6-wrap .x6-edge.np-edge-dim {
+  opacity: 0.2;
+}
+
+/* ================= 节点状态（选中 / 关联 / 搜索 / 淡化） ================= */
+.np-x6-wrap .x6-node.np-dim {
+  opacity: 0.32;
+}
+
+.np-x6-wrap .x6-node.np-hl .np-device {
+  border-color: #2563eb;
+  box-shadow: 0 0 0 2px rgba(37, 99, 235, 0.35), 0 8px 22px rgba(37, 99, 235, 0.18);
+}
+
+.np-x6-wrap .x6-node.np-selected .np-device {
+  border-color: #1d4ed8;
+  box-shadow: 0 0 0 2.5px rgba(37, 99, 235, 0.55), 0 12px 28px rgba(37, 99, 235, 0.26);
+}
+
+.np-x6-wrap .x6-node.np-neighbor .np-device {
+  border-color: #60a5fa;
+  box-shadow: 0 0 0 1.5px rgba(96, 165, 250, 0.5), 0 4px 12px rgba(15, 23, 42, 0.1);
+}
+
+.np-x6-wrap .x6-node.np-search-hit .np-device {
+  border-color: #f59e0b;
+  box-shadow: 0 0 0 2.5px rgba(245, 158, 11, 0.55), 0 8px 22px rgba(245, 158, 11, 0.2);
+}
+
+/* ================= 缩放控件 ================= */
+.np-x6-zoom {
+  position: absolute;
+  left: 12px;
+  bottom: 12px;
+  z-index: 10;
+  display: flex;
+  flex-direction: column;
+  border: 1px solid #dbe3ee;
+  border-radius: 8px;
+  overflow: hidden;
+  background: rgba(255, 255, 255, 0.95);
+  box-shadow: 0 2px 8px rgba(15, 23, 42, 0.1);
+}
+
+.np-x6-ctl {
+  width: 32px;
+  height: 30px;
+  border: none;
+  border-bottom: 1px solid #eef2f7;
+  background: transparent;
+  color: #334155;
+  font-size: 16px;
+  line-height: 1;
+  cursor: pointer;
+  padding: 0;
+}
+
+.np-x6-ctl:last-child {
+  border-bottom: none;
+}
+
+.np-x6-ctl:hover {
+  background: #eff6ff;
+  color: #1d4ed8;
+}
+
+.np-x6-ctl.np-x6-ctl-text {
+  font-size: 11px;
+}
+
+/* ================= 缩略图 ================= */
+.np-x6-minimap {
+  position: absolute;
+  right: 12px;
+  bottom: 12px;
+  z-index: 10;
+  width: 184px;
+  height: 124px;
+  border: 1px solid #dbe3ee;
+  border-radius: 8px;
+  overflow: hidden;
+  background: rgba(255, 255, 255, 0.94);
+  box-shadow: 0 2px 10px rgba(15, 23, 42, 0.12);
+}
+
+.np-x6-minimap .x6-widget-minimap {
+  background: transparent;
+}
+
+/* ================= 悬浮提示 ================= */
+.np-x6-tip {
+  position: absolute;
+  z-index: 30;
+  pointer-events: none;
+  max-width: 480px;
+  padding: 5px 9px;
+  border-radius: 6px;
+  background: rgba(15, 23, 42, 0.92);
+  color: #f8fafc;
+  font-size: 11.5px;
+  line-height: 1.5;
+  box-shadow: 0 4px 14px rgba(15, 23, 42, 0.25);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+/* ================= 暗色主题 ================= */
+html.dark .np-x6-wrap {
+  background: #0f172a;
+  background-image: radial-gradient(rgba(100, 116, 139, 0.35) 1px, transparent 1px);
+}
+
+html.dark .np-x6-wrap .np-device {
+  background: #111827;
+  color: #e5e7eb;
+  border-color: #273244;
+  border-top-color: var(--np-role-color, #475569);
+  box-shadow: 0 2px 10px rgba(0, 0, 0, 0.35);
+}
+
+html.dark .np-x6-wrap .np-device.is-unmanaged {
+  background: #0f172a;
+}
+
+html.dark .np-x6-wrap .np-dev-head {
+  border-top-color: #1f2937;
+  border-bottom-color: #1f2937;
+  background: rgba(15, 23, 42, 0.6);
+}
+
+html.dark .np-x6-wrap .np-device.is-compact .np-dev-head {
+  background: transparent;
+}
+
+html.dark .np-x6-wrap .np-dev-sub {
+  color: #94a3b8;
+}
+
+html.dark .np-x6-wrap .np-dev-role,
+html.dark .np-x6-wrap .np-dev-hidden {
+  background: #1e293b;
+  color: #cbd5e1;
+}
+
+html.dark .np-x6-wrap .np-port-slot {
+  background: #0f172a;
+  border-color: #243044;
+}
+
+html.dark .np-x6-wrap .np-port-slot.is-linked {
+  border-color: #1d4ed8;
+  background: #172554;
+}
+
+html.dark .np-x6-wrap .np-port-slot.is-edge-end {
+  border-color: #60a5fa;
+  background: #1e3a8a;
+  box-shadow: 0 0 0 2px rgba(96, 165, 250, 0.5), 0 0 0 5px rgba(96, 165, 250, 0.18);
+}
+
+html.dark .np-x6-wrap .np-port-prefix {
+  color: #94a3b8;
+}
+
+html.dark .np-x6-wrap .np-port-num {
+  color: #e2e8f0;
+}
+
+html.dark .np-x6-wrap .np-port-slot.is-edge-end .np-port-num,
+html.dark .np-x6-wrap .np-port-slot.is-edge-end .np-port-prefix {
+  color: #bfdbfe;
+}
+
+html.dark .np-x6-wrap .x6-node.np-hl .np-device,
+html.dark .np-x6-wrap .x6-node.np-selected .np-device {
+  border-color: #3b82f6;
+}
+
+html.dark .np-x6-zoom,
+html.dark .np-x6-minimap {
+  background: rgba(17, 24, 39, 0.95);
+  border-color: #273244;
+}
+
+html.dark .np-x6-ctl {
+  color: #cbd5e1;
+  border-bottom-color: #1f2937;
+}
+
+html.dark .np-x6-ctl:hover {
+  background: #1e293b;
+  color: #93c5fd;
+}
+
+html.dark .np-x6-wrap .x6-edge.np-edge-hl path:last-child {
+  stroke: #60a5fa !important;
+}

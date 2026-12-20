@@ -15,8 +15,8 @@
 
     <div v-if="displayGraph" class="toolbar-row toolbar-card card card-pad">
       <el-radio-group v-model="layout" size="small">
-        <el-radio-button value="TB" title="纵向层次布局">纵向</el-radio-button>
-        <el-radio-button value="LR" title="横向层次布局">横向</el-radio-button>
+        <el-radio-button value="TB" title="纵向层次布局（树形紧凑排布，自动避免连线交叉）">纵向</el-radio-button>
+        <el-radio-button value="LR" title="横向层次布局（树形紧凑排布，自动避免连线交叉）">横向</el-radio-button>
         <el-radio-button value="cose" title="力导向布局">力导向</el-radio-button>
         <el-radio-button value="concentric" title="同心圆布局">同心圆</el-radio-button>
         <el-radio-button value="circle" title="环形布局">环形</el-radio-button>

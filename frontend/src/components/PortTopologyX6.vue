@@ -1,0 +1,1092 @@
+<template>
+  <div ref="wrapRef" class="np-x6-wrap">
+    <div ref="containerRef" class="np-x6-canvas"></div>
+    <div ref="minimapRef" class="np-x6-minimap"></div>
+    <div class="np-x6-zoom">
+      <button type="button" class="np-x6-ctl" title="放大" @click="zoomIn">+</button>
+      <button type="button" class="np-x6-ctl" title="缩小" @click="zoomOut">−</button>
+      <button type="button" class="np-x6-ctl np-x6-ctl-text" title="适应画布" @click="fit">适应</button>
+      <button type="button" class="np-x6-ctl np-x6-ctl-text" title="重置为 100%" @click="zoomReset">1:1</button>
+    </div>
+    <div
+      v-if="tooltip.visible"
+      class="np-x6-tip"
+      :style="{ left: tooltip.x + 'px', top: tooltip.y + 'px' }"
+    >
+      {{ tooltip.text }}
+    </div>
+  </div>
+</template>
+
+<script setup lang="ts">
+import { onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
+import { Graph, Shape } from '@antv/x6'
+import type { Cell, Edge, Node } from '@antv/x6'
+import { History } from '@antv/x6-plugin-history'
+import { Snapline } from '@antv/x6-plugin-snapline'
+import { MiniMap } from '@antv/x6-plugin-minimap'
+import { Export } from '@antv/x6-plugin-export'
+import '@antv/x6-plugin-minimap/lib/index.css'
+import '@antv/x6-plugin-snapline/lib/index.css'
+import '../x6-topology.css'
+import { shortPort } from '../api'
+import {
+  DEV_HEADER_H,
+  DEV_HEADER_Y,
+  buildTopologyModel,
+  dagreLayout,
+  type DevicePortSpec,
+  type DeviceSpec,
+  type LinkSpec,
+  type PositionMap,
+  type PortState,
+  type TopoGraph,
+  type WallData,
+} from '../x6/portTopology'
+
+const props = withDefaults(
+  defineProps<{
+    graph: TopoGraph
+    wall?: WallData | null
+    positions?: PositionMap | null
+    direction?: 'TB' | 'LR'
+    search?: string
+  }>(),
+  { wall: null, positions: null, direction: 'TB', search: '' },
+)
+
+const emit = defineEmits<{
+  (e: 'select-node', device: DeviceSpec | null): void
+  (e: 'select-edge', link: LinkSpec | null): void
+  (e: 'select-cleared'): void
+  (e: 'ready'): void
+}>()
+
+const wrapRef = ref<HTMLElement | null>(null)
+const containerRef = ref<HTMLElement | null>(null)
+const minimapRef = ref<HTMLElement | null>(null)
+
+const tooltip = reactive({ visible: false, x: 0, y: 0, text: '' })
+
+const ROLE_TEXT: Record<string, string> = {
+  core: '核心',
+  router: '路由',
+  firewall: '防火墙',
+  aggregation: '汇聚',
+  server: '服务器',
+  access: '接入',
+  terminal: '终端',
+  unknown: '未知',
+}
+
+const STATE_TEXT: Record<PortState, string> = {
+  up: 'UP',
+  down: 'DOWN',
+  unknown: '未知',
+  blocking: 'STP 阻塞',
+  warn: '高负载/错包',
+}
+
+const PORT_STATE_COLOR: Record<PortState, string> = {
+  up: '#22c55e',
+  down: '#94a3b8',
+  unknown: '#f59e0b',
+  blocking: '#f97316',
+  warn: '#ef4444',
+}
+
+const PORT_GROUP = {
+  position: { name: 'absolute', args: {} },
+  markup: [{ tagName: 'circle', selector: 'portBody' }],
+  attrs: {
+    portBody: {
+      r: 4.5,
+      magnet: false,
+      stroke: '#ffffff',
+      strokeWidth: 1.4,
+    },
+  },
+  zIndex: 30,
+}
+
+let shapeRegistered = false
+let graph: Graph | null = null
+let history: History | null = null
+let devices: DeviceSpec[] = []
+let deviceMap: Record<string, DeviceSpec> = {}
+let links: LinkSpec[] = []
+let selectedNodeId = ''
+let selectedEdgeId = ''
+let hoveredEdgeId = ''
+
+function ensureDeviceShape() {
+  if (shapeRegistered) return
+  Shape.HTML.register({
+    shape: 'np-device',
+    effect: ['data'],
+    html: (cell: Cell) => buildDeviceDom(cell.getData() as DeviceSpec),
+  })
+  shapeRegistered = true
+}
+
+function portTooltip(spec: DeviceSpec, p: DevicePortSpec): string {
+  const parts: string[] = [`${spec.label} ${p.name} · ${STATE_TEXT[p.state]}`]
+  if (p.speed) parts.push(p.speed)
+  if (p.description) parts.push(p.description)
+  if (p.neighbor?.device) {
+    const remote = p.neighbor.interface ? ` ${shortPort(p.neighbor.interface)}` : ''
+    parts.push(`对端 ${p.neighbor.device}${remote}`)
+  } else if (p.synthetic) {
+    parts.push('端口快照未采集')
+  }
+  if (p.terminalCount > 0) parts.push(`终端 ${p.terminalCount}`)
+  if (p.inErrors || p.outErrors) parts.push(`错包 ${p.inErrors}/${p.outErrors}`)
+  if (Math.max(p.inUtil, p.outUtil) >= 80) parts.push(`利用率 ${Math.max(p.inUtil, p.outUtil).toFixed(0)}%`)
+  return parts.join(' · ')
+}
+
+function splitPortLabel(shortName: string): { prefix: string; num: string } {
+  const s = (shortName || '').trim()
+  const m = s.match(/^([A-Za-z][A-Za-z\-]*)\s*(.*)$/)
+  if (m && m[2]) return { prefix: m[1], num: m[2] }
+  return { prefix: '', num: s }
+}
+
+function buildDeviceDom(spec: DeviceSpec): HTMLElement {
+  const hasPorts = spec.ports.length > 0
+  const root = document.createElement('div')
+  root.className = [
+    'np-device',
+    `role-${spec.role || 'unknown'}`,
+    spec.managed ? 'is-managed' : 'is-unmanaged',
+    hasPorts ? '' : 'is-compact',
+  ].filter(Boolean).join(' ')
+  root.dataset.nodeId = spec.id
+
+  const head = document.createElement('div')
+  head.className = 'np-dev-head'
+  if (hasPorts) {
+    head.style.top = `${DEV_HEADER_Y}px`
+    head.style.height = `${DEV_HEADER_H}px`
+  }
+
+  const row1 = document.createElement('div')
+  row1.className = 'np-dev-title-row'
+  const dot = document.createElement('span')
+  dot.className = 'np-dev-dot'
+  const name = document.createElement('span')
+  name.className = 'np-dev-name'
+  name.textContent = spec.label
+  name.title = [spec.label, spec.ip].filter(Boolean).join(' · ')
+  row1.append(dot, name)
+
+  const row2 = document.createElement('div')
+  row2.className = 'np-dev-sub'
+  const ip = document.createElement('span')
+  ip.className = 'np-dev-ip'
+  ip.textContent = spec.ip || '-'
+  const role = document.createElement('span')
+  role.className = 'np-dev-role'
+  role.textContent = ROLE_TEXT[spec.role] || spec.role || '未知'
+  row2.append(ip, role)
+  if (!spec.managed) {
+    const tag = document.createElement('span')
+    tag.className = 'np-dev-tag'
+    tag.textContent = '未纳管'
+    row2.append(tag)
+  }
+  if (hasPorts && spec.counts.hidden > 0) {
+    const hidden = document.createElement('span')
+    hidden.className = 'np-dev-hidden'
+    hidden.textContent = `+${spec.counts.hidden}口`
+    hidden.title = `另有 ${spec.counts.hidden} 个端口未显示，可在右侧详情查看`
+    row2.append(hidden)
+  }
+  head.append(row1, row2)
+  root.append(head)
+
+  for (const p of spec.ports) {
+    const { prefix, num } = splitPortLabel(p.short)
+    const slot = document.createElement('div')
+    slot.className = [
+      'np-port-slot',
+      `state-${p.state}`,
+      p.linked ? 'is-linked' : '',
+      prefix ? '' : 'no-prefix',
+      `row-${p.row}`,
+    ].filter(Boolean).join(' ')
+    slot.style.left = `${p.cellX}px`
+    slot.style.top = `${p.cellY}px`
+    slot.dataset.key = p.key
+    slot.title = portTooltip(spec, p)
+    if (prefix) {
+      const pre = document.createElement('span')
+      pre.className = 'np-port-prefix'
+      pre.textContent = prefix
+      slot.append(pre)
+    }
+    const numEl = document.createElement('span')
+    numEl.className = 'np-port-num'
+    numEl.textContent = num
+    slot.append(numEl)
+    root.append(slot)
+  }
+  return root
+}
+
+function buildPorts(spec: DeviceSpec) {
+  return {
+    groups: { port: PORT_GROUP },
+    items: spec.ports.map((p) => ({
+      id: p.portId,
+      group: 'port',
+      args: { x: p.x, y: p.y },
+      attrs: {
+        portBody: {
+          fill: PORT_STATE_COLOR[p.state],
+          r: p.linked ? 5.2 : 4.2,
+          stroke: p.linked ? '#2563eb' : '#ffffff',
+          strokeWidth: p.linked ? 1.8 : 1.3,
+          magnet: false,
+        },
+      },
+    })),
+  }
+}
+
+function buildEdgeAttrs(link: LinkSpec) {
+  const stroke = link.mutual ? '#64748b' : '#d97706'
+  const line: Record<string, unknown> = {
+    fill: 'none',
+    stroke,
+    strokeWidth: 1.4,
+    strokeLinejoin: 'round',
+    strokeLinecap: 'round',
+    targetMarker: null,
+    sourceMarker: null,
+  }
+  if (!link.mutual) line.strokeDasharray = '5 4'
+  return {
+    // X6 默认边形状通过 groupSelector=lines 的 connection 属性计算 SVG path 的 d
+    lines: { connection: true, strokeLinejoin: 'round' },
+    wrap: { stroke: 'transparent', strokeWidth: 12, fill: 'none' },
+    line,
+  }
+}
+
+function edgeAnchor(cellId: string, portId: string | null) {
+  return portId ? { cell: cellId, port: portId } : { cell: cellId }
+}
+
+/** 端口引出短桩长度：连线先从端口垂直离开设备卡片，再走正交折线 */
+const EDGE_STUB = 10
+
+interface Pt {
+  x: number
+  y: number
+}
+
+let routerRegistered = false
+/** 全局走线规划：按已选链路逐条避让，避免不同端口的链路段重叠成一条线 */
+let routePlan: Record<string, Pt[]> = {}
+let routeRev = 0
+let replanScheduled = false
+
+function scheduleReplan() {
+  if (replanScheduled) return
+  replanScheduled = true
+  requestAnimationFrame(() => {
+    replanScheduled = false
+    planRoutes(true)
+  })
+}
+
+function ensureRouter() {
+  if (routerRegistered) return
+  routerRegistered = true
+  Graph.registerRouter(
+    'np-orth',
+    function npOrthRouter(_vertices: unknown[], _args: unknown, edgeView: any) {
+      const planned = routePlan[edgeView.cell.id]
+      if (planned && planned.length >= 2) return planned.map((p) => ({ x: p.x, y: p.y }))
+      const data = edgeView.cell.getData() as LinkSpec | undefined
+      const start: Pt = { x: edgeView.sourceAnchor.x, y: edgeView.sourceAnchor.y }
+      const end: Pt = { x: edgeView.targetAnchor.x, y: edgeView.targetAnchor.y }
+      const graph: Graph | undefined = edgeView.graph
+      const allNodes = graph ? graph.getNodes() : []
+      const boxes = allNodes.map((n: Node) => {
+        const b = n.getBBox()
+        return { x: b.x - 5, y: b.y - 5, w: b.width + 10, h: b.height + 10, id: n.id }
+      })
+
+      const seed = data?.routeSeed ?? 0
+      // 每条链路在通道内有确定的偏移，避免多条不同端口的链路共用同一条线段
+      const sDir = data?.sourceRow === 'top' ? -1 : data?.sourceRow === 'bottom' ? 1 : 0
+      const tDir = data?.targetRow === 'top' ? -1 : data?.targetRow === 'bottom' ? 1 : 0
+      // 引出长度：同卡片内按端口列号严格递增（避免同排引出段贴合），跨卡片再按节点编号错开（避免不同卡片的入线段共线）
+      const sNum = parseInt(String(data?.source || '').replace(/\D/g, ''), 10) || 0
+      const tNum = parseInt(String(data?.target || '').replace(/\D/g, ''), 10) || 0
+      const sStub = EDGE_STUB + (data?.sourceCol ?? 0) * 6 + (sNum % 4) * 7
+      const tStub = EDGE_STUB + (data?.targetCol ?? 0) * 6 + (tNum % 4) * 7
+      const S: Pt = sDir ? { x: start.x, y: start.y + sDir * sStub } : { ...start }
+      const T: Pt = tDir ? { x: end.x, y: end.y + tDir * tStub } : { ...end }
+
+      const same = (a: Pt, b: Pt) => Math.abs(a.x - b.x) < 0.5 && Math.abs(a.y - b.y) < 0.5
+      const simplify = (pts: Pt[]): Pt[] => {
+        const out: Pt[] = []
+        for (const p of pts) {
+          const last = out[out.length - 1]
+          if (!last || !same(last, p)) out.push({ x: Math.round(p.x * 10) / 10, y: Math.round(p.y * 10) / 10 })
+        }
+        const res: Pt[] = []
+        for (const p of out) {
+          while (res.length >= 2) {
+            const a = res[res.length - 2]
+            const b = res[res.length - 1]
+            const collinearX = Math.abs(a.x - b.x) < 0.5 && Math.abs(b.x - p.x) < 0.5
+            const collinearY = Math.abs(a.y - b.y) < 0.5 && Math.abs(b.y - p.y) < 0.5
+            if (collinearX || collinearY) res.pop()
+            else break
+          }
+          res.push(p)
+        }
+        return res
+      }
+      const hitsBox = (a: Pt, b: Pt, box: { x: number; y: number; w: number; h: number }): boolean => {
+        if (Math.abs(a.x - b.x) < 0.5) {
+          const lo = Math.min(a.y, b.y)
+          const hi = Math.max(a.y, b.y)
+          return a.x > box.x && a.x < box.x + box.w && hi > box.y && lo < box.y + box.h
+        }
+        if (Math.abs(a.y - b.y) < 0.5) {
+          const lo = Math.min(a.x, b.x)
+          const hi = Math.max(a.x, b.x)
+          return a.y > box.y && a.y < box.y + box.h && hi > box.x && lo < box.x + box.w
+        }
+        return false
+      }
+      const scorePath = (pts: Pt[]): { score: number; hits: number } => {
+        let hits = 0
+        let len = 0
+        for (let i = 0; i < pts.length - 1; i += 1) {
+          const a = pts[i]
+          const b = pts[i + 1]
+          len += Math.abs(a.x - b.x) + Math.abs(a.y - b.y)
+          for (const box of boxes) {
+            if (hitsBox(a, b, box)) hits += 1
+          }
+        }
+        const bends = Math.max(0, pts.length - 2)
+        return { score: hits * 10000 + bends * 20 + len * 0.02, hits }
+      }
+
+      const cands: Pt[][] = []
+      const add = (pts: Pt[]) => {
+        const simp = simplify(pts)
+        if (simp.length < 2) return
+        for (let i = 0; i < simp.length - 1; i += 1) {
+          const a = simp[i]
+          const b = simp[i + 1]
+          if (Math.abs(a.x - b.x) > 0.5 && Math.abs(a.y - b.y) > 0.5) return
+        }
+        cands.push(simp)
+      }
+      const bxs = boxes.length ? boxes : [{ x: start.x, y: start.y, w: 1, h: 1 }]
+      const minX = Math.min(...bxs.map((b) => b.x))
+      const maxX = Math.max(...bxs.map((b) => b.x + b.w))
+      const minY = Math.min(...bxs.map((b) => b.y))
+      const maxY = Math.max(...bxs.map((b) => b.y + b.h))
+      const topLane = minY - EDGE_STUB
+      const bottomLane = maxY + EDGE_STUB
+      const leftLane = minX - EDGE_STUB
+      const rightLane = maxX + EDGE_STUB
+      const midX = (S.x + T.x) / 2
+      const midY = (S.y + T.y) / 2
+
+      // 黄金分割低差异序列：让相邻链路在通道内落点尽量分散，且每次渲染结果稳定
+      const fract = (v: number) => v - Math.floor(v)
+      const spread = (salt: number) => fract(seed * 0.6180339887 + salt)
+
+      // 计算所有设备卡片之间的空白通道，并按本链路的 seed 在通道内取不同的“子通道”位置
+      const gapLanes = (axis: 'x' | 'y', salt: number): number[] => {
+        const items = bxs
+          .map((b) => (axis === 'x' ? [b.x, b.x + b.w] : [b.y, b.y + b.h]))
+          .sort((a, b) => a[0] - b[0])
+        const merged: number[][] = []
+        for (const iv of items) {
+          const last = merged[merged.length - 1]
+          if (last && iv[0] <= last[1]) last[1] = Math.max(last[1], iv[1])
+          else merged.push([iv[0], iv[1]])
+        }
+        const lanes: number[] = []
+        if (!merged.length) return lanes
+        const frac = 0.06 + 0.88 * spread(salt)
+        const place = (lo: number, hi: number) => {
+          if (Number.isFinite(lo) && Number.isFinite(hi)) {
+            const margin = Math.min(5, Math.max(1, (hi - lo) / 5))
+            lanes.push(lo + margin + (hi - lo - margin * 2) * frac)
+          } else if (!Number.isFinite(lo)) {
+            lanes.push(hi - EDGE_STUB - frac * 24)
+          } else {
+            lanes.push(lo + EDGE_STUB + frac * 24)
+          }
+        }
+        place(-Infinity, merged[0][0])
+        for (let i = 0; i < merged.length - 1; i += 1) place(merged[i][1], merged[i + 1][0])
+        place(merged[merged.length - 1][1], Infinity)
+        return lanes
+      }
+
+      add([S, T])
+      add([S, { x: T.x, y: S.y }, T])
+      add([S, { x: S.x, y: T.y }, T])
+      for (const xl of gapLanes('x', 0)) {
+        add([S, { x: xl, y: S.y }, { x: xl, y: T.y }, T])
+      }
+      for (const yl of gapLanes('y', 0.37)) {
+        add([S, { x: S.x, y: yl }, { x: T.x, y: yl }, T])
+      }
+
+      let best = cands[0] || [S, T]
+      let bestScore = Infinity
+      for (const c of cands) {
+        const { score } = scorePath(c)
+        if (score < bestScore - 0.001) {
+          bestScore = score
+          best = c
+        }
+      }
+      return simplify([start, ...best, end])
+    },
+    true,
+  )
+}
+
+function planRoutes(updateExisting: boolean) {
+  if (!graph) return
+  const nodes = graph.getNodes()
+  if (!nodes.length) return
+
+  const boxes = nodes.map((n) => {
+    const b = n.getBBox()
+    return { x: b.x - 5, y: b.y - 5, w: b.width + 10, h: b.height + 10 }
+  })
+
+  const simplify = (pts: Pt[]): Pt[] => {
+    const out: Pt[] = []
+    for (const p of pts) {
+      const last = out[out.length - 1]
+      if (!last || Math.abs(last.x - p.x) > 0.5 || Math.abs(last.y - p.y) > 0.5) {
+        out.push({ x: Math.round(p.x * 10) / 10, y: Math.round(p.y * 10) / 10 })
+      }
+    }
+    const res: Pt[] = []
+    for (const p of out) {
+      while (res.length >= 2) {
+        const a = res[res.length - 2]
+        const b = res[res.length - 1]
+        const colX = Math.abs(a.x - b.x) < 0.5 && Math.abs(b.x - p.x) < 0.5
+        const colY = Math.abs(a.y - b.y) < 0.5 && Math.abs(b.y - p.y) < 0.5
+        if (colX || colY) res.pop()
+        else break
+      }
+      res.push(p)
+    }
+    return res
+  }
+
+  const hitsBox = (a: Pt, b: Pt, box: { x: number; y: number; w: number; h: number }) => {
+    if (Math.abs(a.x - b.x) < 0.5) {
+      const lo = Math.min(a.y, b.y)
+      const hi = Math.max(a.y, b.y)
+      return a.x > box.x && a.x < box.x + box.w && hi > box.y && lo < box.y + box.h
+    }
+    if (Math.abs(a.y - b.y) < 0.5) {
+      const lo = Math.min(a.x, b.x)
+      const hi = Math.max(a.x, b.x)
+      return a.y > box.y && a.y < box.y + box.h && hi > box.x && lo < box.x + box.w
+    }
+    return false
+  }
+
+  // 所有卡片之间的空白通道，每个通道内给出 4 条候选子通道
+  const gapTracks = (axis: 'x' | 'y'): number[] => {
+    const items = boxes
+      .map((b) => (axis === 'x' ? [b.x, b.x + b.w] : [b.y, b.y + b.h]))
+      .sort((a, b) => a[0] - b[0])
+    const merged: number[][] = []
+    for (const iv of items) {
+      const last = merged[merged.length - 1]
+      if (last && iv[0] <= last[1]) last[1] = Math.max(last[1], iv[1])
+      else merged.push([iv[0], iv[1]])
+    }
+    const tracks: number[] = []
+    if (!merged.length) return tracks
+    const pushGap = (lo: number, hi: number) => {
+      const margin = Math.min(6, Math.max(2, (hi - lo) / 6))
+      const a = lo + margin
+      const b = hi - margin
+      if (b <= a) {
+        tracks.push((lo + hi) / 2)
+        return
+      }
+      for (let k = 0; k < 4; k += 1) tracks.push(a + ((b - a) * k) / 3)
+    }
+    for (let k = 0; k < 3; k += 1) tracks.push(merged[0][0] - EDGE_STUB - 10 - k * 14)
+    for (let i = 0; i < merged.length - 1; i += 1) pushGap(merged[i][1], merged[i + 1][0])
+    for (let k = 0; k < 3; k += 1) tracks.push(merged[merged.length - 1][1] + EDGE_STUB + 10 + k * 14)
+    return tracks
+  }
+
+  const xTracks = gapTracks('x')
+  const yTracks = gapTracks('y')
+  const used: Array<[number, number, number, number]> = []
+  const nextPlan: Record<string, Pt[]> = {}
+
+  const overlapPenalty = (pts: Pt[]): number => {
+    let pen = 0
+    for (let i = 0; i < pts.length - 1; i += 1) {
+      const a = pts[i]
+      const b = pts[i + 1]
+      const horiz = Math.abs(a.y - b.y) < 0.5
+      const vert = Math.abs(a.x - b.x) < 0.5
+      if (!horiz && !vert) continue
+      for (const u of used) {
+        const uh = Math.abs(u[1] - u[3]) < 0.5
+        const uv = Math.abs(u[0] - u[2]) < 0.5
+        if (horiz && uh) {
+          const d = Math.abs(a.y - u[1])
+          if (d < 12) {
+            const lo = Math.max(Math.min(a.x, b.x), Math.min(u[0], u[2]))
+            const hi = Math.min(Math.max(a.x, b.x), Math.max(u[0], u[2]))
+            if (hi > lo) pen += (hi - lo) * 80 + (12 - d) * 25
+          }
+        } else if (vert && uv) {
+          const d = Math.abs(a.x - u[0])
+          if (d < 12) {
+            const lo = Math.max(Math.min(a.y, b.y), Math.min(u[1], u[3]))
+            const hi = Math.min(Math.max(a.y, b.y), Math.max(u[1], u[3]))
+            if (hi > lo) pen += (hi - lo) * 80 + (12 - d) * 25
+          }
+        }
+      }
+    }
+    return pen
+  }
+
+  for (const l of links) {
+    const sSpec = deviceMap[l.source]
+    const tSpec = deviceMap[l.target]
+    const sCell = graph.getCellById(l.source) as Node | null
+    const tCell = graph.getCellById(l.target) as Node | null
+    if (!sSpec || !tSpec || !sCell || !tCell) continue
+    const sPos = sCell.position()
+    const tPos = tCell.position()
+    const sPort = l.sourcePortKey ? sSpec.portByKey[l.sourcePortKey] : null
+    const tPort = l.targetPortKey ? tSpec.portByKey[l.targetPortKey] : null
+    const start: Pt = sPort
+      ? { x: sPos.x + sPort.x, y: sPos.y + sPort.y }
+      : { x: sPos.x + sSpec.width / 2, y: sPos.y + sSpec.height / 2 }
+    const end: Pt = tPort
+      ? { x: tPos.x + tPort.x, y: tPos.y + tPort.y }
+      : { x: tPos.x + tSpec.width / 2, y: tPos.y + tSpec.height / 2 }
+
+    const sDir = l.sourceRow === 'top' ? -1 : l.sourceRow === 'bottom' ? 1 : 0
+    const tDir = l.targetRow === 'top' ? -1 : l.targetRow === 'bottom' ? 1 : 0
+    const sNum = parseInt(String(l.source).replace(/\D/g, ''), 10) || 0
+    const tNum = parseInt(String(l.target).replace(/\D/g, ''), 10) || 0
+    const sStub = EDGE_STUB + l.sourceCol * 6 + (sNum % 4) * 7
+    const tStub = EDGE_STUB + l.targetCol * 6 + (tNum % 4) * 7
+    const S: Pt = sDir ? { x: start.x, y: start.y + sDir * sStub } : { ...start }
+    const T: Pt = tDir ? { x: end.x, y: end.y + tDir * tStub } : { ...end }
+
+    const cands: Pt[][] = []
+    const add = (pts: Pt[]) => {
+      const simp = simplify(pts)
+      if (simp.length < 2) return
+      for (let i = 0; i < simp.length - 1; i += 1) {
+        const a = simp[i]
+        const b = simp[i + 1]
+        if (Math.abs(a.x - b.x) > 0.5 && Math.abs(a.y - b.y) > 0.5) return
+      }
+      cands.push(simp)
+    }
+    add([S, T])
+    add([S, { x: T.x, y: S.y }, T])
+    add([S, { x: S.x, y: T.y }, T])
+    for (const xl of xTracks) add([S, { x: xl, y: S.y }, { x: xl, y: T.y }, T])
+    for (const yl of yTracks) add([S, { x: S.x, y: yl }, { x: T.x, y: yl }, T])
+
+    let best = cands[0] || [S, T]
+    let bestScore = Infinity
+    for (const c of cands) {
+      let hits = 0
+      let len = 0
+      for (let i = 0; i < c.length - 1; i += 1) {
+        const a = c[i]
+        const b = c[i + 1]
+        len += Math.abs(a.x - b.x) + Math.abs(a.y - b.y)
+        for (const box of boxes) {
+          if (hitsBox(a, b, box)) hits += 1
+        }
+      }
+      const bends = Math.max(0, c.length - 2)
+      const score = hits * 1_000_000 + overlapPenalty(c) + bends * 20 + len * 0.02
+      if (score < bestScore - 0.001) {
+        bestScore = score
+        best = c
+      }
+    }
+    const route = simplify([start, ...best, end])
+    nextPlan[l.id] = route
+    for (let i = 0; i < route.length - 1; i += 1) {
+      used.push([route[i].x, route[i].y, route[i + 1].x, route[i + 1].y])
+    }
+  }
+
+  routePlan = nextPlan
+  if (updateExisting) {
+    routeRev += 1
+    for (const edge of graph.getEdges()) {
+      edge.setRouter({ name: 'np-orth', args: { rev: routeRev } })
+    }
+  }
+}
+
+function showTip(text: string, e: { clientX: number; clientY: number }) {
+  const rect = wrapRef.value?.getBoundingClientRect()
+  if (!rect) return
+  tooltip.text = text
+  tooltip.x = Math.max(8, Math.min(e.clientX - rect.left + 14, rect.width - 220))
+  tooltip.y = Math.max(8, e.clientY - rect.top + 16)
+  tooltip.visible = true
+}
+
+function hideTip() {
+  tooltip.visible = false
+}
+
+function edgeTipText(link: LinkSpec): string {
+  const s = deviceMap[link.source]
+  const t = deviceMap[link.target]
+  const sp = link.sourcePortName ? shortPort(link.sourcePortName) : '端口未取到'
+  const tp = link.targetPortName ? shortPort(link.targetPortName) : '端口未取到'
+  return `${s?.label || link.source} [${sp}]  ⇄  ${t?.label || link.target} [${tp}]`
+}
+
+function viewClass(cell: Cell, name: string, on: boolean) {
+  if (!graph) return
+  const view = graph.findViewByCell(cell)
+  if (!view) return
+  if (on) view.addClass(name)
+  else view.removeClass(name)
+}
+
+/** 高亮当前悬停/选中链路两端的端口格，便于一眼确认连的是哪两个端口 */
+function clearEdgeEndMarks() {
+  if (!graph) return
+  graph.container.querySelectorAll('.np-port-slot.is-edge-end').forEach((el) => {
+    el.classList.remove('is-edge-end')
+  })
+}
+
+function markEdgeEnds(nodeId: string, portKey: string) {
+  if (!graph || !nodeId || !portKey) return
+  const nodeEl = graph.container.querySelector(`.x6-node[data-cell-id="${nodeId}"]`)
+  if (!nodeEl) return
+  nodeEl.querySelectorAll<HTMLElement>('.np-port-slot').forEach((el) => {
+    if (el.dataset.key === portKey) el.classList.add('is-edge-end')
+  })
+}
+
+function refreshEdgeEndMarks() {
+  clearEdgeEndMarks()
+  if (!graph) return
+  const activeId = hoveredEdgeId || selectedEdgeId
+  if (!activeId) return
+  const link = links.find((l) => l.id === activeId)
+  if (!link) return
+  markEdgeEnds(link.source, link.sourcePortKey)
+  markEdgeEnds(link.target, link.targetPortKey)
+}
+
+function clearHighlightClasses() {
+  if (!graph) return
+  for (const node of graph.getNodes()) {
+    const view = graph.findViewByCell(node)
+    if (!view) continue
+    view.removeClass(['np-dim', 'np-hl', 'np-selected', 'np-neighbor', 'np-search-hit'])
+  }
+  for (const edge of graph.getEdges()) {
+    const view = graph.findViewByCell(edge)
+    if (!view) continue
+    view.removeClass(['np-edge-dim', 'np-edge-hl', 'np-edge-hover'])
+  }
+}
+
+function applyHighlights() {
+  if (!graph) return
+  clearHighlightClasses()
+  const q = (props.search || '').trim().toLowerCase()
+  const hits = new Set<string>()
+  if (q) {
+    for (const d of devices) {
+      const hay = `${d.label} ${d.ip} ${d.vendor} ${d.model}`.toLowerCase()
+      if (hay.includes(q)) hits.add(d.id)
+    }
+  }
+
+  if (selectedNodeId) {
+    const related = new Set<string>([selectedNodeId])
+    for (const l of links) {
+      if (l.source === selectedNodeId) related.add(l.target)
+      if (l.target === selectedNodeId) related.add(l.source)
+    }
+    for (const node of graph.getNodes()) {
+      const id = node.id
+      const isSel = id === selectedNodeId
+      const isRel = related.has(id) && !isSel
+      viewClass(node, 'np-selected', isSel)
+      viewClass(node, 'np-hl', isSel)
+      viewClass(node, 'np-neighbor', isRel)
+      viewClass(node, 'np-dim', !related.has(id))
+    }
+    for (const edge of graph.getEdges()) {
+      const data = edge.getData() as LinkSpec | undefined
+      const on = Boolean(data && (data.source === selectedNodeId || data.target === selectedNodeId))
+      viewClass(edge, 'np-edge-hl', on)
+      viewClass(edge, 'np-edge-dim', !on)
+    }
+    return
+  }
+
+  if (selectedEdgeId) {
+    const sel = links.find((l) => l.id === selectedEdgeId)
+    const ends = new Set<string>(sel ? [sel.source, sel.target] : [])
+    for (const node of graph.getNodes()) {
+      const id = node.id
+      viewClass(node, 'np-hl', ends.has(id))
+      viewClass(node, 'np-dim', !ends.has(id))
+    }
+    for (const edge of graph.getEdges()) {
+      const on = edge.id === selectedEdgeId
+      viewClass(edge, 'np-edge-hl', on)
+      viewClass(edge, 'np-edge-dim', !on)
+    }
+    return
+  }
+
+  if (q) {
+    for (const node of graph.getNodes()) {
+      const hit = hits.has(node.id)
+      viewClass(node, 'np-search-hit', hit)
+      viewClass(node, 'np-dim', !hit)
+    }
+    for (const edge of graph.getEdges()) {
+      const data = edge.getData() as LinkSpec | undefined
+      const on = Boolean(data && hits.has(data.source) && hits.has(data.target))
+      viewClass(edge, 'np-edge-dim', !on)
+    }
+  }
+  refreshEdgeEndMarks()
+}
+
+function selectNode(nodeId: string) {
+  selectedNodeId = nodeId
+  selectedEdgeId = ''
+  hoveredEdgeId = ''
+  applyHighlights()
+  emit('select-node', deviceMap[nodeId] || null)
+}
+
+function selectEdge(edgeId: string) {
+  selectedEdgeId = edgeId
+  selectedNodeId = ''
+  applyHighlights()
+  emit('select-edge', links.find((l) => l.id === edgeId) || null)
+}
+
+function clearSelection(silent = false) {
+  selectedNodeId = ''
+  selectedEdgeId = ''
+  hoveredEdgeId = ''
+  applyHighlights()
+  if (!silent) {
+    emit('select-node', null)
+    emit('select-edge', null)
+    emit('select-cleared')
+  }
+}
+
+function bindEvents() {
+  if (!graph) return
+  graph.on('node:click', ({ node }: { node: Node }) => {
+    selectNode(node.id)
+  })
+  graph.on('edge:click', ({ edge }: { edge: Edge }) => {
+    selectEdge(edge.id)
+  })
+  graph.on('blank:click', () => {
+    if (selectedNodeId || selectedEdgeId) clearSelection()
+  })
+  graph.on('node:change:position', () => {
+    scheduleReplan()
+  })
+  graph.on('edge:mouseenter', ({ edge, e }: { edge: Edge; e: MouseEvent }) => {
+    if (!graph) return
+    graph.findViewByCell(edge)?.addClass('np-edge-hover')
+    hoveredEdgeId = edge.id
+    refreshEdgeEndMarks()
+    const data = edge.getData() as LinkSpec | undefined
+    if (data) showTip(edgeTipText(data), e)
+  })
+  graph.on('edge:mousemove', ({ edge, e }: { edge: Edge; e: MouseEvent }) => {
+    const data = edge.getData() as LinkSpec | undefined
+    if (data) showTip(edgeTipText(data), e)
+  })
+  graph.on('edge:mouseleave', ({ edge }: { edge: Edge }) => {
+    if (!graph) return
+    graph.findViewByCell(edge)?.removeClass('np-edge-hover')
+    hoveredEdgeId = ''
+    refreshEdgeEndMarks()
+    hideTip()
+  })
+}
+
+function onKeydown(e: KeyboardEvent) {
+  const target = e.target as HTMLElement | null
+  if (target) {
+    const tag = target.tagName
+    if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || target.isContentEditable) return
+  }
+  if (!(e.ctrlKey || e.metaKey)) return
+  const key = e.key.toLowerCase()
+  if (key === 'z' && !e.shiftKey) {
+    if (history?.canUndo()) {
+      e.preventDefault()
+      history.undo()
+    }
+  } else if ((key === 'z' && e.shiftKey) || key === 'y') {
+    if (history?.canRedo()) {
+      e.preventDefault()
+      history.redo()
+    }
+  }
+}
+
+function fit() {
+  if (!graph) return
+  graph.zoomToFit({ padding: 36, maxScale: 1.05 })
+}
+
+function zoomIn() {
+  graph?.zoom(0.12)
+}
+
+function zoomOut() {
+  graph?.zoom(-0.12)
+}
+
+function zoomReset() {
+  graph?.zoomTo(1)
+}
+
+function getPositions(): PositionMap {
+  const out: PositionMap = {}
+  if (!graph) return out
+  for (const node of graph.getNodes()) {
+    const p = node.position()
+    out[node.id] = { x: Math.round(p.x * 10) / 10, y: Math.round(p.y * 10) / 10 }
+  }
+  return out
+}
+
+function applyPositions(pos: PositionMap) {
+  if (!graph) return
+  graph.batchUpdate(() => {
+    for (const node of graph!.getNodes()) {
+      const p = pos[node.id]
+      if (p && typeof p.x === 'number' && typeof p.y === 'number') node.position(p.x, p.y)
+    }
+  })
+}
+
+function autoLayout(direction: 'TB' | 'LR' = props.direction) {
+  if (!graph) return
+  const pos = dagreLayout(devices, links, direction)
+  applyPositions(pos)
+  history?.clean()
+  requestAnimationFrame(() => fit())
+}
+
+function focusNode(id: string) {
+  if (!graph) return
+  const cell = graph.getCellById(id)
+  if (!cell) return
+  if (graph.zoom() < 0.85) graph.zoomTo(0.95)
+  graph.centerCell(cell as Node)
+}
+
+function clearSelectionFromOutside() {
+  clearSelection(true)
+}
+
+function exportPNG(name = 'port-topology.png') {
+  if (!graph) return
+  const dark = document.documentElement.classList.contains('dark')
+  graph.exportPNG(name, {
+    backgroundColor: dark ? '#0f172a' : '#f8fafc',
+    padding: 24,
+    copyStyles: true,
+  })
+}
+
+function exportSVG(name = 'port-topology.svg') {
+  if (!graph) return
+  graph.exportSVG(name, { preserveDimensions: true, copyStyles: true })
+}
+
+function disposeGraph() {
+  hideTip()
+  hoveredEdgeId = ''
+  routePlan = {}
+  if (graph) {
+    graph.dispose()
+    graph = null
+  }
+  history = null
+}
+
+function initGraph() {
+  if (!containerRef.value) return
+  ensureDeviceShape()
+  ensureRouter()
+  disposeGraph()
+
+  const model = buildTopologyModel(props.graph, props.wall)
+  devices = model.devices
+  deviceMap = model.deviceMap
+  links = model.links
+
+  const positions = dagreLayout(devices, links, props.direction)
+  const saved = props.positions || {}
+  for (const d of devices) {
+    const p = saved[d.id]
+    if (p && typeof p.x === 'number' && typeof p.y === 'number') positions[d.id] = { x: p.x, y: p.y }
+  }
+
+  graph = new Graph({
+    container: containerRef.value,
+    autoResize: true,
+    background: { color: 'transparent' },
+    grid: { visible: true, size: 16, type: 'dot', args: { color: 'rgba(148,163,184,0.38)', thickness: 1 } },
+    panning: { enabled: true, modifiers: null, eventTypes: ['leftMouseDown'] },
+    mousewheel: { enabled: true, modifiers: null, zoomAtMousePosition: true, factor: 1.1, minScale: 0.2, maxScale: 2.5 },
+    interacting: {
+      nodeMovable: true,
+      edgeMovable: false,
+      edgeLabelMovable: false,
+      arrowheadMovable: false,
+      vertexMovable: false,
+      vertexAddable: false,
+      vertexDeletable: false,
+      edgeRemovable: false,
+      nodeRemovable: false,
+      magnetConnectable: false,
+    },
+  })
+
+  history = new History({ enabled: true })
+  graph.use(history)
+  graph.use(new Snapline({ enabled: true }))
+  graph.use(new Export())
+  if (minimapRef.value) {
+    graph.use(new MiniMap({
+      container: minimapRef.value,
+      width: 184,
+      height: 124,
+      padding: 8,
+      scalable: true,
+    }))
+  }
+
+  graph.batchUpdate(() => {
+    for (const d of devices) {
+      const p = positions[d.id] || { x: 0, y: 0 }
+      graph!.addNode({
+        id: d.id,
+        shape: 'np-device',
+        x: p.x,
+        y: p.y,
+        width: d.width,
+        height: d.height,
+        data: d,
+        ports: buildPorts(d),
+        zIndex: 10,
+      })
+    }
+  })
+  // 先对全部链路做一次全局走线规划，再创建边，保证不同链路的线段在通道内自动错开
+  planRoutes(false)
+  for (const l of links) {
+    try {
+      graph.addEdge({
+        id: l.id,
+        source: edgeAnchor(l.source, l.sourcePortId),
+        target: edgeAnchor(l.target, l.targetPortId),
+        router: { name: 'np-orth' },
+        connector: { name: 'rounded', args: { radius: 6 } },
+        zIndex: 1,
+        attrs: buildEdgeAttrs(l),
+        data: l,
+      })
+    } catch (err) {
+      console.warn('[x6] 创建链路失败', l.id, l.source, l.sourcePortId, l.target, l.targetPortId, err)
+    }
+  }
+
+  history.clean()
+  bindEvents()
+  applyHighlights()
+  requestAnimationFrame(() => {
+    fit()
+    emit('ready')
+  })
+}
+
+watch(
+  () => props.search,
+  (q) => {
+    applyHighlights()
+    if (!graph) return
+    const text = (q || '').trim().toLowerCase()
+    if (!text || selectedNodeId || selectedEdgeId) return
+    const hit = devices.find((d) => `${d.label} ${d.ip} ${d.vendor} ${d.model}`.toLowerCase().includes(text))
+    if (hit) focusNode(hit.id)
+  },
+)
+
+onMounted(() => {
+  window.addEventListener('keydown', onKeydown)
+  initGraph()
+})
+
+onBeforeUnmount(() => {
+  window.removeEventListener('keydown', onKeydown)
+  disposeGraph()
+})
+
+defineExpose({
+  fit,
+  zoomIn,
+  zoomOut,
+  zoomReset,
+  autoLayout,
+  getPositions,
+  clearSelection: clearSelectionFromOutside,
+  focusNode,
+  selectNodeById: selectNode,
+  exportPNG,
+  exportSVG,
+})
+</script>

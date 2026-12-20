@@ -1,0 +1,661 @@
+<template>
+  <div class="page topology-page">
+    <div class="page-header">
+      <div>
+        <h2 class="page-title">端口拓扑</h2>
+        <div class="page-subtitle">基于 AntV X6 的端口级拓扑：设备面板展示真实端口与状态，链路由 LLDP 记录精确连接到端口，支持拖拽调整与布局保存</div>
+      </div>
+      <div class="toolbar-row">
+        <el-select v-model="network" placeholder="选择网络" filterable style="width: 200px" @change="onNetworkChange">
+          <el-option v-for="n in networks" :key="n.network" :label="`${n.network}（${n.devices} 台）`" :value="n.network" />
+        </el-select>
+        <el-button :icon="Refresh" :loading="loading" @click="loadAll">刷新</el-button>
+      </div>
+    </div>
+
+    <div v-if="graph" class="toolbar-row toolbar-card card card-pad">
+      <el-radio-group v-model="direction" size="small" @change="onDirectionChange">
+        <el-radio-button value="TB" title="纵向层次布局">纵向</el-radio-button>
+        <el-radio-button value="LR" title="横向层次布局">横向</el-radio-button>
+      </el-radio-group>
+      <el-button size="small" @click="runAutoLayout">自动布局</el-button>
+      <el-input v-model="search" placeholder="搜索设备名称 / IP" clearable style="width: 200px">
+        <template #prefix><el-icon><Search /></el-icon></template>
+      </el-input>
+      <el-checkbox v-model="showUnmanaged">未纳管设备</el-checkbox>
+      <template v-if="canManage">
+        <el-button size="small" :loading="savingLayout" @click="saveLayout">保存布局</el-button>
+        <el-button v-if="savedMeta.updated_at" size="small" text type="warning" @click="resetLayout">重置布局</el-button>
+      </template>
+      <div class="flex1"></div>
+      <span class="muted">
+        设备 {{ stat.devices }} · 端口 {{ stat.ports }} · 链路 {{ stat.links }}
+      </span>
+      <el-dropdown @command="onExport">
+        <el-button type="primary" size="default" :icon="Download">
+          导出<el-icon class="el-icon--right"><ArrowDown /></el-icon>
+        </el-button>
+        <template #dropdown>
+          <el-dropdown-menu>
+            <el-dropdown-item command="png">导出 PNG 图片</el-dropdown-item>
+            <el-dropdown-item command="svg">导出 SVG 矢量图</el-dropdown-item>
+          </el-dropdown-menu>
+        </template>
+      </el-dropdown>
+    </div>
+
+    <div v-if="graph" class="topo-body">
+      <div class="card graph-wrap" v-loading="loading">
+        <PortTopologyX6
+          ref="canvasRef"
+          :key="canvasKey"
+          :graph="displayGraph"
+          :wall="wall"
+          :positions="effectivePositions"
+          :direction="direction"
+          :search="search"
+          @select-node="onSelectNode"
+          @select-edge="onSelectEdge"
+          @select-cleared="onSelectCleared"
+        />
+        <div class="graph-legend">
+          <span class="legend-item"><i class="dot up"></i>UP</span>
+          <span class="legend-item"><i class="dot down"></i>DOWN</span>
+          <span class="legend-item"><i class="dot unknown"></i>未知</span>
+          <span class="legend-item"><i class="dot warn"></i>高负载/错包/阻塞</span>
+          <span class="legend-item"><i class="led linked"></i>有链路端口</span>
+          <span class="legend-item"><i class="line mutual"></i>双向确认</span>
+          <span class="legend-item"><i class="line oneway"></i>单向</span>
+          <span class="legend-tip">拖节点调整 · 空白处拖动平移 · 滚轮缩放 · Ctrl+Z 撤销</span>
+        </div>
+      </div>
+
+      <div class="card detail-panel">
+        <template v-if="selectedNode">
+          <div class="detail-title">
+            <span class="detail-name">{{ selectedNode.label }}</span>
+            <el-tag size="small" :type="selectedNode.managed ? 'success' : 'info'">
+              {{ selectedNode.managed ? '已纳管' : '未纳管' }}
+            </el-tag>
+          </div>
+          <el-descriptions :column="1" size="small" border>
+            <el-descriptions-item label="IP">{{ selectedNode.ip || '-' }}</el-descriptions-item>
+            <el-descriptions-item label="角色">
+              <el-tag size="small" :color="roleColors[selectedNode.role]" effect="dark" class="role-tag">
+                {{ roleLabels[selectedNode.role] || selectedNode.role }}
+              </el-tag>
+            </el-descriptions-item>
+            <el-descriptions-item label="厂商 / 型号">
+              {{ selectedNode.vendor || '-' }} {{ selectedNode.model || '' }}
+            </el-descriptions-item>
+            <el-descriptions-item label="物理端口">
+              <template v-if="selectedNode.counts.total">
+                显示 {{ selectedNode.counts.shown }} / 共 {{ selectedNode.counts.total }}
+                <span v-if="selectedNode.counts.hidden" class="muted">（隐藏 {{ selectedNode.counts.hidden }}）</span>
+                <div class="port-count-line">
+                  <span class="pc up">UP {{ selectedNode.counts.up }}</span>
+                  <span class="pc down">DOWN {{ selectedNode.counts.down }}</span>
+                  <span v-if="selectedNode.counts.warn" class="pc warn">异常 {{ selectedNode.counts.warn }}</span>
+                  <span class="pc link">链路 {{ selectedNode.counts.linked }}</span>
+                </div>
+              </template>
+              <span v-else class="muted">{{ selectedNode.hasWall ? '无物理端口' : '端口快照未采集' }}</span>
+            </el-descriptions-item>
+            <el-descriptions-item label="链路数量">{{ neighborLinks.length }}</el-descriptions-item>
+          </el-descriptions>
+          <div class="action-col">
+            <el-button v-if="selectedNode.managed && selectedNode.ip" size="small" plain type="primary" @click="goPorts(selectedNode.ip)">
+              打开设备端口面板
+            </el-button>
+            <el-button v-if="selectedNode.managed && selectedNode.ip" size="small" plain @click="goTerminal(selectedNode.ip)">
+              在终端追踪中查询该 IP
+            </el-button>
+            <el-button v-if="selectedNode.ip" size="small" plain @click="goDiagnose(selectedNode.ip)">一键排障诊断</el-button>
+          </div>
+
+          <div class="detail-sub">端口级链路</div>
+          <div class="neighbor-list">
+            <div v-for="l in neighborLinks" :key="l.id" class="neighbor-item" @click="focusNeighbor(l)">
+              <div class="neighbor-name">{{ otherName(l) }}</div>
+              <div class="neighbor-port mono">
+                {{ shortPort(minePortRaw(l)) || '端口未取到' }} ⇄ {{ shortPort(otherPortRaw(l)) || '端口未取到' }}
+                <el-tag v-if="!l.mutual" size="small" type="warning" effect="plain">单向</el-tag>
+                <el-tag v-if="l.aggregated" size="small" type="info" effect="plain">并行×{{ l.parallelCount }}</el-tag>
+              </div>
+            </div>
+            <div v-if="!neighborLinks.length" class="muted">暂无 LLDP 链路</div>
+          </div>
+        </template>
+
+        <template v-else-if="selectedEdge">
+          <div class="detail-title"><span class="detail-name">链路详情</span></div>
+          <el-descriptions :column="1" size="small" border>
+            <el-descriptions-item label="源设备">{{ nodeName(selectedEdge.source) }}</el-descriptions-item>
+            <el-descriptions-item label="源端口">
+              <span class="mono">{{ shortPort(selectedEdge.sourcePortName) || '-' }}</span>
+              <span v-if="selectedEdge.sourcePortName" class="muted port-full">（{{ selectedEdge.sourcePortName }}）</span>
+            </el-descriptions-item>
+            <el-descriptions-item label="目的设备">{{ nodeName(selectedEdge.target) }}</el-descriptions-item>
+            <el-descriptions-item label="目的端口">
+              <span class="mono">{{ shortPort(selectedEdge.targetPortName) || '-' }}</span>
+              <span v-if="selectedEdge.targetPortName" class="muted port-full">（{{ selectedEdge.targetPortName }}）</span>
+            </el-descriptions-item>
+            <el-descriptions-item label="双向确认">
+              <el-tag size="small" :type="selectedEdge.mutual ? 'success' : 'warning'">
+                {{ selectedEdge.mutual ? '双向' : '单向' }}
+              </el-tag>
+            </el-descriptions-item>
+            <el-descriptions-item label="并行链路">{{ selectedEdge.parallelCount }}</el-descriptions-item>
+          </el-descriptions>
+          <div class="action-col">
+            <el-button size="small" plain @click="focusNeighbor(selectedEdge, 'source')">定位源设备</el-button>
+            <el-button size="small" plain @click="focusNeighbor(selectedEdge, 'target')">定位目的设备</el-button>
+          </div>
+        </template>
+
+        <template v-else>
+          <div class="detail-title"><span class="detail-name">端口拓扑概览</span></div>
+          <el-descriptions :column="1" size="small" border>
+            <el-descriptions-item label="设备节点">{{ stat.devices }}</el-descriptions-item>
+            <el-descriptions-item label="已纳管 / 未纳管">{{ stat.managed }} / {{ stat.devices - stat.managed }}</el-descriptions-item>
+            <el-descriptions-item label="端口总数">{{ stat.ports }}</el-descriptions-item>
+            <el-descriptions-item label="链路总数">{{ stat.links }}</el-descriptions-item>
+            <el-descriptions-item label="双向确认">{{ stat.mutual }}</el-descriptions-item>
+            <el-descriptions-item label="未取到端口的链路">{{ stat.portless }}</el-descriptions-item>
+          </el-descriptions>
+          <div class="detail-sub">操作提示</div>
+          <ul class="tips">
+            <li>节点面板展示设备真实端口排布，圆点表示端口状态</li>
+            <li>蓝框端口表示有 LLDP 链路接入，连线精确连到对应端口</li>
+            <li>单击设备高亮它的所有链路，单击链路查看端口详情</li>
+            <li>拖拽节点调整位置，管理员可保存布局</li>
+            <li>滚轮缩放、空白处拖动平移，右侧缩略图可快速定位</li>
+          </ul>
+        </template>
+      </div>
+    </div>
+
+    <div v-else-if="!loading" class="card card-pad empty-guide">
+      <el-empty description="当前网络暂无拓扑数据，请先解析该网络的快照" :image-size="78">
+        <el-button v-if="network" type="primary" @click="$router.push({ path: '/snapshots', query: { network } })">前往快照管理</el-button>
+      </el-empty>
+    </div>
+  </div>
+</template>
+
+<script setup lang="ts">
+import { computed, nextTick, onMounted, ref, watch } from 'vue'
+import { useRoute, useRouter } from 'vue-router'
+import { ElMessage, ElMessageBox } from 'element-plus'
+import { Refresh, Search, Download, ArrowDown } from '@element-plus/icons-vue'
+import PortTopologyX6 from '../components/PortTopologyX6.vue'
+import { get, put, del, qs, shortPort, ROLE_COLORS, ROLE_LABELS } from '../api'
+import { appState, refreshOverview, setCurrentNetwork } from '../store'
+import type { DeviceSpec, LinkSpec, PositionMap, TopoEdge, TopoGraph, WallData } from '../x6/portTopology'
+
+const route = useRoute()
+const router = useRouter()
+const networks = computed(() => appState.networks || [])
+const canManage = computed(() => appState.auth.user?.role === 'admin')
+const network = ref(appState.currentNetwork || '')
+const graph = ref<TopoGraph | null>(null)
+const wall = ref<WallData | null>(null)
+const loading = ref(false)
+const direction = ref<'TB' | 'LR'>('TB')
+const search = ref('')
+const showUnmanaged = ref(false)
+const selectedNode = ref<DeviceSpec | null>(null)
+const selectedEdge = ref<LinkSpec | null>(null)
+const canvasRef = ref<InstanceType<typeof PortTopologyX6> | null>(null)
+
+const savedPositions = ref<PositionMap>({})
+const savedMeta = ref<{ updated_at?: string; updated_by?: string }>({})
+const tempPositions = ref<PositionMap>({})
+const savingLayout = ref(false)
+const roleColors = ROLE_COLORS
+const roleLabels = ROLE_LABELS
+/** 数据加载完成后才更新，保证 X6 画布用新数据重建，而不是先挂载旧数据 */
+const loadedNetwork = ref('')
+const dataVersion = ref(0)
+
+const canvasKey = computed(() => `${loadedNetwork.value}|${showUnmanaged.value}|${dataVersion.value}`)
+
+const displayGraph = computed<TopoGraph | null>(() => {
+  const g = graph.value
+  if (!g) return null
+  if (showUnmanaged.value) return g
+  const nodes = g.nodes.filter((n) => n.managed)
+  const ids = new Set(nodes.map((n) => n.id))
+  return { ...g, nodes, edges: g.edges.filter((e) => ids.has(e.source) && ids.has(e.target)) }
+})
+
+const effectivePositions = computed<PositionMap>(() => ({
+  ...savedPositions.value,
+  ...tempPositions.value,
+}))
+
+const stat = computed(() => {
+  const g = displayGraph.value
+  if (!g) return { devices: 0, managed: 0, ports: 0, links: 0, mutual: 0, portless: 0 }
+  const ips = new Set(g.nodes.map((n) => n.ip).filter(Boolean))
+  let ports = 0
+  for (const d of wall.value?.devices || []) {
+    if (ips.has(d.device_ip)) ports += Number(d.counts?.total) || 0
+  }
+  return {
+    devices: g.nodes.length,
+    managed: g.nodes.filter((n) => n.managed).length,
+    ports,
+    links: g.edges.length,
+    mutual: g.edges.filter((e) => e.mutual).length,
+    portless: g.edges.filter((e) => !e.sourcePort || !e.targetPort).length,
+  }
+})
+
+const nodeNameMap = computed(() => {
+  const m: Record<string, string> = {}
+  for (const n of graph.value?.nodes || []) m[n.id] = n.label || n.ip || n.id
+  return m
+})
+
+const neighborLinks = computed(() => {
+  const id = selectedNode.value?.id
+  if (!id || !graph.value) return []
+  return graph.value.edges.filter((e) => e.source === id || e.target === id)
+})
+
+function fmtTime(t?: string) {
+  if (!t) return ''
+  return String(t).slice(0, 16)
+}
+
+function nodeName(id: string) {
+  return nodeNameMap.value[id] || id
+}
+
+function otherId(l: { source: string; target: string }) {
+  return l.source === selectedNode.value?.id ? l.target : l.source
+}
+
+function otherName(l: { source: string; target: string }) {
+  return nodeName(otherId(l))
+}
+
+/** 设备详情里的链路列表来自原始拓扑边（含未纳管对端），端口字段名为 sourcePort / targetPort */
+function minePortRaw(l: TopoEdge) {
+  return l.source === selectedNode.value?.id ? l.sourcePort : l.targetPort
+}
+
+function otherPortRaw(l: TopoEdge) {
+  return l.source === selectedNode.value?.id ? l.targetPort : l.sourcePort
+}
+
+function onSelectNode(dev: DeviceSpec | null) {
+  selectedNode.value = dev
+  if (dev) selectedEdge.value = null
+}
+
+function onSelectEdge(link: LinkSpec | null) {
+  selectedEdge.value = link
+  if (link) selectedNode.value = null
+}
+
+function onSelectCleared() {
+  selectedNode.value = null
+  selectedEdge.value = null
+}
+
+async function focusNeighbor(l: LinkSpec | TopoEdge, side?: 'source' | 'target') {
+  let targetId = ''
+  if (side === 'source') targetId = l.source
+  else if (side === 'target') targetId = l.target
+  else targetId = selectedNode.value?.id === l.source ? l.target : l.source
+  if (!targetId) return
+  const visibleIds = new Set((displayGraph.value?.nodes || []).map((n) => n.id))
+  if (!visibleIds.has(targetId) && (graph.value?.nodes || []).some((n) => n.id === targetId)) {
+    showUnmanaged.value = true
+    await nextTick()
+  }
+  canvasRef.value?.focusNode(targetId)
+  canvasRef.value?.selectNodeById?.(targetId)
+}
+
+function goPorts(ip: string) {
+  router.push({ path: '/ports', query: { network: network.value, device: ip } })
+}
+function goTerminal(ip: string) {
+  router.push({ path: '/terminal', query: { q: ip, ...(network.value ? { network: network.value } : {}) } })
+}
+function goDiagnose(ip: string) {
+  router.push({ path: '/diagnose', query: { q: ip, ...(network.value ? { network: network.value } : {}) } })
+}
+
+async function loadData() {
+  if (!network.value) return
+  loading.value = true
+  selectedNode.value = null
+  selectedEdge.value = null
+  tempPositions.value = {}
+  try {
+    const [g, w, ly] = await Promise.all([
+      get(`/api/topology/${encodeURIComponent(network.value)}`),
+      get(`/api/ops/ports/wall${qs({ network: network.value })}`).catch(() => null),
+      get(`/api/topology/${encodeURIComponent(network.value)}/x6-layout`).catch(() => ({ positions: {} })),
+    ])
+    graph.value = g
+    wall.value = w && Array.isArray(w.devices) ? w : { devices: [], totals: {} }
+    savedPositions.value = ly.positions || {}
+    savedMeta.value = { updated_at: ly.updated_at || '', updated_by: ly.updated_by || '' }
+    loadedNetwork.value = network.value
+    dataVersion.value += 1
+  } catch (e) {
+    ElMessage.error(e instanceof Error ? e.message : String(e))
+    graph.value = null
+  } finally {
+    loading.value = false
+  }
+}
+
+function loadAll() {
+  return loadData()
+}
+
+function onNetworkChange(val: string) {
+  setCurrentNetwork(val)
+  if (val) router.replace({ path: '/topology-ports', query: { network: val } })
+  loadData()
+}
+
+function runAutoLayout() {
+  canvasRef.value?.autoLayout(direction.value)
+}
+
+function onDirectionChange() {
+  runAutoLayout()
+}
+
+function onToggleUnmanaged() {
+  // 切换未纳管设备显示前，先记住当前画布节点位置，避免重建后跳回自动布局
+  const cur = canvasRef.value?.getPositions?.() || {}
+  tempPositions.value = { ...tempPositions.value, ...cur }
+}
+
+watch(showUnmanaged, () => {
+  onToggleUnmanaged()
+  selectedNode.value = null
+  selectedEdge.value = null
+})
+
+async function saveLayout() {
+  const pos = canvasRef.value?.getPositions?.() || {}
+  if (!Object.keys(pos).length) {
+    ElMessage.warning('当前没有可保存的节点位置')
+    return
+  }
+  savingLayout.value = true
+  try {
+    await put(`/api/topology/${encodeURIComponent(network.value)}/x6-layout`, { positions: pos })
+    savedPositions.value = pos
+    tempPositions.value = {}
+    savedMeta.value = { updated_at: new Date().toISOString().slice(0, 19).replace('T', ' '), updated_by: appState.auth.user?.username || '' }
+    ElMessage.success(`布局已保存（${Object.keys(pos).length} 个节点）`)
+  } catch (e) {
+    ElMessage.error(e instanceof Error ? e.message : String(e))
+  } finally {
+    savingLayout.value = false
+  }
+}
+
+async function resetLayout() {
+  try {
+    await ElMessageBox.confirm('确定清除手工保存的端口拓扑布局，恢复自动布局？', '重置布局', { type: 'warning' })
+  } catch {
+    return
+  }
+  try {
+    await del(`/api/topology/${encodeURIComponent(network.value)}/x6-layout`)
+    savedPositions.value = {}
+    tempPositions.value = {}
+    savedMeta.value = {}
+    runAutoLayout()
+    ElMessage.success('已重置为自动布局')
+  } catch (e) {
+    ElMessage.error(e instanceof Error ? e.message : String(e))
+  }
+}
+
+function onExport(cmd: string) {
+  const safe = (network.value || 'topology').replace(/[\\/:*?"<>|]/g, '_')
+  if (cmd === 'png') canvasRef.value?.exportPNG(`${safe}-ports.png`)
+  else if (cmd === 'svg') canvasRef.value?.exportSVG(`${safe}-ports.svg`)
+}
+
+watch(
+  () => appState.currentNetwork,
+  (val) => {
+    if (val && val !== network.value) {
+      network.value = val
+      loadData()
+    }
+  },
+)
+
+onMounted(async () => {
+  if (!appState.networks.length) {
+    try {
+      await refreshOverview()
+    } catch {
+      /* ignore */
+    }
+  }
+  const qNet = typeof route.query.network === 'string' ? route.query.network : ''
+  if (qNet && networks.value.some((n) => n.network === qNet)) setCurrentNetwork(qNet)
+  if (!network.value) network.value = appState.networks[0]?.network || ''
+  await loadData()
+})
+</script>
+
+<style scoped>
+.topology-page {
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+.toolbar-card {
+  margin-bottom: 10px;
+  padding: 10px 12px;
+  flex-shrink: 0;
+}
+.topo-body {
+  flex: 1;
+  min-height: 420px;
+  display: flex;
+  gap: 12px;
+  overflow: hidden;
+}
+.graph-wrap {
+  flex: 1;
+  min-width: 0;
+  position: relative;
+  padding: 0;
+  overflow: hidden;
+}
+.graph-wrap > :deep(.np-x6-wrap) {
+  border-radius: var(--np-card-radius);
+  min-height: 0;
+}
+.graph-legend {
+  position: absolute;
+  left: 14px;
+  top: 12px;
+  z-index: 8;
+  display: flex;
+  gap: 10px;
+  flex-wrap: wrap;
+  align-items: center;
+  max-width: calc(100% - 28px);
+  background: rgba(255, 255, 255, 0.92);
+  border: 1px solid #e5e7eb;
+  border-radius: 8px;
+  padding: 5px 10px;
+  font-size: 12px;
+  color: #374151;
+}
+.graph-legend .legend-tip {
+  color: #9ca3af;
+  font-size: 11px;
+  border-left: 1px solid #e5e7eb;
+  padding-left: 10px;
+}
+.legend-item {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+.legend-item .dot {
+  display: inline-block;
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+}
+.legend-item .dot.up { background: #22c55e; }
+.legend-item .dot.down { background: #94a3b8; }
+.legend-item .dot.unknown { background: #f59e0b; }
+.legend-item .dot.warn { background: #ef4444; }
+.legend-item .led.linked {
+  display: inline-block;
+  width: 10px;
+  height: 10px;
+  border-radius: 50%;
+  background: #eff6ff;
+  border: 1.5px solid #2563eb;
+}
+.legend-item .line {
+  display: inline-block;
+  width: 18px;
+  height: 0;
+  border-top: 2px solid #64748b;
+}
+.legend-item .line.oneway {
+  border-top: 2px dashed #d97706;
+}
+.empty-guide {
+  flex: 1;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+.detail-panel {
+  width: 320px;
+  flex-shrink: 0;
+  padding: 14px;
+  overflow: auto;
+}
+.detail-title {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 10px;
+}
+.detail-name {
+  font-size: 15px;
+  font-weight: 600;
+  word-break: break-all;
+}
+.detail-sub {
+  font-size: 13px;
+  font-weight: 600;
+  color: #374151;
+  margin: 14px 0 8px;
+}
+.role-tag {
+  border: none;
+  color: #111;
+}
+.port-count-line {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 5px;
+  font-size: 11px;
+}
+.port-count-line .pc {
+  padding: 0 5px;
+  border-radius: 4px;
+  line-height: 18px;
+}
+.port-count-line .pc.up { background: #dcfce7; color: #15803d; }
+.port-count-line .pc.down { background: #f1f5f9; color: #475569; }
+.port-count-line .pc.warn { background: #fee2e2; color: #b91c1c; }
+.port-count-line .pc.link { background: #dbeafe; color: #1d4ed8; }
+.action-col {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin-top: 10px;
+}
+.action-col .el-button {
+  margin-left: 0;
+  width: 100%;
+}
+.neighbor-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.neighbor-item {
+  border: 1px solid var(--np-border);
+  border-radius: 8px;
+  padding: 7px 9px;
+  cursor: pointer;
+  transition: border-color 0.15s, background 0.15s;
+}
+.neighbor-item:hover {
+  border-color: #93c5fd;
+  background: #f8fbff;
+}
+.neighbor-name {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: #1f2937;
+  word-break: break-all;
+}
+.neighbor-port {
+  margin-top: 3px;
+  font-size: 11.5px;
+  color: #475569;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 5px;
+}
+.port-full {
+  word-break: break-all;
+}
+.tips {
+  margin: 0;
+  padding-left: 16px;
+  font-size: 12px;
+  color: var(--np-text-muted);
+  line-height: 1.8;
+}
+html.dark .graph-legend {
+  background: rgba(17, 24, 39, 0.92);
+  border-color: #273244;
+  color: #cbd5e1;
+}
+html.dark .detail-sub {
+  color: #cbd5e1;
+}
+html.dark .neighbor-name {
+  color: #e5e7eb;
+}
+html.dark .neighbor-port {
+  color: #94a3b8;
+}
+html.dark .neighbor-item:hover {
+  border-color: #2563eb;
+  background: #0f172a;
+}
+</style>

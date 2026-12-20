@@ -158,6 +158,52 @@ def delete_topology_layout(network: str, user: dict[str, Any] = Depends(get_curr
     return {"ok": True}
 
 
+# ============ X6 端口拓扑布局（独立 layout_name，不影响 Cytoscape 拓扑布局） ============
+X6_LAYOUT_NAME = "x6-ports"
+
+
+@router.get("/topology/{network}/x6-layout")
+def get_x6_layout(network: str, user: dict[str, Any] = Depends(get_current_user)):
+    row = db.query_one(
+        "SELECT * FROM topology_layouts WHERE network_name = ? AND layout_name = ?",
+        (network, X6_LAYOUT_NAME),
+    )
+    positions: dict[str, Any] = {}
+    if row:
+        try:
+            positions = json.loads(row.get("positions_json") or "{}")
+        except Exception:  # noqa: BLE001
+            positions = {}
+    return {"network": network, "positions": positions,
+            "updated_at": row.get("updated_at") if row else "",
+            "updated_by": row.get("updated_by") if row else ""}
+
+
+@router.put("/topology/{network}/x6-layout")
+def save_x6_layout(network: str, payload: dict[str, Any] = Body(...),
+                   user: dict[str, Any] = Depends(get_current_user)):
+    positions = payload.get("positions") or {}
+    if not isinstance(positions, dict) or len(positions) > 2000:
+        raise HTTPException(400, "布局数据格式不正确")
+    db.execute(
+        """INSERT INTO topology_layouts(network_name, layout_name, positions_json, updated_by, updated_at)
+           VALUES (?, ?, ?, ?, datetime('now','localtime'))
+           ON CONFLICT(network_name, layout_name) DO UPDATE SET positions_json=excluded.positions_json,
+           updated_by=excluded.updated_by, updated_at=excluded.updated_at""",
+        (network, X6_LAYOUT_NAME, json.dumps(positions, ensure_ascii=False), _operator(user)),
+    )
+    audit.log("端口拓扑布局保存", network, f"保存 {len(positions)} 个节点坐标", user)
+    return {"ok": True}
+
+
+@router.delete("/topology/{network}/x6-layout")
+def delete_x6_layout(network: str, user: dict[str, Any] = Depends(get_current_user)):
+    db.execute("DELETE FROM topology_layouts WHERE network_name = ? AND layout_name = ?",
+               (network, X6_LAYOUT_NAME))
+    audit.log("端口拓扑布局重置", network, "清除端口拓扑手工布局，恢复自动布局", user)
+    return {"ok": True}
+
+
 # ================= 告警中心 =================
 @router.get("/alerts")
 def alert_list(status: str = Query(default=""), network: str = Query(default=""),

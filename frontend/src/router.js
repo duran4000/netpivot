@@ -9,6 +9,7 @@ const routes = [
   { path: '/login', name: 'login', component: () => import('./views/Login.vue'), meta: { public: true } },
   { path: '/dashboard', name: 'dashboard', component: () => import('./views/Dashboard.vue'), meta: { title: '总览', icon: 'DataBoard', group: '监控与排障', roles: MAINTAINER } },
   { path: '/topology', name: 'topology', component: () => import('./views/Topology.vue'), meta: { title: '拓扑视图', icon: 'Share', group: '监控与排障', roles: MAINTAINER, usesNetwork: true } },
+  { path: '/topology-ports', name: 'topology-ports', component: () => import('./views/TopologyPorts.vue'), meta: { title: '端口拓扑', icon: 'Connection', group: '监控与排障', roles: MAINTAINER, usesNetwork: true } },
   { path: '/ports', name: 'ports', component: () => import('./views/Ports.vue'), meta: { title: '端口面板', icon: 'Grid', group: '监控与排障', roles: MAINTAINER, usesNetwork: true } },
   { path: '/terminal', name: 'terminal', component: () => import('./views/Terminal.vue'), meta: { title: '终端追踪', icon: 'Position', group: '监控与排障', roles: MAINTAINER } },
   { path: '/diagnose', name: 'diagnose', component: () => import('./views/Diagnose.vue'), meta: { title: '排障向导', icon: 'FirstAidKit', group: '监控与排障', roles: MAINTAINER, usesNetwork: true } },
