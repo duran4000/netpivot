@@ -23,6 +23,14 @@
       <el-table v-if="tasks.length" :data="tasks" size="small" v-loading="loading">
         <el-table-column prop="network_name" label="网络" min-width="130" />
         <el-table-column prop="profile_name" label="命令模板" width="130" />
+        <el-table-column label="采集范围" width="132">
+          <template #default="{ row }">
+            <el-tooltip v-if="row.device_ips && row.device_ips.length" :content="row.device_ips.join('、')" placement="top">
+              <el-tag size="small" type="primary" effect="plain">指定 {{ row.device_ips.length }} 台</el-tag>
+            </el-tooltip>
+            <el-tag v-else size="small" type="info" effect="plain">全部设备</el-tag>
+          </template>
+        </el-table-column>
         <el-table-column label="类型" width="86">
           <template #default="{ row }">{{ typeLabel(row.backup_type) }}</template>
         </el-table-column>
@@ -99,12 +107,39 @@
       </el-collapse>
     </div>
 
-    <el-dialog v-model="taskDialog.visible" :title="taskDialog.form.id ? '编辑采集任务' : '新建采集任务'" width="520px">
+    <el-dialog v-model="taskDialog.visible" :title="taskDialog.form.id ? '编辑采集任务' : '新建采集任务'" width="640px">
       <el-form label-width="100px" size="default">
         <el-form-item label="目标网络">
-          <el-select v-model="taskDialog.form.network_id" placeholder="选择网络" style="width: 100%">
+          <el-select v-model="taskDialog.form.network_id" placeholder="选择网络" style="width: 100%" @change="onTaskNetworkChange">
             <el-option v-for="n in allNetworks" :key="n.id" :label="`${n.name}（${n.device_count} 台设备）`" :value="n.id" />
           </el-select>
+        </el-form-item>
+        <el-form-item label="采集设备">
+          <div style="width: 100%">
+            <el-select
+              v-model="taskDialog.form.device_ips"
+              multiple filterable collapse-tags collapse-tags-tooltip
+              :loading="taskDialog.loadingDevices"
+              placeholder="不选 = 采集该网络全部设备（自动跳过已锁定设备）"
+              style="width: 100%"
+            >
+              <el-option v-for="d in taskDialog.devices" :key="d.ip" :label="deviceOptionLabel(d)" :value="d.ip">
+                <div class="dev-opt-row">
+                  <span class="mono">{{ d.ip }}</span>
+                  <span class="dev-opt-name">{{ d.name }}</span>
+                  <el-tag size="small" :type="d.collected ? 'success' : 'warning'" effect="plain">{{ d.collected ? '已采集' : '未采集' }}</el-tag>
+                  <el-tag v-if="d.is_locked" size="small" type="info" effect="plain">已锁定</el-tag>
+                  <el-tag v-if="!d.has_credentials" size="small" type="danger" effect="plain">无凭证</el-tag>
+                </div>
+              </el-option>
+            </el-select>
+            <div class="dev-pick-tools">
+              <el-button size="small" text type="primary" :disabled="!taskDialog.devices.length" @click="taskDialog.form.device_ips = taskDialog.devices.map((d) => d.ip)">全选</el-button>
+              <el-button size="small" text type="primary" :disabled="!pendingDevices(taskDialog.devices).length" @click="taskDialog.form.device_ips = pendingDevices(taskDialog.devices).map((d) => d.ip)">仅选未采集（补采）</el-button>
+              <el-button size="small" text @click="taskDialog.form.device_ips = []">清空（全部）</el-button>
+              <span class="muted dev-pick-hint">{{ devicePickHint(taskDialog.devices, taskDialog.form.device_ips) }}</span>
+            </div>
+          </div>
         </el-form-item>
         <el-form-item label="命令模板">
           <el-select v-model="taskDialog.form.command_profile" style="width: 100%">
@@ -134,10 +169,10 @@
       </template>
     </el-dialog>
 
-    <el-dialog v-model="runDialog.visible" title="立即采集" width="480px">
+    <el-dialog v-model="runDialog.visible" title="立即采集" width="640px">
       <el-form label-width="90px">
         <el-form-item label="目标网络">
-          <el-select v-model="runDialog.network" placeholder="选择网络" style="width: 100%">
+          <el-select v-model="runDialog.network" placeholder="选择网络" style="width: 100%" @change="onRunNetworkChange">
             <el-option v-for="n in configuredNetworks" :key="n.id" :label="`${n.name}（${n.device_count} 台设备）`" :value="n.name" />
           </el-select>
         </el-form-item>
@@ -145,6 +180,33 @@
           <el-select v-model="runDialog.profile" style="width: 100%">
             <el-option v-for="p in profiles" :key="p.key" :label="`${p.name} (${p.key})`" :value="p.key" />
           </el-select>
+        </el-form-item>
+        <el-form-item label="采集设备">
+          <div style="width: 100%">
+            <el-select
+              v-model="runDialog.device_ips"
+              multiple filterable collapse-tags collapse-tags-tooltip
+              :loading="runDialog.loadingDevices"
+              placeholder="不选 = 采集该网络全部设备（自动跳过已锁定设备）"
+              style="width: 100%"
+            >
+              <el-option v-for="d in runDialog.devices" :key="d.ip" :label="deviceOptionLabel(d)" :value="d.ip">
+                <div class="dev-opt-row">
+                  <span class="mono">{{ d.ip }}</span>
+                  <span class="dev-opt-name">{{ d.name }}</span>
+                  <el-tag size="small" :type="d.collected ? 'success' : 'warning'" effect="plain">{{ d.collected ? '已采集' : '未采集' }}</el-tag>
+                  <el-tag v-if="d.is_locked" size="small" type="info" effect="plain">已锁定</el-tag>
+                  <el-tag v-if="!d.has_credentials" size="small" type="danger" effect="plain">无凭证</el-tag>
+                </div>
+              </el-option>
+            </el-select>
+            <div class="dev-pick-tools">
+              <el-button size="small" text type="primary" :disabled="!runDialog.devices.length" @click="runDialog.device_ips = runDialog.devices.map((d) => d.ip)">全选</el-button>
+              <el-button size="small" text type="primary" :disabled="!pendingDevices(runDialog.devices).length" @click="runDialog.device_ips = pendingDevices(runDialog.devices).map((d) => d.ip)">仅选未采集（补采）</el-button>
+              <el-button size="small" text @click="runDialog.device_ips = []">清空（全部）</el-button>
+              <span class="muted dev-pick-hint">{{ devicePickHint(runDialog.devices, runDialog.device_ips) }}</span>
+            </div>
+          </div>
         </el-form-item>
       </el-form>
       <el-alert v-if="!configuredNetworks.length" type="warning" :closable="false" show-icon
@@ -174,8 +236,84 @@ const configuredNetworks = ref([])
 const loading = ref(false)
 const profileCollapse = ref([])
 
-const taskDialog = reactive({ visible: false, saving: false, form: {} })
-const runDialog = reactive({ visible: false, network: '', profile: 'full_snapshot', loading: false })
+const taskDialog = reactive({
+  visible: false, saving: false, loadingDevices: false,
+  devices: [],
+  form: {},
+})
+const runDialog = reactive({
+  visible: false, network: '', profile: 'full_snapshot', loading: false,
+  device_ips: [], devices: [], loadingDevices: false,
+})
+let taskDevReq = 0
+let runDevReq = 0
+
+function pendingDevices(devs) {
+  return (devs || []).filter((d) => !d.collected && !d.is_locked && d.has_credentials)
+}
+function deviceOptionLabel(d) {
+  const tags = [d.collected ? '已采集' : '未采集']
+  if (d.is_locked) tags.push('已锁定')
+  if (!d.has_credentials) tags.push('无凭证')
+  return `${d.name || d.ip} · ${d.ip} · ${tags.join(' / ')}`
+}
+function devicePickHint(devs, selected) {
+  if (!devs || !devs.length) return '该网络下暂无设备'
+  if (!selected || !selected.length) return `未选择 = 采集全部 ${devs.length} 台设备`
+  const pending = selected.filter((ip) => {
+    const d = devs.find((x) => x.ip === ip)
+    return d && !d.collected
+  }).length
+  return `已选 ${selected.length} 台（其中未采集 ${pending} 台）`
+}
+
+async function loadTaskDevices(networkId, preserve = false) {
+  if (!networkId) { taskDialog.devices = []; if (!preserve) taskDialog.form.device_ips = []; return }
+  const req = ++taskDevReq
+  taskDialog.loadingDevices = true
+  try {
+    const res = await get(`/api/backups/devices?network_id=${networkId}`)
+    if (req !== taskDevReq) return
+    taskDialog.devices = res.devices || []
+    if (preserve) {
+      const valid = new Set(taskDialog.devices.map((d) => d.ip))
+      taskDialog.form.device_ips = (taskDialog.form.device_ips || []).filter((ip) => valid.has(ip))
+    } else {
+      taskDialog.form.device_ips = []
+    }
+  } catch {
+    if (req === taskDevReq) taskDialog.devices = []
+  } finally {
+    if (req === taskDevReq) taskDialog.loadingDevices = false
+  }
+}
+
+async function loadRunDevices() {
+  const netName = runDialog.network
+  if (!netName) { runDialog.devices = []; runDialog.device_ips = []; return }
+  const req = ++runDevReq
+  runDialog.loadingDevices = true
+  try {
+    const res = await get(`/api/backups/devices?network=${encodeURIComponent(netName)}`)
+    if (req !== runDevReq) return
+    runDialog.devices = res.devices || []
+    runDialog.device_ips = []
+  } catch {
+    if (req === runDevReq) { runDialog.devices = []; runDialog.device_ips = [] }
+  } finally {
+    if (req === runDevReq) runDialog.loadingDevices = false
+  }
+}
+
+function onTaskNetworkChange(val) {
+  taskDialog.form.device_ips = []
+  loadTaskDevices(val)
+}
+
+function onRunNetworkChange() {
+  runDialog.device_ips = []
+  loadRunDevices()
+}
 
 const allNetworks = ref([])
 
@@ -234,14 +372,20 @@ async function loadAll() {
 
 function openTaskDialog(row) {
   if (row) {
-    taskDialog.form = { ...row, enabled: !!row.enabled }
+    taskDialog.form = {
+      ...row,
+      enabled: !!row.enabled,
+      device_ips: Array.isArray(row.device_ips) ? [...row.device_ips] : [],
+    }
   } else {
     taskDialog.form = {
       network_id: allNetworks.value[0]?.id || null, command_profile: 'full_snapshot',
       backup_type: 'manual', schedule_time: '02:00:00', interval_minutes: 60, enabled: true,
+      device_ips: [],
     }
   }
   taskDialog.visible = true
+  loadTaskDevices(taskDialog.form.network_id, Boolean(row))
 }
 
 async function saveTask() {
@@ -252,8 +396,10 @@ async function saveTask() {
   }
   taskDialog.saving = true
   try {
-    if (f.id) await put(`/api/backups/tasks/${f.id}`, f)
-    else await post('/api/backups/tasks', f)
+    const payload = { ...f, device_ips: Array.isArray(f.device_ips) ? f.device_ips : [] }
+    delete payload._toggling
+    if (f.id) await put(`/api/backups/tasks/${f.id}`, payload)
+    else await post('/api/backups/tasks', payload)
     ElMessage.success('已保存')
     taskDialog.visible = false
     loadAll()
@@ -302,6 +448,7 @@ async function runTask(row) {
 function openRunDialog() {
   if (!runDialog.network) runDialog.network = configuredNetworks.value[0]?.name || ''
   runDialog.visible = true
+  loadRunDevices()
 }
 
 async function startRun() {
@@ -311,7 +458,9 @@ async function startRun() {
   }
   runDialog.loading = true
   try {
-    const res = await post('/api/backups/run', { network: runDialog.network, profile: runDialog.profile })
+    const payload = { network: runDialog.network, profile: runDialog.profile }
+    if (runDialog.device_ips.length) payload.ips = runDialog.device_ips
+    const res = await post('/api/backups/run', payload)
     runDialog.visible = false
     openTask(res.task_id)
   } catch (e) {
@@ -328,3 +477,28 @@ watch(
 
 onMounted(loadAll)
 </script>
+
+<style scoped>
+.dev-opt-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.dev-opt-name {
+  max-width: 170px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.dev-pick-tools {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  flex-wrap: wrap;
+  margin-top: 4px;
+}
+.dev-pick-hint {
+  font-size: 11.5px;
+  margin-left: 4px;
+}
+</style>

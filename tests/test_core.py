@@ -1274,6 +1274,73 @@ class OpsFeatureTests(unittest.TestCase):
                     pass
 
 
+class CollectSelectionTests(unittest.TestCase):
+    def test_device_pick_and_pending_recollect(self):
+        import uuid
+
+        from fastapi.testclient import TestClient
+        from netpivot import db
+        from netpivot.app import app
+
+        with TestClient(app) as c:
+            ah = OpsFeatureTests._admin(c)
+            net = f"UTCS_{uuid.uuid4().hex[:8]}"
+            self.assertEqual(c.post("/api/networks", json={"name": net}, headers=ah).status_code, 200)
+            net_id = db.query_one("SELECT id FROM networks WHERE name = ?", (net,))["id"]
+            try:
+                OpsFeatureTests._register_device(net, "10.92.0.1", "OLD-SW")
+                OpsFeatureTests._register_device(net, "10.92.0.2", "NEW-SW")
+                # _register_device 会写入资产；删除第二台资产模拟“新增但未采集”的设备
+                db.execute("DELETE FROM device_assets WHERE network_name = ? AND device_ip = '10.92.0.2'", (net,))
+                res = c.get(f"/api/backups/devices?network={net}", headers=ah)
+                self.assertEqual(res.status_code, 200, res.text)
+                data = res.json()
+                self.assertEqual(data["total"], 2)
+                self.assertEqual(data["collected"], 1)
+                self.assertEqual(data["pending"], 1)
+                by_ip = {d["ip"]: d for d in data["devices"]}
+                self.assertTrue(by_ip["10.92.0.1"]["collected"])
+                self.assertFalse(by_ip["10.92.0.2"]["collected"])
+                # 按 network_id 查询同样可用
+                by_id = c.get(f"/api/backups/devices?network_id={net_id}", headers=ah).json()
+                self.assertEqual(by_id["pending"], 1)
+
+                # 新建任务只采集未采集设备
+                r = c.post("/api/backups/tasks", json={
+                    "network_id": net_id, "command_profile": "full_snapshot",
+                    "backup_type": "manual", "device_ips": ["10.92.0.2"],
+                }, headers=ah)
+                self.assertEqual(r.status_code, 200, r.text)
+                task = r.json()
+                self.assertEqual(task["device_ips"], ["10.92.0.2"])
+                tid = task["id"]
+                listed = c.get("/api/backups/tasks", headers=ah).json()
+                hit = next(t for t in listed if t["id"] == tid)
+                self.assertEqual(hit["device_ips"], ["10.92.0.2"])
+                # 更新为全部设备
+                self.assertEqual(c.put(f"/api/backups/tasks/{tid}", json={
+                    "network_id": net_id, "command_profile": "full_snapshot",
+                    "backup_type": "manual", "device_ips": [],
+                }, headers=ah).status_code, 200)
+                listed = c.get("/api/backups/tasks", headers=ah).json()
+                hit = next(t for t in listed if t["id"] == tid)
+                self.assertEqual(hit["device_ips"], [])
+                # 非法设备 IP 被拒绝
+                bad = c.post("/api/backups/tasks", json={
+                    "network_id": net_id, "device_ips": ["10.99.99.99"],
+                }, headers=ah)
+                self.assertEqual(bad.status_code, 400)
+            finally:
+                for table in ("device_assets", "network_devices"):
+                    try:
+                        db.execute(f"DELETE FROM {table} WHERE network_name = ?", (net,)) if table == "device_assets" else None
+                    except Exception:
+                        pass
+                db.execute("DELETE FROM backup_tasks WHERE network_name = ?", (net,))
+                db.execute("DELETE FROM devices WHERE ip IN ('10.92.0.1', '10.92.0.2')")
+                c.delete(f"/api/networks/{net_id}", headers=ah)
+
+
 class ManualLinkTests(unittest.TestCase):
     def test_manual_link_crud_candidates_and_topology(self):
         import uuid

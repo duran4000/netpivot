@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import datetime
+import json
 import re
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -42,6 +43,111 @@ def get_collection_devices(network_name: str) -> list[dict[str, Any]]:
         row["password"] = crypto.decrypt(row.get("password") or "")
         row["secret"] = crypto.decrypt(row.get("secret") or "")
     return rows
+
+
+def list_collectable_devices(network_name: str) -> dict[str, Any]:
+    """列出某网络下的可采集设备及采集状态（用于新建任务/立即采集时选择设备与补采）。"""
+    rows = db.query(
+        """SELECT d.id, d.ip, d.name, d.vendor, d.device_type, d.description,
+                  COALESCE(d.is_locked, 0) AS is_locked,
+                  COALESCE(c.username, def_c.username) AS eff_username,
+                  c.name AS credential_name
+           FROM devices d
+           JOIN network_devices nd ON d.id = nd.device_id
+           JOIN networks n ON nd.network_id = n.id
+           LEFT JOIN credentials c ON d.credential_id = c.id
+           LEFT JOIN credentials def_c ON def_c.name = 'default'
+           WHERE n.name = ?
+           ORDER BY d.ip""",
+        (network_name,),
+    )
+    assets = {
+        r["device_ip"]: r
+        for r in db.query(
+            "SELECT device_ip, hostname, updated_at FROM device_assets WHERE network_name = ?",
+            (network_name,),
+        )
+    }
+    snap_ips: set[str] = set()
+    try:
+        root = get_snapshot_root() / network_name
+        if root.exists():
+            for f in root.glob("*/*.txt"):
+                snap_ips.add(f.stem)
+    except Exception:  # noqa: BLE001
+        pass
+    devices: list[dict[str, Any]] = []
+    for r in rows:
+        ip = r["ip"]
+        asset = assets.get(ip) or {}
+        has_asset = ip in assets
+        has_snapshot = ip in snap_ips
+        devices.append({
+            "id": r["id"], "ip": ip, "name": r.get("name") or asset.get("hostname") or ip,
+            "vendor": r.get("vendor") or "", "device_type": r.get("device_type") or "",
+            "description": r.get("description") or "",
+            "is_locked": bool(r.get("is_locked")),
+            "has_credentials": bool((r.get("eff_username") or "").strip()),
+            "credential_name": r.get("credential_name") or "",
+            "has_asset": has_asset, "has_snapshot": has_snapshot,
+            "collected": has_asset or has_snapshot,
+            "updated_at": asset.get("updated_at") or "",
+        })
+    return {
+        "network": network_name,
+        "devices": devices,
+        "total": len(devices),
+        "collected": sum(1 for d in devices if d["collected"]),
+        "pending": sum(1 for d in devices if not d["collected"]),
+    }
+
+
+def parse_device_ips(raw: Any) -> list[str]:
+    """解析设备 IP 列表（支持 list 或 JSON/逗号分隔字符串）；空表示全部设备。"""
+    if raw is None:
+        return []
+    if isinstance(raw, (list, tuple, set)):
+        seq = list(raw)
+    elif isinstance(raw, str):
+        text = raw.strip()
+        if not text:
+            return []
+        try:
+            parsed = json.loads(text)
+            seq = parsed if isinstance(parsed, list) else [text]
+        except Exception:  # noqa: BLE001
+            seq = [x.strip() for x in re.split(r"[\s,;]+", text) if x.strip()]
+    else:
+        seq = [raw]
+    out: list[str] = []
+    seen: set[str] = set()
+    for x in seq:
+        ip = str(x or "").strip()
+        if ip and ip not in seen:
+            seen.add(ip)
+            out.append(ip)
+    return out
+
+
+def normalize_device_ips(network_name: str, raw: Any) -> list[str]:
+    """把所选设备规范化为该网络内合法设备 IP 列表；空表示采集全部设备。"""
+    ips = parse_device_ips(raw)
+    if not ips:
+        return []
+    allowed = {
+        r["ip"]
+        for r in db.query(
+            """SELECT d.ip FROM devices d
+               JOIN network_devices nd ON d.id = nd.device_id
+               JOIN networks n ON nd.network_id = n.id
+               WHERE n.name = ?""",
+            (network_name,),
+        )
+    }
+    valid = [ip for ip in ips if ip in allowed]
+    if not valid:
+        raise ValueError("所选设备不在目标网络中")
+    return valid
 
 
 def _auth_failed(text: str) -> str | None:

@@ -53,7 +53,8 @@ CREATE TABLE IF NOT EXISTS backup_tasks (
     interval_minutes INTEGER DEFAULT 0,
     last_run TEXT DEFAULT '',
     enabled INTEGER DEFAULT 1,
-    command_profile TEXT DEFAULT 'full_config'
+    command_profile TEXT DEFAULT 'full_config',
+    device_ips TEXT DEFAULT ''
 );
 
 CREATE TABLE IF NOT EXISTS backup_logs (
@@ -514,6 +515,7 @@ def init_db() -> None:
             ("devices", "device_type", "ALTER TABLE devices ADD COLUMN device_type TEXT DEFAULT 'access'"),
             ("devices", "is_locked", "ALTER TABLE devices ADD COLUMN is_locked INTEGER DEFAULT 0"),
             ("backup_tasks", "command_profile", "ALTER TABLE backup_tasks ADD COLUMN command_profile TEXT DEFAULT 'full_config'"),
+            ("backup_tasks", "device_ips", "ALTER TABLE backup_tasks ADD COLUMN device_ips TEXT DEFAULT ''"),
             ("users", "name", "ALTER TABLE users ADD COLUMN name TEXT DEFAULT ''"),
             ("users", "phone", "ALTER TABLE users ADD COLUMN phone TEXT DEFAULT ''"),
             ("users", "org", "ALTER TABLE users ADD COLUMN org TEXT DEFAULT ''"),

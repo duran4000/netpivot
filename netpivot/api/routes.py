@@ -584,12 +584,36 @@ def backup_profiles():
     }
 
 
+@router.get("/backups/devices")
+def backup_devices(network: str = Query(default=""), network_id: int = Query(default=0)):
+    """返回指定网络下的设备及采集状态（collected/pending），用于任务指定设备与补采。"""
+    name = (network or "").strip()
+    if not name and network_id:
+        row = db.query_one("SELECT name FROM networks WHERE id = ?", (network_id,))
+        name = row["name"] if row else ""
+    if not name or not db.query_one("SELECT id FROM networks WHERE name = ?", (name,)):
+        raise HTTPException(404, "网络不存在")
+    return collector.list_collectable_devices(name)
+
+
+def _task_ips_text(net_name: str, payload: dict[str, Any], existing: Any = "") -> str:
+    try:
+        if "device_ips" in payload:
+            ips = collector.normalize_device_ips(net_name, payload.get("device_ips"))
+        else:
+            ips = collector.normalize_device_ips(net_name, existing)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    return json.dumps(ips, ensure_ascii=False) if ips else ""
+
+
 @router.get("/backups/tasks")
 def list_backup_tasks():
     rows = db.query("SELECT * FROM backup_tasks ORDER BY id DESC")
     profiles = V.COMMAND_PROFILES
     for r in rows:
         r["profile_name"] = profiles.get(r.get("command_profile") or "", {}).get("name", r.get("command_profile"))
+        r["device_ips"] = collector.parse_device_ips(r.get("device_ips") or "")
     return rows
 
 
@@ -598,25 +622,38 @@ def create_backup_task(payload: dict[str, Any] = Body(...)):
     net = db.query_one("SELECT * FROM networks WHERE id = ?", (payload.get("network_id"),))
     if not net:
         raise HTTPException(400, "请选择有效的网络")
+    ips_text = _task_ips_text(net["name"], payload)
     tid = db.execute(
         """INSERT INTO backup_tasks(network_id, network_name, backup_type, schedule_time, interval_minutes,
-           last_run, enabled, command_profile) VALUES (?,?,?,?,?,?,?,?)""",
+           last_run, enabled, command_profile, device_ips) VALUES (?,?,?,?,?,?,?,?,?)""",
         (net["id"], net["name"], payload.get("backup_type", "manual"), payload.get("schedule_time", ""),
          int(payload.get("interval_minutes") or 0), "", 1 if payload.get("enabled", True) else 0,
-         payload.get("command_profile") or "full_snapshot"),
+         payload.get("command_profile") or "full_snapshot", ips_text),
     )
-    return db.query_one("SELECT * FROM backup_tasks WHERE id = ?", (tid,))
+    row = db.query_one("SELECT * FROM backup_tasks WHERE id = ?", (tid,))
+    if row:
+        row["device_ips"] = collector.parse_device_ips(row.get("device_ips") or "")
+    return row
 
 
 @router.put("/backups/tasks/{tid}")
 def update_backup_task(tid: int, payload: dict[str, Any] = Body(...)):
+    old = db.query_one("SELECT * FROM backup_tasks WHERE id = ?", (tid,))
+    if not old:
+        raise HTTPException(404, "任务不存在")
     net = db.query_one("SELECT * FROM networks WHERE id = ?", (payload.get("network_id"),))
+    net_name = net["name"] if net else ""
+    existing_ips = old.get("device_ips") or ""
+    if net_name and net_name != old.get("network_name"):
+        existing_ips = ""  # 换网络后默认改为全部设备
+    ips_text = _task_ips_text(net_name, payload, existing_ips) if net_name else ""
     db.execute(
         """UPDATE backup_tasks SET network_id=?, network_name=?, backup_type=?, schedule_time=?,
-           interval_minutes=?, enabled=?, command_profile=? WHERE id=?""",
-        (net["id"] if net else 0, net["name"] if net else "", payload.get("backup_type", "manual"),
+           interval_minutes=?, enabled=?, command_profile=?, device_ips=? WHERE id=?""",
+        (net["id"] if net else 0, net_name, payload.get("backup_type", "manual"),
          payload.get("schedule_time", ""), int(payload.get("interval_minutes") or 0),
-         1 if payload.get("enabled", True) else 0, payload.get("command_profile") or "full_snapshot", tid),
+         1 if payload.get("enabled", True) else 0, payload.get("command_profile") or "full_snapshot",
+         ips_text, tid),
     )
     return {"ok": True}
 
@@ -632,8 +669,15 @@ def run_backup_task(tid: int, payload: dict[str, Any] = Body(default={})):
     t = db.query_one("SELECT * FROM backup_tasks WHERE id = ?", (tid,))
     if not t:
         raise HTTPException(404, "任务不存在")
+    if payload and payload.get("ips") is not None:
+        try:
+            ips = collector.normalize_device_ips(t["network_name"], payload.get("ips"))
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
+    else:
+        ips = collector.parse_device_ips(t.get("device_ips") or "")
     return _start_collect(t["network_name"], t.get("command_profile") or "full_snapshot",
-                          payload.get("ips"), task_id_db=tid)
+                          ips or None, task_id_db=tid)
 
 
 @router.post("/backups/run")
@@ -641,7 +685,11 @@ def run_backup_now(payload: dict[str, Any] = Body(...)):
     network = payload.get("network")
     if not network:
         raise HTTPException(400, "缺少网络名称")
-    return _start_collect(network, payload.get("profile") or "full_snapshot", payload.get("ips"))
+    try:
+        ips = collector.normalize_device_ips(network, payload.get("ips"))
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    return _start_collect(network, payload.get("profile") or "full_snapshot", ips or None)
 
 
 def _start_collect(network: str, profile: str, ips: list[str] | None = None, task_id_db: int = 0) -> dict:

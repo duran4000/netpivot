@@ -85,12 +85,13 @@ class Scheduler:
                 continue
             self._running_tasks.add(t["id"])
             net = t.get("network_name") or ""
-            task = task_manager.create("collect", f"定时采集: {net}", {"network": net, "profile": t.get("command_profile") or "full_snapshot"})
+            task_ips = collector.parse_device_ips(t.get("device_ips") or "") or None
+            task = task_manager.create("collect", f"定时采集: {net}", {"network": net, "profile": t.get("command_profile") or "full_snapshot", "ips": task_ips})
 
-            def _run(tid=t, net=net, task_id=task.id):
+            def _run(tid=t, net=net, task_id=task.id, ips=task_ips):
                 try:
                     profile = tid.get("command_profile") or "full_snapshot"
-                    res = collector.run_collection(task_id, net, profile)
+                    res = collector.run_collection(task_id, net, profile, ips)
                     return res
                 finally:
                     now2 = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
