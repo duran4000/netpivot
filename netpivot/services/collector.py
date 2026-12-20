@@ -407,7 +407,8 @@ def _collect_one(dev: dict[str, Any], out_dir: Path, abstract_commands: list[str
 
 
 def run_collection(task_id: str, network_name: str, profile_key: str = "full_snapshot",
-                   device_ips: list[str] | None = None, max_workers: int = 8) -> dict[str, Any]:
+                   device_ips: list[str] | None = None, max_workers: int = 8,
+                   backup_task_id: int = 0) -> dict[str, Any]:
     """执行一次采集，日志/进度写入 task_manager。"""
     log = lambda lvl, msg: task_manager.log(task_id, msg, lvl)  # noqa: E731
     profile = V.COMMAND_PROFILES.get(profile_key)
@@ -512,7 +513,7 @@ def run_collection(task_id: str, network_name: str, profile_key: str = "full_sna
         with db.session() as conn:
             conn.execute(
                 "INSERT INTO backup_logs(task_id, network_name, start_time, end_time, status, details) VALUES (?,?,?,?,?,?)",
-                (0, network_name, start_time, end_time, status, "\n".join(details)),
+                (int(backup_task_id or 0), network_name, start_time, end_time, status, "\n".join(details)),
             )
     except Exception:
         pass
@@ -538,8 +539,16 @@ def run_collection(task_id: str, network_name: str, profile_key: str = "full_sna
 
 
 def plan_commands(vendor: str, protocol: str, profile_key: str) -> list[dict[str, str]]:
-    """返回某厂商在指定模板下的命令清单（仅用于界面展示）。"""
+    """返回某厂商在指定模板下的命令清单（仅用于界面展示，与采集执行保持同样的去重规则）。"""
     vk = V.normalize_vendor(vendor)
     prof = V.COMMAND_PROFILES.get(profile_key, {})
     cmds = V.VENDOR_COMMANDS.get(vk, {})
-    return [{"key": c, "command": cmds.get(c, "")} for c in prof.get("commands", []) if cmds.get(c)]
+    out: list[dict[str, str]] = []
+    seen: set[str] = set()
+    for key in prof.get("commands", []):
+        cmd = cmds.get(key) or ""
+        if not cmd or cmd in seen:
+            continue
+        seen.add(cmd)
+        out.append({"key": key, "command": cmd})
+    return out

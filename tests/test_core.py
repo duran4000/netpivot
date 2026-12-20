@@ -1565,6 +1565,97 @@ class CollectSelectionTests(unittest.TestCase):
             self.assertEqual(data.count(cmd), 1, f"{cmd} 应只采集一次")
 
 
+    def test_run_collection_records_backup_task_id_and_plan_dedup(self):
+        """采集日志应直接关联 backup_tasks.id；计划命令清单与实际采集同样去重。"""
+        import uuid
+        from unittest import mock
+        from netpivot.services import collector as col
+        from netpivot.services.tasks import task_manager as tm
+
+        net = f"UTTID_{uuid.uuid4().hex[:8]}"
+        dev = {"ip": "10.92.1.9", "vendor": "tplink", "protocol": "telnet",
+               "username": "u", "password": "p", "secret": "", "name": "", "description": ""}
+        try:
+            task = tm.create("collect", "备份关联测试", {"network": net})
+            with mock.patch.object(col, "get_collection_devices", return_value=[dev]), \
+                    mock.patch.object(col, "_collect_one", return_value=(True, "10.92.1.9", "采集成功")):
+                res = col.run_collection(task.id, net, "full_snapshot", max_workers=1, backup_task_id=77)
+            self.assertTrue(res.get("success"), res)
+            row = db.query_one("SELECT * FROM backup_logs WHERE network_name = ? ORDER BY id DESC LIMIT 1", (net,))
+            self.assertIsNotNone(row)
+            self.assertEqual(row["task_id"], 77)
+            self.assertEqual(row["status"], "success")
+            cmds = [x["command"] for x in col.plan_commands("tplink", "telnet", "full_snapshot")]
+            self.assertEqual(len(cmds), 8)
+            self.assertEqual(len(cmds), len(set(cmds)))
+        finally:
+            db.execute("DELETE FROM backup_logs WHERE network_name = ?", (net,))
+
+    def test_scheduler_daily_catch_up_and_new_task_guard(self):
+        import datetime
+        from netpivot.services.scheduler import _should_run
+
+        task = {"enabled": 1, "backup_type": "daily", "schedule_time": "02:00", "last_run": ""}
+        yesterday_run = "2026-12-20 02:00:05"
+        now = datetime.datetime(2026, 12, 21, 9, 0, 0)
+        # 今日计划时间已过且今日未运行 -> 即使错过整点也会补跑
+        self.assertTrue(_should_run(dict(task, last_run=yesterday_run), now))
+        # 计划时间未到 -> 不运行
+        self.assertFalse(_should_run(dict(task, last_run=yesterday_run), datetime.datetime(2026, 12, 21, 1, 59, 0)))
+        # 今日已运行 -> 不重复
+        self.assertFalse(_should_run(dict(task, last_run="2026-12-21 02:00:03"), now))
+        # 今日计划时间之后才首次出现的从未运行任务 -> 今日不误触发
+        self.assertFalse(_should_run(dict(task), now, seen_at=datetime.datetime(2026, 12, 21, 8, 0, 0)))
+        # 之前已存在的从未运行任务 -> 允许补跑
+        self.assertTrue(_should_run(dict(task), now, seen_at=datetime.datetime(2026, 12, 20, 8, 30, 0)))
+        # 禁用任务不运行
+        self.assertFalse(_should_run(dict(task, enabled=0, last_run=yesterday_run), now))
+        # interval 任务保持原语义
+        itask = {"enabled": 1, "backup_type": "interval", "interval_minutes": 60,
+                 "last_run": "2026-12-21 08:00:00"}
+        self.assertTrue(_should_run(itask, now))
+        self.assertFalse(_should_run(dict(itask, last_run="2026-12-21 08:30:00"), now))
+
+    def test_scheduler_passes_backup_task_id(self):
+        import datetime
+        from contextlib import contextmanager
+        from unittest import mock
+        from netpivot.services.scheduler import Scheduler
+
+        sch = Scheduler()
+        yesterday = (datetime.datetime.now() - datetime.timedelta(days=1)).strftime("%Y-%m-%d 00:00:00")
+        row = {"id": 123, "enabled": 1, "backup_type": "daily", "schedule_time": "00:00",
+               "last_run": yesterday, "network_name": "NET_SCH", "command_profile": "full_snapshot",
+               "device_ips": ""}
+        executed: list[str] = []
+        ran: dict = {}
+
+        class FakeTask:
+            id = "sched-task-1"
+
+        class FakeConn:
+            def execute(self, sql, params=()):
+                executed.append(sql)
+
+        @contextmanager
+        def fake_session():
+            yield FakeConn()
+
+        def fake_run_async(tid, fn):
+            ran["res"] = fn()
+
+        with mock.patch("netpivot.services.scheduler.db.query", return_value=[row]), \
+                mock.patch("netpivot.services.scheduler.db.session", side_effect=fake_session), \
+                mock.patch("netpivot.services.scheduler.task_manager.create", return_value=FakeTask()), \
+                mock.patch("netpivot.services.scheduler.task_manager.run_async", side_effect=fake_run_async), \
+                mock.patch("netpivot.services.scheduler.collector.run_collection",
+                           return_value={"success": True, "message": "ok"}) as m_run:
+            sch.check_once()
+        self.assertEqual(m_run.call_args.kwargs.get("backup_task_id"), 123)
+        self.assertTrue(ran.get("res", {}).get("success"))
+        self.assertTrue(any("last_run" in s for s in executed))
+
+
 class InterfaceAlignmentTests(unittest.TestCase):
     """端口名对齐应与厂商无关：拓扑链路合并与端口面板邻居挂载都用设备自身接口清单校正。"""
 

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import datetime
+import logging
 import threading
 import time
 from typing import Any
@@ -10,8 +11,11 @@ from .. import db
 from . import collector
 from .tasks import task_manager
 
+logger = logging.getLogger("netpivot.scheduler")
 
-def _should_run(task: dict[str, Any], now: datetime.datetime) -> bool:
+
+def _should_run(task: dict[str, Any], now: datetime.datetime,
+                seen_at: datetime.datetime | None = None) -> bool:
     if not task.get("enabled", 1):
         return False
     btype = task.get("backup_type") or "manual"
@@ -31,9 +35,15 @@ def _should_run(task: dict[str, Any], now: datetime.datetime) -> bool:
                 t = datetime.datetime.strptime(st, "%H:%M").time()
             except ValueError:
                 return False
-        if now.hour == t.hour and now.minute == t.minute:
-            return not (last_dt and last_dt.date() == now.date())
-        return False
+        if now.time() < t:
+            return False
+        if last_dt and last_dt.date() == now.date():
+            return False
+        # 补跑：当天计划时间已过且今日尚未运行（进程休眠/重启/错过整点也能执行）
+        # 例外：从未运行过且今天在计划时间之后才首次出现的任务，等到明天再跑，避免新建后立即触发
+        if last_dt is None and seen_at is not None and seen_at.date() == now.date() and seen_at.time() > t:
+            return False
+        return True
     if btype == "interval":
         minutes = int(task.get("interval_minutes") or 0)
         if minutes <= 0:
@@ -50,6 +60,8 @@ class Scheduler:
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
         self._running_tasks: set[int] = set()
+        # 记录每个定时任务首次被调度器看到的时间（用于判断“新建任务当天不立即补跑”）
+        self._seen_at: dict[int, datetime.datetime] = {}
 
     def start(self) -> None:
         if self._thread and self._thread.is_alive():
@@ -65,23 +77,30 @@ class Scheduler:
         while not self._stop.is_set():
             try:
                 self.check_once()
-            except Exception:
-                pass
+            except Exception:  # noqa: BLE001
+                logger.exception("定时采集调度检查失败")
             try:
                 from . import reports
 
                 reports.maybe_run_scheduled()
-            except Exception:
-                pass
+            except Exception:  # noqa: BLE001
+                logger.exception("定时巡检报告检查失败")
             self._stop.wait(self.interval)
 
     def check_once(self) -> None:
         now = datetime.datetime.now()
         tasks = db.query("SELECT * FROM backup_tasks")
+        live_ids = {t["id"] for t in tasks}
+        for stale in [tid for tid in self._seen_at if tid not in live_ids]:
+            self._seen_at.pop(stale, None)
         for t in tasks:
+            first_seen = self._seen_at.get(t["id"])
+            if first_seen is None:
+                first_seen = now
+                self._seen_at[t["id"]] = now
             if t["id"] in self._running_tasks:
                 continue
-            if not _should_run(t, now):
+            if not _should_run(t, now, seen_at=first_seen):
                 continue
             self._running_tasks.add(t["id"])
             net = t.get("network_name") or ""
@@ -91,15 +110,15 @@ class Scheduler:
             def _run(tid=t, net=net, task_id=task.id, ips=task_ips):
                 try:
                     profile = tid.get("command_profile") or "full_snapshot"
-                    res = collector.run_collection(task_id, net, profile, ips)
+                    res = collector.run_collection(task_id, net, profile, ips, backup_task_id=int(tid["id"]))
                     return res
                 finally:
                     now2 = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
                     try:
                         with db.session() as conn:
                             conn.execute("UPDATE backup_tasks SET last_run = ? WHERE id = ?", (now2, tid["id"]))
-                    except Exception:
-                        pass
+                    except Exception:  # noqa: BLE001
+                        logger.exception("更新定时任务 last_run 失败: %s", tid.get("id"))
                     self._running_tasks.discard(tid["id"])
 
             task_manager.run_async(task.id, _run)

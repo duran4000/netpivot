@@ -697,19 +697,13 @@ def _start_collect(network: str, profile: str, ips: list[str] | None = None, tas
         raise HTTPException(400, f"未知命令模板: {profile}")
     task = task_manager.create("collect", f"采集快照: {network}",
                                {"network": network, "profile": profile, "ips": ips})
-    start_time = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
 
     def _run():
-        res = collector.run_collection(task.id, network, profile, ips)
+        res = collector.run_collection(task.id, network, profile, ips, backup_task_id=task_id_db)
         if task_id_db:
             now = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
             with db.session() as conn:
                 conn.execute("UPDATE backup_tasks SET last_run = ? WHERE id = ?", (now, task_id_db))
-                if isinstance(res, dict) and isinstance(res.get("result"), dict):
-                    conn.execute(
-                        "UPDATE backup_logs SET task_id = ? WHERE task_id = 0 AND network_name = ? AND start_time = ?",
-                        (task_id_db, network, start_time),
-                    )
         return res
 
     task_manager.run_async(task.id, _run)

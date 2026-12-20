@@ -68,6 +68,15 @@ PUBLIC_API_PATHS = {
 }
 
 
+@app.exception_handler(Exception)
+async def unhandled_exception_handler(request: Request, exc: Exception):
+    """兜底异常处理：接口统一返回 JSON，不把内部堆栈暴露给前端。"""
+    logger.exception("未处理异常: %s %s", request.method, request.url.path)
+    resp = JSONResponse({"detail": "服务器内部错误，请查看服务端日志"}, status_code=500)
+    guard.apply_headers(resp, request.url.scheme == "https", request.url.path)
+    return resp
+
+
 @app.middleware("http")
 async def auth_middleware(request: Request, call_next):
     path = request.url.path
@@ -202,7 +211,8 @@ if config.WEB_DIR.exists() and (config.WEB_DIR / "index.html").exists():
 
     @app.get("/", include_in_schema=False)
     def index():
-        return FileResponse(str(config.WEB_DIR / "index.html"))
+        # 入口页要求每次协商缓存（no-cache，不加 no-store），保证前端重新构建后刷新即可拿到新的资源哈希
+        return FileResponse(str(config.WEB_DIR / "index.html"), headers={"Cache-Control": "no-cache"})
 
     @app.get("/favicon.ico", include_in_schema=False)
     def favicon():
