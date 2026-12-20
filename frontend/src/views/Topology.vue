@@ -31,6 +31,7 @@
       <template v-if="canManage && !historyView">
         <el-button size="small" :loading="savingLayout" :disabled="groupByFloor" @click="saveLayout">保存布局</el-button>
         <el-button v-if="hasSavedLayout" size="small" text type="warning" @click="resetLayout">重置布局</el-button>
+        <el-button size="small" type="warning" plain @click="manualDialog = true">补充链路</el-button>
       </template>
       <div class="flex1"></div>
       <el-select v-model="selectedRun" size="small" placeholder="拓扑时间线" style="width: 190px" @change="onSelectRun">
@@ -181,6 +182,20 @@
               <el-tag size="small" :type="selectedEdge.mutual ? 'success' : 'warning'">{{ selectedEdge.mutual ? '双向' : '单向' }}</el-tag>
             </el-descriptions-item>
             <el-descriptions-item label="并行链路">{{ selectedEdge.parallelCount }}</el-descriptions-item>
+            <el-descriptions-item v-if="selectedEdge.manual" label="链路类型">
+              <el-tag size="small" type="warning" effect="plain">补充链路</el-tag>
+              {{ selectedEdge.transportLabel }}
+              <span v-if="selectedEdge.circuitNo" class="muted"> · 电路 {{ selectedEdge.circuitNo }}</span>
+            </el-descriptions-item>
+            <el-descriptions-item v-if="selectedEdge.manual && selectedEdge.transportDesc" label="传输说明">
+              {{ selectedEdge.transportDesc }}
+            </el-descriptions-item>
+            <el-descriptions-item v-if="selectedEdge.manual && selectedEdge.bandwidth" label="带宽">
+              {{ selectedEdge.bandwidth }}
+            </el-descriptions-item>
+            <el-descriptions-item v-if="selectedEdge.manual && selectedEdge.remark" label="备注">
+              {{ selectedEdge.remark }}
+            </el-descriptions-item>
           </el-descriptions>
           <div class="action-col">
             <el-button size="small" type="warning" plain :loading="impactLoading" @click="simulateEdge(selectedEdge)">
@@ -247,6 +262,8 @@
       </div>
       <el-input v-else v-model="mermaidContent" type="textarea" :rows="22" class="mono" />
     </el-dialog>
+
+    <ManualLinksDialog v-model="manualDialog" :network="network" @changed="loadGraph" />
   </div>
 </template>
 
@@ -256,6 +273,7 @@ import { useRoute, useRouter } from 'vue-router'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { Refresh, Search, Download, ArrowDown, Promotion } from '@element-plus/icons-vue'
 import TopologyGraph from '../components/TopologyGraph.vue'
+import ManualLinksDialog from '../components/ManualLinksDialog.vue'
 import { get, post, put, del, shortPort, ROLE_COLORS, ROLE_LABELS } from '../api'
 import { appState, refreshOverview, setCurrentNetwork } from '../store'
 
@@ -286,6 +304,7 @@ const historyView = ref(null)
 const impactResult = ref(null)
 const impactLoading = ref(false)
 
+const manualDialog = ref(false)
 const mermaidVisible = ref(false)
 const mermaidTab = ref('preview')
 const mermaidContent = ref('')

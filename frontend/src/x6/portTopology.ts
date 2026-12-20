@@ -24,6 +24,12 @@ export interface TopoEdge {
   aggregated?: boolean
   parallelIndex?: number
   parallelCount?: number
+  manual?: boolean
+  transportLabel?: string
+  circuitNo?: string
+  transportDesc?: string
+  bandwidth?: string
+  remark?: string
 }
 
 export interface TopoGraph {
@@ -149,6 +155,12 @@ export interface LinkSpec {
   mutual: boolean
   aggregated: boolean
   parallelCount: number
+  manual?: boolean
+  transportLabel?: string
+  circuitNo?: string
+  transportDesc?: string
+  bandwidth?: string
+  remark?: string
   raw: TopoEdge
 }
 
@@ -519,6 +531,12 @@ export function buildTopologyModel(
       mutual: Boolean(e.mutual),
       aggregated: Boolean(e.aggregated),
       parallelCount: Number(e.parallelCount) || 1,
+      manual: Boolean(e.manual),
+      transportLabel: e.transportLabel || '',
+      circuitNo: e.circuitNo || '',
+      transportDesc: e.transportDesc || '',
+      bandwidth: e.bandwidth || '',
+      remark: e.remark || '',
       raw: e,
     })
   }

@@ -170,6 +170,22 @@ def find_terminal(query: str, network: str | None = None) -> list[dict[str, Any]
     except Exception:  # noqa: BLE001
         dev_roles = {}
 
+    # 人工补充链路（跨传输电路）也纳入拓扑连通性，使被传输设备隔开的纳管设备可正常计算层级/路径
+    try:
+        if network:
+            manual_rows = db.query("SELECT * FROM manual_links WHERE network_name = ? AND enabled = 1", (network,))
+        else:
+            manual_rows = db.query("SELECT * FROM manual_links WHERE enabled = 1")
+        for m in manual_rows:
+            net_m = m.get("network_name", "") or ""
+            a_ip = (m.get("a_device_ip") or "").strip()
+            b_ip = (m.get("b_device_ip") or "").strip()
+            if a_ip and b_ip and a_ip != b_ip and a_ip in assets and b_ip in assets:
+                net_adj[(net_m, a_ip)].add(b_ip)
+                net_adj[(net_m, b_ip)].add(a_ip)
+    except Exception:  # noqa: BLE001
+        pass
+
     hop_cache: dict[tuple[str, str], dict[str, int]] = {}
     depth_cache: dict[tuple[str, str], dict[str, int]] = {}
 

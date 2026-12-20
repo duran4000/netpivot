@@ -427,6 +427,25 @@ CREATE TABLE IF NOT EXISTS topology_layouts (
     PRIMARY KEY (network_name, layout_name)
 );
 
+-- 人工补充链路：用于登记 LLDP 无法自动发现的跨传输电路/透明传输直连（如 A—传输 C/D—B）
+CREATE TABLE IF NOT EXISTS manual_links (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    network_name TEXT NOT NULL,
+    a_device_ip TEXT NOT NULL,
+    a_port TEXT NOT NULL,
+    b_device_ip TEXT NOT NULL,
+    b_port TEXT NOT NULL,
+    circuit_no TEXT DEFAULT '',
+    transport_desc TEXT DEFAULT '',
+    label TEXT DEFAULT '',
+    bandwidth TEXT DEFAULT '',
+    remark TEXT DEFAULT '',
+    enabled INTEGER DEFAULT 1,
+    created_by TEXT DEFAULT '',
+    created_at TEXT DEFAULT (datetime('now', 'localtime')),
+    updated_at TEXT DEFAULT (datetime('now', 'localtime'))
+);
+
 CREATE TABLE IF NOT EXISTS device_configs (
     network_name TEXT NOT NULL,
     device_ip TEXT NOT NULL,
@@ -458,6 +477,7 @@ CREATE INDEX IF NOT EXISTS idx_mac_addr ON mac_table(mac_address);
 CREATE INDEX IF NOT EXISTS idx_route_net_dev ON route_table(network_name, device_ip);
 CREATE INDEX IF NOT EXISTS idx_iface_net_dev ON interface_table(network_name, device_ip);
 CREATE INDEX IF NOT EXISTS idx_stp_net_dev ON stp_table(network_name, device_ip);
+CREATE INDEX IF NOT EXISTS idx_manual_links_net ON manual_links(network_name);
 """
 
 

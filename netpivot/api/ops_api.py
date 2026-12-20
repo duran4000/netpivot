@@ -14,7 +14,7 @@ from .auth_api import get_current_user
 from .. import config, db
 from ..core import topology as topo
 from ..services import (
-    alerts, audit, changes, diagnose, guard, health, impact, notify as notify_svc,
+    alerts, audit, changes, diagnose, guard, health, impact, manual_links, notify as notify_svc,
     onboarding, ports, reports, search as search_svc, system as system_svc,
 )
 
@@ -201,6 +201,43 @@ def delete_x6_layout(network: str, user: dict[str, Any] = Depends(get_current_us
     db.execute("DELETE FROM topology_layouts WHERE network_name = ? AND layout_name = ?",
                (network, X6_LAYOUT_NAME))
     audit.log("端口拓扑布局重置", network, "清除端口拓扑手工布局，恢复自动布局", user)
+    return {"ok": True}
+
+
+# ============ 人工补充链路（跨传输电路 / LLDP 不可见直连） ============
+@router.get("/topology/{network}/manual-links")
+def list_manual_links(network: str, user: dict[str, Any] = Depends(get_current_user)):
+    return {"items": manual_links.list_links(network)}
+
+
+@router.get("/topology/{network}/manual-link-candidates")
+def manual_link_candidates(network: str, user: dict[str, Any] = Depends(get_current_user)):
+    return manual_links.candidates(network)
+
+
+@router.post("/topology/{network}/manual-links")
+def create_manual_link(network: str, payload: dict[str, Any] = Body(...),
+                       user: dict[str, Any] = Depends(get_current_user)):
+    try:
+        row = manual_links.create_link(network, payload or {}, user)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    desc = f"{row.get('a_device_ip')}:{row.get('a_port')} ⇄ {row.get('b_device_ip')}:{row.get('b_port')}"
+    extra = " | ".join(x for x in (row.get("circuit_no"), row.get("transport_desc"), row.get("remark")) if x)
+    audit.log("新增补充链路", network, desc + (f" | {extra}" if extra else ""), user)
+    return row
+
+
+@router.delete("/topology/{network}/manual-links/{link_id}")
+def delete_manual_link(network: str, link_id: int,
+                       user: dict[str, Any] = Depends(get_current_user)):
+    try:
+        row = manual_links.delete_link(network, link_id)
+    except ValueError as exc:
+        raise HTTPException(404, str(exc)) from exc
+    audit.log("删除补充链路", network,
+              f"#{link_id} {row.get('a_device_ip')}:{row.get('a_port')} ⇄ {row.get('b_device_ip')}:{row.get('b_port')}",
+              user)
     return {"ok": True}
 
 

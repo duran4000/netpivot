@@ -256,7 +256,7 @@ function buildPorts(spec: DeviceSpec) {
 }
 
 function buildEdgeAttrs(link: LinkSpec) {
-  const stroke = link.mutual ? '#64748b' : '#d97706'
+  const stroke = link.manual ? '#8b5cf6' : (link.mutual ? '#64748b' : '#d97706')
   const line: Record<string, unknown> = {
     fill: 'none',
     stroke,
@@ -266,7 +266,7 @@ function buildEdgeAttrs(link: LinkSpec) {
     targetMarker: null,
     sourceMarker: null,
   }
-  if (!link.mutual) line.strokeDasharray = '5 4'
+  if (!link.mutual || link.manual) line.strokeDasharray = '5 4'
   return {
     // X6 默认边形状通过 groupSelector=lines 的 connection 属性计算 SVG path 的 d
     lines: { connection: true, strokeLinejoin: 'round' },
@@ -736,7 +736,10 @@ function edgeTipText(link: LinkSpec): string {
   const t = deviceMap[link.target]
   const sp = link.sourcePortName ? shortPort(link.sourcePortName) : '端口未取到'
   const tp = link.targetPortName ? shortPort(link.targetPortName) : '端口未取到'
-  return `${s?.label || link.source} [${sp}]  ⇄  ${t?.label || link.target} [${tp}]`
+  const base = `${s?.label || link.source} [${sp}]  ⇄  ${t?.label || link.target} [${tp}]`
+  if (!link.manual) return base
+  const extra = [link.transportLabel || '经传输链路', link.circuitNo, link.transportDesc].filter(Boolean).join(' · ')
+  return `${base}  | 补充链路：${extra}`
 }
 
 function viewClass(cell: Cell, name: string, on: boolean) {

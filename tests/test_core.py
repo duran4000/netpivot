@@ -1274,6 +1274,65 @@ class OpsFeatureTests(unittest.TestCase):
                     pass
 
 
+class ManualLinkTests(unittest.TestCase):
+    def test_manual_link_crud_candidates_and_topology(self):
+        import uuid
+
+        from fastapi.testclient import TestClient
+        from netpivot import db
+        from netpivot.app import app
+
+        with TestClient(app) as c:
+            ah = OpsFeatureTests._admin(c)
+            net = f"UTML_{uuid.uuid4().hex[:8]}"
+            self.assertEqual(c.post("/api/networks", json={"name": net}, headers=ah).status_code, 200)
+            try:
+                OpsFeatureTests._register_device(net, "10.91.0.1", "SW-A")
+                OpsFeatureTests._register_device(net, "10.91.0.2", "SW-B")
+                db.execute("INSERT INTO interface_table(network_name, device_ip, name, phy_status, proto_status) VALUES (?,?,?,?,?)",
+                           (net, "10.91.0.1", "GigabitEthernet0/0/1", "up", "up"))
+                db.execute("INSERT INTO interface_table(network_name, device_ip, name, phy_status, proto_status) VALUES (?,?,?,?,?)",
+                           (net, "10.91.0.2", "GigabitEthernet0/0/2", "up", "up"))
+                db.execute("""INSERT INTO lldp_neighbors(network_name, device_ip, local_interface,
+                              remote_device_name, remote_interface, remote_ip) VALUES (?,?,?,?,?,?)""",
+                           (net, "10.91.0.1", "GigabitEthernet0/0/1", "TRANS-C", "GE0/1", ""))
+                cand = c.get(f"/api/topology/{net}/manual-link-candidates", headers=ah).json()
+                dev = next(d for d in cand["devices"] if d["ip"] == "10.91.0.1")
+                p = next(p for p in dev["ports"] if p["name"] == "GigabitEthernet0/0/1")
+                self.assertEqual(p["neighbor"]["device"], "TRANS-C")
+                self.assertFalse(p["neighbor"]["managed"])
+                payload = {
+                    "a_device_ip": "10.91.0.1", "a_port": "GigabitEthernet0/0/1",
+                    "b_device_ip": "10.91.0.2", "b_port": "GigabitEthernet0/0/2",
+                    "label": "跨传输电路", "circuit_no": "OTN-1", "transport_desc": "经传输 C→D",
+                }
+                r = c.post(f"/api/topology/{net}/manual-links", json=payload, headers=ah)
+                self.assertEqual(r.status_code, 200, r.text)
+                lid = r.json()["id"]
+                topo = c.get(f"/api/topology/{net}", headers=ah).json()
+                self.assertEqual(topo["stats"]["manualEdges"], 1)
+                me = next(e for e in topo["edges"] if e.get("manual"))
+                self.assertEqual(me["transportLabel"], "跨传输电路")
+                self.assertTrue(me["mutual"])
+                # 重复登记拒绝
+                self.assertEqual(c.post(f"/api/topology/{net}/manual-links", json=payload, headers=ah).status_code, 400)
+                # 维护人员只读：可查看补充链路，不可新增
+                mu = c.post("/api/auth/users", json={"username": f"ut_ml_m_{uuid.uuid4().hex[:6]}", "role": "maintainer", "enabled": True}, headers=ah).json()
+                mh = login_ready_user(c, mu["user"]["username"], mu["generated_password"])
+                self.assertEqual(c.get(f"/api/topology/{net}/manual-links", headers=mh).status_code, 200)
+                self.assertEqual(c.post(f"/api/topology/{net}/manual-links", json=payload, headers=mh).status_code, 403)
+                c.delete(f"/api/auth/users/{mu['user']['id']}", headers=ah)
+                # 删除后拓扑恢复
+                self.assertEqual(c.delete(f"/api/topology/{net}/manual-links/{lid}", headers=ah).status_code, 200)
+                self.assertEqual(c.get(f"/api/topology/{net}", headers=ah).json()["stats"]["manualEdges"], 0)
+            finally:
+                for table in ("manual_links", "interface_table", "lldp_neighbors", "device_assets"):
+                    db.execute(f"DELETE FROM {table} WHERE network_name = ?", (net,))
+                row = db.query_one("SELECT id FROM networks WHERE name = ?", (net,))
+                if row:
+                    c.delete(f"/api/networks/{row['id']}", headers=ah)
+
+
 class SecurityGuardTests(unittest.TestCase):
     def setUp(self):
         from netpivot import db

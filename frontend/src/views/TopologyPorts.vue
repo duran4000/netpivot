@@ -19,6 +19,7 @@
         <el-radio-button value="LR" title="横向层次布局">横向</el-radio-button>
       </el-radio-group>
       <el-button size="small" @click="runAutoLayout">自动布局</el-button>
+      <el-button v-if="canManage" size="small" type="warning" plain @click="manualDialog = true">补充链路</el-button>
       <el-input v-model="search" placeholder="搜索设备名称 / IP" clearable style="width: 200px">
         <template #prefix><el-icon><Search /></el-icon></template>
       </el-input>
@@ -146,6 +147,15 @@
               </el-tag>
             </el-descriptions-item>
             <el-descriptions-item label="并行链路">{{ selectedEdge.parallelCount }}</el-descriptions-item>
+            <template v-if="selectedEdge.manual">
+              <el-descriptions-item label="链路类型">
+                <el-tag size="small" type="warning" effect="plain">补充链路</el-tag> {{ selectedEdge.transportLabel || '经传输链路' }}
+              </el-descriptions-item>
+              <el-descriptions-item v-if="selectedEdge.circuitNo" label="电路编号">{{ selectedEdge.circuitNo }}</el-descriptions-item>
+              <el-descriptions-item v-if="selectedEdge.transportDesc" label="传输说明">{{ selectedEdge.transportDesc }}</el-descriptions-item>
+              <el-descriptions-item v-if="selectedEdge.bandwidth" label="带宽">{{ selectedEdge.bandwidth }}</el-descriptions-item>
+              <el-descriptions-item v-if="selectedEdge.remark" label="备注">{{ selectedEdge.remark }}</el-descriptions-item>
+            </template>
           </el-descriptions>
           <div class="action-col">
             <el-button size="small" plain @click="focusNeighbor(selectedEdge, 'source')">定位源设备</el-button>
@@ -180,6 +190,8 @@
         <el-button v-if="network" type="primary" @click="$router.push({ path: '/snapshots', query: { network } })">前往快照管理</el-button>
       </el-empty>
     </div>
+
+    <ManualLinksDialog v-model="manualDialog" :network="network" @changed="onManualLinksChanged" />
   </div>
 </template>
 
@@ -189,6 +201,7 @@ import { useRoute, useRouter } from 'vue-router'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { Refresh, Search, Download, ArrowDown } from '@element-plus/icons-vue'
 import PortTopologyX6 from '../components/PortTopologyX6.vue'
+import ManualLinksDialog from '../components/ManualLinksDialog.vue'
 import { get, put, del, qs, shortPort, ROLE_COLORS, ROLE_LABELS } from '../api'
 import { appState, refreshOverview, setCurrentNetwork } from '../store'
 import type { DeviceSpec, LinkSpec, PositionMap, TopoEdge, TopoGraph, WallData } from '../x6/portTopology'
@@ -207,6 +220,7 @@ const showUnmanaged = ref(false)
 const selectedNode = ref<DeviceSpec | null>(null)
 const selectedEdge = ref<LinkSpec | null>(null)
 const canvasRef = ref<InstanceType<typeof PortTopologyX6> | null>(null)
+const manualDialog = ref(false)
 
 const savedPositions = ref<PositionMap>({})
 const savedMeta = ref<{ updated_at?: string; updated_by?: string }>({})
@@ -358,6 +372,10 @@ async function loadData() {
 
 function loadAll() {
   return loadData()
+}
+
+function onManualLinksChanged() {
+  loadData()
 }
 
 function onNetworkChange(val: string) {

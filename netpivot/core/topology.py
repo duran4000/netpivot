@@ -232,6 +232,29 @@ def build_graph(network: str) -> dict[str, Any]:
                     break
         edges.append(link)
 
+    # 4.5) 人工补充链路：跨传输电路等 LLDP 无法自动发现的逻辑直连
+    manual_rows = db.query(
+        "SELECT * FROM manual_links WHERE network_name = ? AND enabled = 1 ORDER BY id", (network,))
+    for m in manual_rows:
+        src_nid = by_ip.get((m.get("a_device_ip") or "").strip())
+        dst_nid = by_ip.get((m.get("b_device_ip") or "").strip())
+        if not src_nid or not dst_nid or src_nid == dst_nid:
+            continue
+        label = (m.get("label") or "").strip() or (m.get("circuit_no") or "").strip() \
+            or (m.get("transport_desc") or "").strip() or "经传输链路"
+        edges.append({
+            "source": src_nid, "target": dst_nid,
+            "sourcePort": (m.get("a_port") or "").strip(),
+            "targetPort": (m.get("b_port") or "").strip(),
+            "mutual": True, "manual": True, "kind": "transit",
+            "manualId": m.get("id"),
+            "circuitNo": (m.get("circuit_no") or "").strip(),
+            "transportDesc": (m.get("transport_desc") or "").strip(),
+            "transportLabel": label,
+            "bandwidth": (m.get("bandwidth") or "").strip(),
+            "remark": (m.get("remark") or "").strip(),
+        })
+
     # 5) 并行链路统计
     pair_count: dict[tuple[str, str], int] = defaultdict(int)
     for e in edges:
@@ -269,6 +292,7 @@ def build_graph(network: str) -> dict[str, Any]:
             "edges": len(edges),
             "mutualEdges": sum(1 for e in edges if e["mutual"]),
             "aggregatedPairs": sum(1 for c in pair_count.values() if c > 1),
+            "manualEdges": sum(1 for e in edges if e.get("manual")),
         },
     }
 
