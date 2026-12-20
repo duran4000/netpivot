@@ -98,7 +98,9 @@
       </el-table-column>
       <el-table-column label="标签 / 电路" min-width="150">
         <template #default="{ row }">
-          <el-tag size="small" type="warning" effect="plain">{{ row.label || '经传输' }}</el-tag>
+          <el-tag size="small" :type="row.link_type === 'manual' ? 'primary' : 'warning'" effect="plain">
+            {{ row.link_type === 'manual' ? '手工' : '经传输' }} · {{ row.label || '-' }}
+          </el-tag>
           <div class="muted">{{ row.circuit_no || '-' }}<template v-if="row.bandwidth"> · {{ row.bandwidth }}</template></div>
         </template>
       </el-table-column>

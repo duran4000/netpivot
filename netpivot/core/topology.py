@@ -240,13 +240,15 @@ def build_graph(network: str) -> dict[str, Any]:
         dst_nid = by_ip.get((m.get("b_device_ip") or "").strip())
         if not src_nid or not dst_nid or src_nid == dst_nid:
             continue
+        link_type = (m.get("link_type") or "transit").strip().lower() or "transit"
+        default_label = "手工链路" if link_type == "manual" else "经传输链路"
         label = (m.get("label") or "").strip() or (m.get("circuit_no") or "").strip() \
-            or (m.get("transport_desc") or "").strip() or "经传输链路"
+            or (m.get("transport_desc") or "").strip() or default_label
         edges.append({
             "source": src_nid, "target": dst_nid,
             "sourcePort": (m.get("a_port") or "").strip(),
             "targetPort": (m.get("b_port") or "").strip(),
-            "mutual": True, "manual": True, "kind": "transit",
+            "mutual": True, "manual": True, "kind": link_type, "linkType": link_type,
             "manualId": m.get("id"),
             "circuitNo": (m.get("circuit_no") or "").strip(),
             "transportDesc": (m.get("transport_desc") or "").strip(),

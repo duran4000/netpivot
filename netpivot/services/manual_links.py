@@ -68,7 +68,10 @@ def create_link(network: str, payload: dict[str, Any], user: dict[str, Any] | No
             raise ValueError("该端口之间已登记过补充链路，请勿重复添加")
         if ka in (ra, rb) or kb in (ra, rb):
             raise ValueError("所选端口已被其他补充链路占用，一个端口只能登记一条补充链路")
-    label = str(payload.get("label") or "").strip() or "经传输链路"
+    link_type = str(payload.get("link_type") or "transit").strip().lower()
+    if link_type not in ("transit", "manual"):
+        raise ValueError("无效的链路类型")
+    label = str(payload.get("label") or "").strip() or ("手工链路" if link_type == "manual" else "经传输链路")
     circuit_no = str(payload.get("circuit_no") or "").strip()
     transport_desc = str(payload.get("transport_desc") or "").strip()
     bandwidth = str(payload.get("bandwidth") or "").strip()
@@ -76,10 +79,10 @@ def create_link(network: str, payload: dict[str, Any], user: dict[str, Any] | No
     operator = (user or {}).get("username", "") or ""
     lid = db.execute(
         """INSERT INTO manual_links(network_name, a_device_ip, a_port, b_device_ip, b_port,
-           circuit_no, transport_desc, label, bandwidth, remark, enabled, created_by)
-           VALUES (?,?,?,?,?,?,?,?,?,?,1,?)""",
+           circuit_no, transport_desc, label, link_type, bandwidth, remark, enabled, created_by)
+           VALUES (?,?,?,?,?,?,?,?,?,?,?,1,?)""",
         (network, a_ip, a_port, b_ip, b_port, circuit_no[:120], transport_desc[:200],
-         label[:120], bandwidth[:60], remark[:500], operator),
+         label[:120], link_type, bandwidth[:60], remark[:500], operator),
     )
     row = db.query_one("SELECT * FROM manual_links WHERE id = ?", (lid,)) or {}
     for r in list_links(network):

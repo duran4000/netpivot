@@ -1325,6 +1325,20 @@ class ManualLinkTests(unittest.TestCase):
                 # 删除后拓扑恢复
                 self.assertEqual(c.delete(f"/api/topology/{net}/manual-links/{lid}", headers=ah).status_code, 200)
                 self.assertEqual(c.get(f"/api/topology/{net}", headers=ah).json()["stats"]["manualEdges"], 0)
+                # 拖拽建立的手工链路（link_type=manual）应标记为手工并生成拓扑边
+                payload2 = {
+                    "a_device_ip": "10.91.0.1", "a_port": "GigabitEthernet0/0/1",
+                    "b_device_ip": "10.91.0.2", "b_port": "GigabitEthernet0/0/2",
+                    "link_type": "manual", "label": "手工链路", "remark": "拖拽创建",
+                }
+                r2 = c.post(f"/api/topology/{net}/manual-links", json=payload2, headers=ah)
+                self.assertEqual(r2.status_code, 200, r2.text)
+                self.assertEqual(r2.json()["link_type"], "manual")
+                topo2 = c.get(f"/api/topology/{net}", headers=ah).json()
+                me2 = next(e for e in topo2["edges"] if e.get("manual"))
+                self.assertEqual(me2["kind"], "manual")
+                self.assertEqual(me2["linkType"], "manual")
+                self.assertTrue(me2["manual"])
             finally:
                 for table in ("manual_links", "interface_table", "lldp_neighbors", "device_assets"):
                     db.execute(f"DELETE FROM {table} WHERE network_name = ?", (net,))

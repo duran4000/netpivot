@@ -25,6 +25,7 @@ export interface TopoEdge {
   parallelIndex?: number
   parallelCount?: number
   manual?: boolean
+  linkType?: string
   transportLabel?: string
   circuitNo?: string
   transportDesc?: string
@@ -156,6 +157,7 @@ export interface LinkSpec {
   aggregated: boolean
   parallelCount: number
   manual?: boolean
+  linkType?: string
   transportLabel?: string
   circuitNo?: string
   transportDesc?: string
@@ -532,6 +534,7 @@ export function buildTopologyModel(
       aggregated: Boolean(e.aggregated),
       parallelCount: Number(e.parallelCount) || 1,
       manual: Boolean(e.manual),
+      linkType: e.linkType || (e.manual ? 'transit' : ''),
       transportLabel: e.transportLabel || '',
       circuitNo: e.circuitNo || '',
       transportDesc: e.transportDesc || '',

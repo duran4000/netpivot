@@ -12,6 +12,34 @@
   background-size: 16px 16px;
 }
 
+/* 手工连线模式：端口可拖拽连到另一台设备的端口 */
+.np-x6-wrap.np-x6-connect-mode .np-port-slot {
+  cursor: crosshair;
+}
+.np-x6-wrap.np-x6-connect-mode .np-port-slot:hover {
+  box-shadow: 0 0 0 2px #0ea5e9;
+  border-radius: 4px;
+}
+.np-x6-wrap.np-x6-connect-mode .np-port-slot.is-connect-target {
+  box-shadow: 0 0 0 2px #16a34a;
+  background: rgba(22, 163, 74, 0.12);
+  border-radius: 4px;
+}
+.np-x6-dragline {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  pointer-events: none;
+  z-index: 50;
+}
+.np-x6-dragline line {
+  stroke: #0ea5e9;
+  stroke-width: 2.2;
+  stroke-dasharray: 6 4;
+  stroke-linecap: round;
+}
+
 .np-x6-canvas {
   position: absolute;
   inset: 0;

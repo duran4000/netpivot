@@ -1,6 +1,9 @@
 <template>
-  <div ref="wrapRef" class="np-x6-wrap">
+  <div ref="wrapRef" class="np-x6-wrap" :class="{ 'np-x6-connect-mode': connectMode }">
     <div ref="containerRef" class="np-x6-canvas"></div>
+    <svg v-if="dragLine.active" class="np-x6-dragline">
+      <line :x1="dragLine.x1" :y1="dragLine.y1" :x2="dragLine.x2" :y2="dragLine.y2" />
+    </svg>
     <div ref="minimapRef" class="np-x6-minimap"></div>
     <div class="np-x6-zoom">
       <button type="button" class="np-x6-ctl" title="放大" @click="zoomIn">+</button>
@@ -52,8 +55,9 @@ const props = withDefaults(
     positions?: PositionMap | null
     direction?: 'TB' | 'LR'
     search?: string
+    connectMode?: boolean
   }>(),
-  { wall: null, positions: null, direction: 'TB', search: '' },
+  { wall: null, positions: null, direction: 'TB', search: '', connectMode: false },
 )
 
 const emit = defineEmits<{
@@ -61,6 +65,10 @@ const emit = defineEmits<{
   (e: 'select-edge', link: LinkSpec | null): void
   (e: 'select-cleared'): void
   (e: 'ready'): void
+  (e: 'connect-request', payload: {
+    source: { id: string; ip: string; label: string; portKey: string; portName: string }
+    target: { id: string; ip: string; label: string; portKey: string; portName: string }
+  }): void
 }>()
 
 const wrapRef = ref<HTMLElement | null>(null)
@@ -68,6 +76,9 @@ const containerRef = ref<HTMLElement | null>(null)
 const minimapRef = ref<HTMLElement | null>(null)
 
 const tooltip = reactive({ visible: false, x: 0, y: 0, text: '' })
+const dragLine = reactive({ active: false, x1: 0, y1: 0, x2: 0, y2: 0 })
+let connectSource: { nodeId: string; portKey: string; el: HTMLElement } | null = null
+let connectHoverEl: HTMLElement | null = null
 
 const ROLE_TEXT: Record<string, string> = {
   core: '核心',
@@ -256,7 +267,9 @@ function buildPorts(spec: DeviceSpec) {
 }
 
 function buildEdgeAttrs(link: LinkSpec) {
-  const stroke = link.manual ? '#8b5cf6' : (link.mutual ? '#64748b' : '#d97706')
+  const stroke = link.manual
+    ? (link.linkType === 'manual' ? '#0ea5e9' : '#8b5cf6')
+    : (link.mutual ? '#64748b' : '#d97706')
   const line: Record<string, unknown> = {
     fill: 'none',
     stroke,
@@ -738,8 +751,8 @@ function edgeTipText(link: LinkSpec): string {
   const tp = link.targetPortName ? shortPort(link.targetPortName) : '端口未取到'
   const base = `${s?.label || link.source} [${sp}]  ⇄  ${t?.label || link.target} [${tp}]`
   if (!link.manual) return base
-  const extra = [link.transportLabel || '经传输链路', link.circuitNo, link.transportDesc].filter(Boolean).join(' · ')
-  return `${base}  | 补充链路：${extra}`
+  const extra = [link.transportLabel || (link.linkType === 'manual' ? '手工链路' : '经传输链路'), link.circuitNo, link.transportDesc].filter(Boolean).join(' · ')
+  return `${base}  | ${link.linkType === 'manual' ? '手工链路' : '补充链路'}：${extra}`
 }
 
 function viewClass(cell: Cell, name: string, on: boolean) {
@@ -1015,7 +1028,90 @@ function exportSVG(name = 'port-topology.svg') {
   graph.exportSVG(name, { preserveDimensions: true, copyStyles: true })
 }
 
+function clearConnectHover() {
+  if (connectHoverEl) connectHoverEl.classList.remove('is-connect-target')
+  connectHoverEl = null
+}
+
+function endConnectDrag() {
+  connectSource = null
+  dragLine.active = false
+  clearConnectHover()
+  window.removeEventListener('pointermove', onConnectMove)
+  window.removeEventListener('pointerup', onConnectUp)
+}
+
+function slotEndpointAt(clientX: number, clientY: number): { nodeId: string; portKey: string; el: HTMLElement } | null {
+  const target = document.elementFromPoint(clientX, clientY) as HTMLElement | null
+  const slot = target?.closest?.('.np-port-slot') as HTMLElement | null
+  const dev = slot?.closest('.np-device') as HTMLElement | null
+  const nodeId = dev?.dataset.nodeId || ''
+  const portKey = slot?.dataset.key || ''
+  if (!slot || !nodeId || !portKey) return null
+  return { nodeId, portKey, el: slot }
+}
+
+function onConnectMove(ev: PointerEvent) {
+  if (!connectSource || !wrapRef.value) return
+  const rect = wrapRef.value.getBoundingClientRect()
+  dragLine.x2 = ev.clientX - rect.left
+  dragLine.y2 = ev.clientY - rect.top
+  const ep = slotEndpointAt(ev.clientX, ev.clientY)
+  const valid = ep && ep.el !== connectSource.el && ep.nodeId !== connectSource.nodeId
+  clearConnectHover()
+  if (valid && ep) {
+    connectHoverEl = ep.el
+    ep.el.classList.add('is-connect-target')
+  }
+}
+
+function onConnectUp(ev: PointerEvent) {
+  if (!connectSource) return
+  const src = connectSource
+  const ep = slotEndpointAt(ev.clientX, ev.clientY)
+  endConnectDrag()
+  if (!ep || ep.el === src.el) return
+  if (ep.nodeId === src.nodeId) {
+    emit('connect-request', { source: { id: '', ip: '', label: '', portKey: '__same__', portName: '' }, target: { id: '', ip: '', label: '', portKey: '', portName: '' } })
+    return
+  }
+  const sSpec = deviceMap[src.nodeId]
+  const tSpec = deviceMap[ep.nodeId]
+  const sPort = sSpec?.portByKey[src.portKey]
+  const tPort = tSpec?.portByKey[ep.portKey]
+  if (!sSpec || !tSpec || !sPort || !tPort) return
+  emit('connect-request', {
+    source: { id: src.nodeId, ip: sSpec.ip, label: sSpec.label, portKey: src.portKey, portName: sPort.name },
+    target: { id: ep.nodeId, ip: tSpec.ip, label: tSpec.label, portKey: ep.portKey, portName: tPort.name },
+  })
+}
+
+function onConnectDown(ev: PointerEvent) {
+  if (!props.connectMode || !wrapRef.value) return
+  const target = ev.target as HTMLElement | null
+  const slot = target?.closest?.('.np-port-slot') as HTMLElement | null
+  if (!slot) return
+  const dev = slot.closest('.np-device') as HTMLElement | null
+  const nodeId = dev?.dataset.nodeId || ''
+  const portKey = slot.dataset.key || ''
+  if (!nodeId || !portKey) return
+  ev.preventDefault()
+  ev.stopPropagation()
+  if (typeof ev.stopImmediatePropagation === 'function') ev.stopImmediatePropagation()
+  const rect = wrapRef.value.getBoundingClientRect()
+  const sr = slot.getBoundingClientRect()
+  connectSource = { nodeId, portKey, el: slot }
+  dragLine.x1 = sr.left + sr.width / 2 - rect.left
+  dragLine.y1 = sr.top + sr.height / 2 - rect.top
+  dragLine.x2 = dragLine.x1
+  dragLine.y2 = dragLine.y1
+  dragLine.active = true
+  window.addEventListener('pointermove', onConnectMove)
+  window.addEventListener('pointerup', onConnectUp)
+}
+
 function disposeGraph() {
+  endConnectDrag()
   hideTip()
   hoveredEdgeId = ''
   routePlan = {}
@@ -1137,11 +1233,21 @@ watch(
 
 onMounted(() => {
   window.addEventListener('keydown', onKeydown)
+  wrapRef.value?.addEventListener('pointerdown', onConnectDown, true)
   initGraph()
 })
 
+watch(
+  () => props.connectMode,
+  (val) => {
+    if (!val) endConnectDrag()
+  },
+)
+
 onBeforeUnmount(() => {
   window.removeEventListener('keydown', onKeydown)
+  wrapRef.value?.removeEventListener('pointerdown', onConnectDown, true)
+  endConnectDrag()
   disposeGraph()
 })
 

@@ -99,6 +99,13 @@ const STYLE = [
       'line-dash-pattern': [8, 5], 'width': 2.6, 'color': '#6d28d9',
     },
   },
+  {
+    selector: 'edge.manual-link',
+    style: {
+      'line-color': '#0ea5e9', 'target-arrow-color': '#0ea5e9', 'line-style': 'dashed',
+      'line-dash-pattern': [4, 4], 'width': 2.6, 'color': '#0369a1',
+    },
+  },
   { selector: 'edge.aggregated', style: { 'width': 3 } },
   { selector: 'edge.unmanaged-edge', style: { 'line-style': 'dashed', 'line-color': '#cbd5e1' } },
   { selector: 'edge.hl', style: { 'line-color': '#16a34a', 'target-arrow-color': '#16a34a', 'width': 4, 'color': '#166534', 'label': 'data(label)' } },
@@ -121,7 +128,10 @@ function nodeLabel(n) {
 }
 
 function edgeLabel(e) {
-  if (e.manual) return `经传输 · ${e.transportLabel || e.circuitNo || '补充链路'}`
+  if (e.manual) {
+    const kind = e.linkType === 'manual' || e.kind === 'manual' ? '手工' : '经传输'
+    return `${kind} · ${e.transportLabel || e.circuitNo || '补充链路'}`
+  }
   const a = shortPort(e.sourcePort)
   const b = shortPort(e.targetPort)
   if (a && b) return `${a} -- ${b}`
@@ -177,7 +187,7 @@ function buildElements() {
     if (!ids.has(e.source) || !ids.has(e.target)) continue
     const classes = []
     if (e.mutual) classes.push('mutual')
-    if (e.manual) classes.push('transit')
+    if (e.manual) classes.push(e.linkType === 'manual' || e.kind === 'manual' ? 'manual-link' : 'transit')
     if (e.aggregated) classes.push('aggregated')
     if (!props.showEdgeLabels) classes.push('hide-label')
     const src = nodes.find((n) => n.id === e.source)

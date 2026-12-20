@@ -183,7 +183,9 @@
             </el-descriptions-item>
             <el-descriptions-item label="并行链路">{{ selectedEdge.parallelCount }}</el-descriptions-item>
             <el-descriptions-item v-if="selectedEdge.manual" label="链路类型">
-              <el-tag size="small" type="warning" effect="plain">补充链路</el-tag>
+              <el-tag size="small" :type="selectedEdge.linkType === 'manual' || selectedEdge.kind === 'manual' ? 'primary' : 'warning'" effect="plain">
+                {{ selectedEdge.linkType === 'manual' || selectedEdge.kind === 'manual' ? '手工链路' : '补充链路' }}
+              </el-tag>
               {{ selectedEdge.transportLabel }}
               <span v-if="selectedEdge.circuitNo" class="muted"> · 电路 {{ selectedEdge.circuitNo }}</span>
             </el-descriptions-item>

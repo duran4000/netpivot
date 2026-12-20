@@ -20,6 +20,12 @@
       </el-radio-group>
       <el-button size="small" @click="runAutoLayout">自动布局</el-button>
       <el-button v-if="canManage" size="small" type="warning" plain @click="manualDialog = true">补充链路</el-button>
+      <el-button v-if="canManage" size="small" :type="connectMode ? 'primary' : 'default'" plain @click="toggleConnectMode">
+        {{ connectMode ? '退出连线' : '手工连线' }}
+      </el-button>
+      <span v-if="connectMode" class="muted" style="font-size: 12px; color: #0ea5e9">
+        从一台设备的端口按住拖拽到另一台设备的端口即可建立手工链路
+      </span>
       <el-input v-model="search" placeholder="搜索设备名称 / IP" clearable style="width: 200px">
         <template #prefix><el-icon><Search /></el-icon></template>
       </el-input>
@@ -55,9 +61,11 @@
           :positions="effectivePositions"
           :direction="direction"
           :search="search"
+          :connect-mode="connectMode"
           @select-node="onSelectNode"
           @select-edge="onSelectEdge"
           @select-cleared="onSelectCleared"
+          @connect-request="onConnectRequest"
         />
         <div class="graph-legend">
           <span class="legend-item"><i class="dot up"></i>UP</span>
@@ -149,7 +157,10 @@
             <el-descriptions-item label="并行链路">{{ selectedEdge.parallelCount }}</el-descriptions-item>
             <template v-if="selectedEdge.manual">
               <el-descriptions-item label="链路类型">
-                <el-tag size="small" type="warning" effect="plain">补充链路</el-tag> {{ selectedEdge.transportLabel || '经传输链路' }}
+                <el-tag size="small" :type="selectedEdge.linkType === 'manual' ? 'primary' : 'warning'" effect="plain">
+                  {{ selectedEdge.linkType === 'manual' ? '手工链路' : '补充链路' }}
+                </el-tag>
+                {{ selectedEdge.transportLabel || (selectedEdge.linkType === 'manual' ? '手工链路' : '经传输链路') }}
               </el-descriptions-item>
               <el-descriptions-item v-if="selectedEdge.circuitNo" label="电路编号">{{ selectedEdge.circuitNo }}</el-descriptions-item>
               <el-descriptions-item v-if="selectedEdge.transportDesc" label="传输说明">{{ selectedEdge.transportDesc }}</el-descriptions-item>
@@ -192,17 +203,42 @@
     </div>
 
     <ManualLinksDialog v-model="manualDialog" :network="network" @changed="onManualLinksChanged" />
+
+    <el-dialog v-model="connectDialog.visible" title="建立手工链路" width="560px">
+      <el-alert type="info" :closable="false" show-icon style="margin-bottom: 12px"
+        title="已在拓扑图上拖拽选出两端端口，确认后将保存为“手工链路”并显示在拓扑图中。" />
+      <el-descriptions :column="1" border size="small" style="margin-bottom: 12px">
+        <el-descriptions-item label="A 端">
+          {{ connectDialog.a.label }}（{{ connectDialog.a.ip }}）端口 <span class="mono">{{ connectDialog.a.portName }}</span>
+        </el-descriptions-item>
+        <el-descriptions-item label="B 端">
+          {{ connectDialog.b.label }}（{{ connectDialog.b.ip }}）端口 <span class="mono">{{ connectDialog.b.portName }}</span>
+        </el-descriptions-item>
+      </el-descriptions>
+      <el-form label-width="78px" size="small">
+        <el-form-item label="链路标签">
+          <el-input v-model="connectDialog.label" placeholder="手工链路" maxlength="120" />
+        </el-form-item>
+        <el-form-item label="备注">
+          <el-input v-model="connectDialog.remark" type="textarea" :rows="2" maxlength="500" placeholder="可选：说明该手工链路用途" />
+        </el-form-item>
+      </el-form>
+      <template #footer>
+        <el-button @click="connectDialog.visible = false">取消</el-button>
+        <el-button type="primary" :loading="connectDialog.saving" @click="submitConnect">保存手工链路</el-button>
+      </template>
+    </el-dialog>
   </div>
 </template>
 
 <script setup lang="ts">
-import { computed, nextTick, onMounted, ref, watch } from 'vue'
+import { computed, nextTick, onMounted, reactive, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { Refresh, Search, Download, ArrowDown } from '@element-plus/icons-vue'
 import PortTopologyX6 from '../components/PortTopologyX6.vue'
 import ManualLinksDialog from '../components/ManualLinksDialog.vue'
-import { get, put, del, qs, shortPort, ROLE_COLORS, ROLE_LABELS } from '../api'
+import { get, post, put, del, qs, shortPort, ROLE_COLORS, ROLE_LABELS } from '../api'
 import { appState, refreshOverview, setCurrentNetwork } from '../store'
 import type { DeviceSpec, LinkSpec, PositionMap, TopoEdge, TopoGraph, WallData } from '../x6/portTopology'
 
@@ -221,6 +257,12 @@ const selectedNode = ref<DeviceSpec | null>(null)
 const selectedEdge = ref<LinkSpec | null>(null)
 const canvasRef = ref<InstanceType<typeof PortTopologyX6> | null>(null)
 const manualDialog = ref(false)
+const connectMode = ref(false)
+const connectDialog = reactive({
+  visible: false, saving: false, label: '手工链路', remark: '',
+  a: { id: '', ip: '', label: '', portKey: '', portName: '' },
+  b: { id: '', ip: '', label: '', portKey: '', portName: '' },
+})
 
 const savedPositions = ref<PositionMap>({})
 const savedMeta = ref<{ updated_at?: string; updated_by?: string }>({})
@@ -378,7 +420,51 @@ function onManualLinksChanged() {
   loadData()
 }
 
+function toggleConnectMode() {
+  connectMode.value = !connectMode.value
+  if (connectMode.value) {
+    ElMessage.info('手工连线：从一台设备的端口按住拖拽到另一台设备的端口')
+  }
+}
+
+function onConnectRequest(payload: any) {
+  if (payload?.source?.portKey === '__same__') {
+    ElMessage.warning('暂不支持同一台设备的端口之间手工连线')
+    return
+  }
+  connectDialog.a = { ...payload.source }
+  connectDialog.b = { ...payload.target }
+  connectDialog.label = '手工链路'
+  connectDialog.remark = ''
+  connectDialog.visible = true
+}
+
+async function submitConnect() {
+  if (!network.value) return
+  connectDialog.saving = true
+  try {
+    await post(`/api/topology/${encodeURIComponent(network.value)}/manual-links`, {
+      a_device_ip: connectDialog.a.ip,
+      a_port: connectDialog.a.portName,
+      b_device_ip: connectDialog.b.ip,
+      b_port: connectDialog.b.portName,
+      label: connectDialog.label || '手工链路',
+      remark: connectDialog.remark,
+      link_type: 'manual',
+    })
+    ElMessage.success('手工链路已建立')
+    connectDialog.visible = false
+    connectMode.value = false
+    await loadData()
+  } catch (e: any) {
+    ElMessage.error(e?.message || String(e))
+  } finally {
+    connectDialog.saving = false
+  }
+}
+
 function onNetworkChange(val: string) {
+  connectMode.value = false
   setCurrentNetwork(val)
   if (val) router.replace({ path: '/topology-ports', query: { network: val } })
   loadData()
