@@ -33,7 +33,15 @@ _IFACE_PREFIX_RULES: list[tuple[str, str]] = [
     ("loopback", "lo"),
     ("inloopback", "inlo"),
     ("null", "null"),
-    # 通用简写前缀：Cisco / TP-Link 的 Gi -> GE、Te -> XGE（长名前缀已在上方优先匹配）
+    # 常见厂商简写（长名前缀已在上方优先匹配；带下划线的中兴写法需连同下划线一起替换）
+    ("twe", "25ge"),
+    ("hu", "hge"),
+    ("fo", "fge"),
+    ("fa", "fe"),
+    ("vl", "vlan"),
+    ("xgei_", "xge"),
+    ("gei_", "ge"),
+    ("fei_", "fe"),
     ("gi", "ge"),
     ("te", "xge"),
 ]
@@ -88,6 +96,54 @@ def normalize_interface(name: str) -> str:
         if s.startswith(prefix):
             return repl + s[len(prefix):]
     return s
+
+
+_IFACE_SLOT_RE = re.compile(r"(\d+(?:/\d+)+)$")
+
+
+def interface_slot(name: str) -> str:
+    """提取端口名尾部的槽位/端口数字串（Gi1/0/28、GE1/0/28、1/0/28 都得到 1/0/28）。"""
+    s = re.sub(r"\s+", "", name or "")
+    m = _IFACE_SLOT_RE.search(s)
+    return m.group(1) if m else ""
+
+
+def build_interface_index(names) -> dict[str, dict[str, str]]:
+    """按设备自身接口清单建立索引：by_canon（归一化名 -> 名称）、by_slot（槽位号 -> 名称，槽位冲突时不收录）。"""
+    by_canon: dict[str, str] = {}
+    slot_canons: dict[str, set[str]] = {}
+    for raw in names or []:
+        name = (raw or "").strip()
+        if not name:
+            continue
+        canon = normalize_interface(name)
+        if canon and canon not in by_canon:
+            by_canon[canon] = name
+        slot = interface_slot(name)
+        if slot and canon:
+            slot_canons.setdefault(slot, set()).add(canon)
+    by_slot = {
+        slot: by_canon[next(iter(canons))]
+        for slot, canons in slot_canons.items()
+        if len(canons) == 1
+    }
+    return {"by_canon": by_canon, "by_slot": by_slot}
+
+
+def align_interface_name(name: str, index: dict[str, dict[str, str]] | None) -> str:
+    """把 LLDP 上报的端口名对齐到设备接口清单中的名称（先按归一化名，再按槽位号）；无法对齐时原样返回。"""
+    raw = (name or "").strip()
+    if not raw or not index:
+        return raw
+    hit = (index.get("by_canon") or {}).get(normalize_interface(raw))
+    if hit:
+        return hit
+    slot = interface_slot(raw)
+    if slot:
+        hit = (index.get("by_slot") or {}).get(slot)
+        if hit:
+            return hit
+    return raw
 
 
 def display_port(name: str) -> str:

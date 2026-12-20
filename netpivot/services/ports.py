@@ -5,7 +5,8 @@ import re
 from typing import Any
 
 from .. import db
-from ..core.normalizer import format_mac, normalize_interface, normalize_mac
+from ..core.normalizer import (align_interface_name, build_interface_index, format_mac,
+                                normalize_interface, normalize_mac)
 
 _UP_STATES = {"up", "connected"}
 _DOWN_STATES = {"down", "disabled", "administratively down", "notconnect", "err-disabled", "sfpabsent", "offline"}
@@ -78,6 +79,11 @@ def _collect_network(network: str) -> dict[str, Any]:
     ipam_rows = db.query("SELECT * FROM ip_addresses" + w, wp)
 
     ipam_map = {(r["network_name"], r["ip_address"]): r for r in ipam_rows}
+    # 设备自身接口清单索引：把 LLDP / MAC / STP 中上报的端口写法对齐到真实接口名
+    iface_names: dict[tuple[str, str], list[str]] = {}
+    for r in ifaces:
+        iface_names.setdefault((r.get("network_name", ""), r["device_ip"]), []).append(r.get("name") or "")
+    iface_index = {k: build_interface_index(v) for k, v in iface_names.items()}
     arp_by_mac: dict[tuple[str, str], list[str]] = {}
     for r in arp:
         mac = normalize_mac(r.get("mac_address") or "")
@@ -89,7 +95,9 @@ def _collect_network(network: str) -> dict[str, Any]:
 
     lldp_map: dict[tuple[str, str, str], dict[str, Any]] = {}
     for r in lldp:
-        key = (r.get("network_name", ""), r["device_ip"], normalize_interface(r.get("local_interface") or ""))
+        net = r.get("network_name", "")
+        local = align_interface_name(r.get("local_interface") or "", iface_index.get((net, r["device_ip"])))
+        key = (net, r["device_ip"], normalize_interface(local))
         lldp_map[key] = {
             "device": r.get("remote_device_name") or r.get("remote_ip") or "-",
             "ip": r.get("remote_ip") or "",
@@ -99,7 +107,9 @@ def _collect_network(network: str) -> dict[str, Any]:
 
     stp_map: dict[tuple[str, str, str], dict[str, Any]] = {}
     for r in stp:
-        key = (r.get("network_name", ""), r["device_ip"], normalize_interface(r.get("interface") or ""))
+        net = r.get("network_name", "")
+        iface = align_interface_name(r.get("interface") or "", iface_index.get((net, r["device_ip"])))
+        key = (net, r["device_ip"], normalize_interface(iface))
         state = (r.get("state") or "").strip()
         prev = stp_map.get(key)
         if prev is None or (state.lower() in _BLOCK_STATES and prev.get("state", "").lower() not in _BLOCK_STATES):
@@ -110,7 +120,9 @@ def _collect_network(network: str) -> dict[str, Any]:
         mac = normalize_mac(r.get("mac_address") or "")
         if not mac:
             continue
-        key = (r.get("network_name", ""), r["device_ip"], normalize_interface(r.get("interface") or ""))
+        net = r.get("network_name", "")
+        iface = align_interface_name(r.get("interface") or "", iface_index.get((net, r["device_ip"])))
+        key = (net, r["device_ip"], normalize_interface(iface))
         macs_by_port.setdefault(key, set()).add(mac)
 
     iface_by_device: dict[tuple[str, str], list[dict[str, Any]]] = {}

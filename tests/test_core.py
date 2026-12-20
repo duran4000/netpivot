@@ -15,7 +15,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from netpivot import db  # noqa: E402
 from netpivot.core import parser, sync, topology, analysis  # noqa: E402
 from netpivot.core import vendor as V  # noqa: E402
-from netpivot.core.normalizer import normalize_interface, normalize_mac, display_port, look_like_interface  # noqa: E402
+from netpivot.core.normalizer import (normalize_interface, normalize_mac, display_port, look_like_interface,  # noqa: E402
+                                       build_interface_index, align_interface_name)
 
 
 HUAWEI_SAMPLE = """[SW-CORE]display version
@@ -143,6 +144,27 @@ class NormalizerTests(unittest.TestCase):
         self.assertEqual(normalize_interface("Gi1/0/28"), "ge1/0/28")
         self.assertEqual(normalize_interface("GE1/0/28"), "ge1/0/28")
         self.assertEqual(normalize_interface("Te1/0/1"), "xge1/0/1")
+        self.assertEqual(normalize_interface("Fa0/1"), "fe0/1")
+        self.assertEqual(normalize_interface("Hu1/0/1"), "hge1/0/1")
+        self.assertEqual(normalize_interface("Twe1/0/1"), "25ge1/0/1")
+        self.assertEqual(normalize_interface("Fo1/0/1"), "fge1/0/1")
+        self.assertEqual(normalize_interface("Vl10"), "vlan10")
+        self.assertEqual(normalize_interface("gei_1/1"), "ge1/1")
+        self.assertEqual(normalize_interface("xgei_1/1"), "xge1/1")
+
+    def test_align_interface_name(self):
+        """LLDP 端口写法应对齐到设备自身接口清单中的名称（与厂商无关）。"""
+        index = build_interface_index(["Gi1/0/28", "Te1/0/25", "Vlanif10", "GigabitEthernet0/0/1"])
+        self.assertEqual(align_interface_name("1/0/28", index), "Gi1/0/28")
+        self.assertEqual(align_interface_name("GE1/0/28", index), "Gi1/0/28")
+        self.assertEqual(align_interface_name("gi1/0/28", index), "Gi1/0/28")
+        self.assertEqual(align_interface_name("1/0/25", index), "Te1/0/25")
+        self.assertEqual(align_interface_name("GigabitEthernet0/0/1", index), "GigabitEthernet0/0/1")
+        self.assertEqual(align_interface_name("9/0/9", index), "9/0/9")
+        self.assertEqual(align_interface_name("Gi1/0/28", None), "Gi1/0/28")
+        # 同一槽位存在多个不同接口时不按槽位对齐，避免误合并
+        ambiguous = build_interface_index(["Gi1/0/1", "Te1/0/1"])
+        self.assertEqual(align_interface_name("1/0/1", ambiguous), "1/0/1")
         self.assertTrue(look_like_interface("10GE2/0/2"))
         self.assertTrue(look_like_interface("100GE1/0/1"))
         self.assertFalse(look_like_interface("S/6"))
@@ -1533,6 +1555,68 @@ class CollectSelectionTests(unittest.TestCase):
         ])
         for cmd in sent:
             self.assertEqual(data.count(cmd), 1, f"{cmd} 应只采集一次")
+
+
+class InterfaceAlignmentTests(unittest.TestCase):
+    """端口名对齐应与厂商无关：拓扑链路合并与端口面板邻居挂载都用设备自身接口清单校正。"""
+
+    def test_topology_aligns_ports_with_device_interfaces(self):
+        net = "T_ALIGN"
+        try:
+            with db.session() as conn:
+                for table in ("device_assets", "lldp_neighbors", "interface_table"):
+                    conn.execute(f"DELETE FROM {table} WHERE network_name = ?", (net,))
+                conn.execute("""INSERT INTO device_assets(network_name, device_ip, hostname, vendor, model)
+                                VALUES (?,'10.9.2.1','SW-A','Huawei','S5335')""", (net,))
+                conn.execute("""INSERT INTO device_assets(network_name, device_ip, hostname, vendor, model)
+                                VALUES (?,'10.9.2.2','SW-B','TP-Link','TL-SG3428')""", (net,))
+                conn.execute("""INSERT INTO interface_table(network_name, device_ip, name, phy_status, proto_status)
+                                VALUES (?,'10.9.2.1','XGigabitEthernet0/0/1','up','up')""", (net,))
+                conn.execute("""INSERT INTO interface_table(network_name, device_ip, name, phy_status, proto_status)
+                                VALUES (?,'10.9.2.2','Gi1/0/28','up','up')""", (net,))
+                # A 侧上报对端为 GE1/0/28，B 侧 LLDP 本端只有裸槽位 1/0/28
+                conn.execute("""INSERT INTO lldp_neighbors(network_name, device_ip, local_interface,
+                                remote_device_name, remote_interface, remote_ip)
+                                VALUES (?,'10.9.2.1','XGigabitEthernet0/0/1','SW-B','GE1/0/28','10.9.2.2')""", (net,))
+                conn.execute("""INSERT INTO lldp_neighbors(network_name, device_ip, local_interface,
+                                remote_device_name, remote_interface, remote_ip)
+                                VALUES (?,'10.9.2.2','1/0/28','SW-A','XGigabitEthernet0/0/1','10.9.2.1')""", (net,))
+            g = topology.build_graph(net)
+            self.assertEqual(g["stats"]["edges"], 1)
+            e = g["edges"][0]
+            self.assertTrue(e["mutual"])
+            self.assertEqual(
+                {normalize_interface(e["sourcePort"]), normalize_interface(e["targetPort"])},
+                {"xge0/0/1", "ge1/0/28"},
+            )
+        finally:
+            with db.session() as conn:
+                for table in ("device_assets", "lldp_neighbors", "interface_table"):
+                    conn.execute(f"DELETE FROM {table} WHERE network_name = ?", (net,))
+
+    def test_ports_panel_attaches_neighbor_by_aligned_port(self):
+        from netpivot.services import ports as ports_svc
+
+        net = "T_PORTS_ALIGN"
+        try:
+            with db.session() as conn:
+                for table in ("device_assets", "lldp_neighbors", "interface_table"):
+                    conn.execute(f"DELETE FROM {table} WHERE network_name = ?", (net,))
+                conn.execute("""INSERT INTO device_assets(network_name, device_ip, hostname, vendor, model)
+                                VALUES (?,'10.9.3.1','TL-SW','TP-Link','TL-SG3428')""", (net,))
+                conn.execute("""INSERT INTO interface_table(network_name, device_ip, name, phy_status, proto_status)
+                                VALUES (?,'10.9.3.1','Gi1/0/28','up','up')""", (net,))
+                conn.execute("""INSERT INTO lldp_neighbors(network_name, device_ip, local_interface,
+                                remote_device_name, remote_interface, remote_ip)
+                                VALUES (?,'10.9.3.1','1/0/28','XG-1L-S5335','XGigabitEthernet0/0/1','10.9.3.2')""", (net,))
+            data = ports_svc.panel(net, "10.9.3.1")
+            port = [p for p in data["ports"] if p["name"] == "Gi1/0/28"][0]
+            self.assertIsNotNone(port["neighbor"])
+            self.assertEqual(port["neighbor"]["device"], "XG-1L-S5335")
+        finally:
+            with db.session() as conn:
+                for table in ("device_assets", "lldp_neighbors", "interface_table"):
+                    conn.execute(f"DELETE FROM {table} WHERE network_name = ?", (net,))
 
 
 class ManualLinkTests(unittest.TestCase):

@@ -11,7 +11,8 @@ import httpx
 
 from .. import config, db
 from . import vendor as V
-from .normalizer import display_port, normalize_device_name, normalize_interface
+from .normalizer import (align_interface_name, build_interface_index, display_port,
+                          normalize_device_name, normalize_interface)
 
 ROLE_COLORS: dict[str, str] = {
     "core": "#ff6b6b",
@@ -76,6 +77,12 @@ def build_graph(network: str) -> dict[str, Any]:
     assets = db.query("SELECT * FROM device_assets WHERE network_name = ?", (network,))
     lldp_rows = db.query("SELECT * FROM lldp_neighbors WHERE network_name = ?", (network,))
     configured = load_configured_roles(network)
+
+    # 设备自身接口清单索引：用于把 LLDP 上报的端口写法（缩写/裸槽位号）对齐到设备真实接口名
+    iface_names: dict[str, list[str]] = defaultdict(list)
+    for r in db.query("SELECT device_ip, name FROM interface_table WHERE network_name = ?", (network,)):
+        iface_names[r["device_ip"]].append(r["name"])
+    iface_index = {ip: build_interface_index(names) for ip, names in iface_names.items()}
 
     nodes: dict[str, dict[str, Any]] = {}
     # 对端名称 -> 节点 id 映射（归一化），以及 IP -> 节点 id
@@ -175,10 +182,11 @@ def build_graph(network: str) -> dict[str, Any]:
                                       model_hint=r.get("remote_model_hint", ""))
         if src_nid == dst_nid:
             continue  # 堆叠/自环不计入拓扑边
+        dst_ip = (nodes.get(dst_nid) or {}).get("ip") or ""
         directed.append({
             "src": src_nid, "dst": dst_nid,
-            "src_port": r.get("local_interface") or "",
-            "dst_port": r.get("remote_interface") or "",
+            "src_port": align_interface_name(r.get("local_interface") or "", iface_index.get(src_ip)),
+            "dst_port": align_interface_name(r.get("remote_interface") or "", iface_index.get(dst_ip)),
         })
 
     # 3) 合并同一链路的重复记录（LLDP 简表与详表端口缩写不同，如 XGE0/0/1 与 XGigabitEthernet0/0/1）
@@ -246,8 +254,8 @@ def build_graph(network: str) -> dict[str, Any]:
             or (m.get("transport_desc") or "").strip() or default_label
         edges.append({
             "source": src_nid, "target": dst_nid,
-            "sourcePort": (m.get("a_port") or "").strip(),
-            "targetPort": (m.get("b_port") or "").strip(),
+            "sourcePort": align_interface_name(m.get("a_port") or "", iface_index.get((m.get("a_device_ip") or "").strip())),
+            "targetPort": align_interface_name(m.get("b_port") or "", iface_index.get((m.get("b_device_ip") or "").strip())),
             "mutual": True, "manual": True, "kind": link_type, "linkType": link_type,
             "manualId": m.get("id"),
             "circuitNo": (m.get("circuit_no") or "").strip(),
