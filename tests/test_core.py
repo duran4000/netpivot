@@ -178,6 +178,14 @@ class NormalizerTests(unittest.TestCase):
         self.assertEqual(display_port("GigabitEthernet0/0/1"), "GE0/0/1")
         self.assertEqual(display_port("Ten-GigabitEthernet1/0/1"), "XGE1/0/1")
         self.assertEqual(display_port("HundredGigE1/0/1"), "HGE1/0/1")
+        # 简写统一为标准缩写：Gi -> GE、Te -> XGE 等
+        self.assertEqual(display_port("Gi1/0/28"), "GE1/0/28")
+        self.assertEqual(display_port("GE1/0/28"), "GE1/0/28")
+        self.assertEqual(display_port("Te1/0/25"), "XGE1/0/25")
+        self.assertEqual(display_port("Fa0/1"), "FE0/1")
+        self.assertEqual(display_port("Hu1/0/1"), "HGE1/0/1")
+        self.assertEqual(display_port("Twe1/0/1"), "25GE1/0/1")
+        self.assertEqual(display_port("gei_1/1"), "GE1/1")
 
 
 class ParserTests(unittest.TestCase):

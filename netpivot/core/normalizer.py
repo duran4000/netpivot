@@ -76,6 +76,17 @@ _DISPLAY_ABBREV: list[tuple[str, str]] = [
     ("100GE", "HGE"),
     ("40GE", "FGE"),
     ("10GE", "XGE"),
+    # 厂商简写统一为标准缩写展示（长名前缀已按长度优先匹配）
+    ("Twe", "25GE"),
+    ("Hu", "HGE"),
+    ("Fo", "FGE"),
+    ("Fa", "FE"),
+    ("Vl", "Vlan"),
+    ("xgei_", "XGE"),
+    ("gei_", "GE"),
+    ("fei_", "FE"),
+    ("Gi", "GE"),
+    ("Te", "XGE"),
 ]
 _DISPLAY_ABBREV_SORTED = sorted(_DISPLAY_ABBREV, key=lambda x: len(x[0]), reverse=True)
 
