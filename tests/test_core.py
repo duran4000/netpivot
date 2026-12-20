@@ -1413,6 +1413,57 @@ class CollectSelectionTests(unittest.TestCase):
         self.assertNotIn("Press any key", out)
         self.assertNotIn("TL-SW#", out)
 
+    def test_tplink_commands_deduplicated(self):
+        """同一厂商命令被多个抽象命令映射时只采集一次（TP-Link LLDP/接口命令去重）。"""
+        import tempfile
+        from unittest import mock
+        from netpivot.services import collector as col
+
+        class FakeConn:
+            protocol = "telnet"
+            device_type = "tplink_jetstream_telnet"
+            base_prompt = "TL-SW"
+
+            def __init__(self):
+                self.commands = []
+                self.queue = []
+
+            def find_prompt(self, strip_prompt=False):
+                return "TL-SW#"
+
+            def send_command_timing(self, cmd, read_timeout=10):
+                return ""
+
+            def write_channel(self, text):
+                cmd = (text or "").strip()
+                if cmd:
+                    self.commands.append(cmd)
+                    self.queue.append(f"{cmd}\r\nsome output\r\nTL-SW#")
+
+            def read_channel(self):
+                return self.queue.pop(0) if self.queue else ""
+
+            def disconnect(self):
+                pass
+
+        fake = FakeConn()
+        dev = {"ip": "10.92.0.9", "vendor": "tplink", "protocol": "telnet",
+               "username": "admin", "password": "pw", "secret": ""}
+        with tempfile.TemporaryDirectory() as tmp, \
+                mock.patch("netmiko.ConnectHandler", return_value=fake):
+            ok, ip, msg = col._collect_one(dev, Path(tmp), V.COMMAND_PROFILES["full_snapshot"]["commands"], False,
+                                           lambda lvl, text: None)
+            self.assertTrue(ok, msg)
+            data = (Path(tmp) / "10.92.0.9.txt").read_text(encoding="utf-8")
+        sent = [c for c in fake.commands if c != "terminal length 0"]
+        self.assertEqual(sent, [
+            "show system-info", "show running-config", "show lldp neighbor-information interface",
+            "show mac address-table", "show ip arp", "show ip route",
+            "show interface status", "show interface configuration",
+        ])
+        for cmd in sent:
+            self.assertEqual(data.count(cmd), 1, f"{cmd} 应只采集一次")
+
 
 class ManualLinkTests(unittest.TestCase):
     def test_manual_link_crud_candidates_and_topology(self):

@@ -335,7 +335,14 @@ def _collect_one(dev: dict[str, Any], out_dir: Path, abstract_commands: list[str
             except Exception as exc:  # noqa: BLE001
                 notes.append(f"检查 LLDP 失败: {exc}")
 
-        cmd_list = [vendor_cmds.get(k) for k in abstract_commands if vendor_cmds.get(k)]
+        # 不同抽象命令可能映射到同一条厂商命令（如 TP-Link 的 LLDP 简表/详表、接口描述/详情），去重避免重复执行
+        cmd_list: list[str] = []
+        seen_cmds: set[str] = set()
+        for key in abstract_commands:
+            cmd = vendor_cmds.get(key)
+            if cmd and cmd not in seen_cmds:
+                seen_cmds.add(cmd)
+                cmd_list.append(cmd)
         total_cmds = max(1, len(cmd_list))
         manual_paging = vendor_key == "tplink"
         for idx, cmd in enumerate(cmd_list):
