@@ -33,6 +33,9 @@ _IFACE_PREFIX_RULES: list[tuple[str, str]] = [
     ("loopback", "lo"),
     ("inloopback", "inlo"),
     ("null", "null"),
+    # 通用简写前缀：Cisco / TP-Link 的 Gi -> GE、Te -> XGE（长名前缀已在上方优先匹配）
+    ("gi", "ge"),
+    ("te", "xge"),
 ]
 # 兼容带数字前缀的简写：10GE -> xge, 100GE -> hge, 40GE -> fge, 25GE -> 25ge
 _IFACE_NUM_RULES: list[tuple[str, str]] = [

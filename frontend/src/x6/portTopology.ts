@@ -205,6 +205,8 @@ const IFACE_PREFIX_RULES: Array<[string, string]> = [
   ['loopback', 'lo'],
   ['inloopback', 'inlo'],
   ['null', 'null'],
+  ['gi', 'ge'],
+  ['te', 'xge'],
 ]
 
 const IFACE_NUM_RULES: Array<[string, string]> = [

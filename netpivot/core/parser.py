@@ -1067,6 +1067,21 @@ def parse_tplink(sections: dict[str, str], file_text: str) -> dict:
             asset[field] = m.group(1).strip()
     if not asset["hostname"]:
         asset["hostname"] = "Unknown"
+    interfaces: list[dict] = []
+    for line in sections.get("get_interface_brief", "").split("\n"):
+        m = re.match(r"^(\S+)\s+(LinkUp|LinkDown)\s+(\S+)\s+(\S+)\s+(\S+)", line.strip())
+        if m:
+            interfaces.append({
+                "name": m.group(1), "phy_status": "up" if m.group(2) == "LinkUp" else "down",
+                "proto_status": "up" if m.group(2) == "LinkUp" else "down",
+                "speed": m.group(3), "duplex": m.group(4), "description": "", "mode": "", "vlan": "",
+            })
+    # 接口表中的端口名形如 Gi1/0/28，而 LLDP 本端接口只给出槽位/端口（1/0/28），统一映射为接口表名称
+    slot_to_iface: dict[str, str] = {}
+    for it in interfaces:
+        mm = re.search(r"(\d+(?:/\d+)+)$", it["name"])
+        if mm:
+            slot_to_iface.setdefault(mm.group(1), it["name"])
     lldp: list[dict] = []
     text = sections.get("get_lldp_detail", "")
     cur_if = ""
@@ -1096,6 +1111,8 @@ def parse_tplink(sections: dict[str, str], file_text: str) -> dict:
         name = nb.get("system name") or nb.get("system description") or ""
         if not name:
             continue
+        if re.fullmatch(r"\d+(?:/\d+)+", local_if):
+            local_if = slot_to_iface.get(local_if) or f"GE{local_if}"
         lldp.append({
             "local_interface": local_if, "remote_device_name": name,
             "remote_interface": nb.get("port id") or nb.get("port description") or "",
@@ -1108,15 +1125,6 @@ def parse_tplink(sections: dict[str, str], file_text: str) -> dict:
         if m and normalize_mac(m.group(1)) != "0" * 12:
             macs.append({"mac_address": m.group(1), "vlan": m.group(2), "interface": m.group(3),
                          "type": m.group(4), "status": m.group(5)})
-    interfaces: list[dict] = []
-    for line in sections.get("get_interface_brief", "").split("\n"):
-        m = re.match(r"^(\S+)\s+(LinkUp|LinkDown)\s+(\S+)\s+(\S+)\s+(\S+)", line.strip())
-        if m:
-            interfaces.append({
-                "name": m.group(1), "phy_status": "up" if m.group(2) == "LinkUp" else "down",
-                "proto_status": "up" if m.group(2) == "LinkUp" else "down",
-                "speed": m.group(3), "duplex": m.group(4), "description": "", "mode": "", "vlan": "",
-            })
     return {"asset": asset, "lldp": lldp, "arp": [], "mac": macs, "route": [],
             "interfaces": interfaces, "stp": [], "issues": []}
 

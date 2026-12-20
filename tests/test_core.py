@@ -139,6 +139,10 @@ class NormalizerTests(unittest.TestCase):
         self.assertEqual(normalize_interface("Dia0"), "dialer0")
         self.assertEqual(normalize_interface("Dialer0"), "dialer0")
         self.assertEqual(normalize_interface("Tun135"), "tunnel135")
+        # 通用简写：Gi -> GE、Te -> XGE（TP-Link 接口表与华为 LLDP 对端接口名对齐）
+        self.assertEqual(normalize_interface("Gi1/0/28"), "ge1/0/28")
+        self.assertEqual(normalize_interface("GE1/0/28"), "ge1/0/28")
+        self.assertEqual(normalize_interface("Te1/0/1"), "xge1/0/1")
         self.assertTrue(look_like_interface("10GE2/0/2"))
         self.assertTrue(look_like_interface("100GE1/0/1"))
         self.assertFalse(look_like_interface("S/6"))
@@ -194,6 +198,41 @@ class ParserTests(unittest.TestCase):
         self.assertEqual(ifaces["GigabitEthernet0/0/2"]["description"], "to-host")
         self.assertEqual(len(r["stp"]), 2)
         self.assertEqual(r["stp"][1]["state"], "DISCARDING")
+
+    def test_parse_tplink_lldp_slot_port_mapping(self):
+        """TP-Link LLDP 本端接口 '1/0/28' 应映射为接口表中的 Gi1/0/28，避免拓扑把同一端口认成两个。"""
+        sample = """TL-SW#show system-info
+ Device Name          - TL-SW
+ Device Module        - TL-SG3428
+ Software Version     - 1.1.1
+ Running Time         - 10 day
+TL-SW#show lldp neighbor-information interface
+LLDP Neighbor Information:
+
+1/0/28:
+
+Neighbor index 1:
+        Chassis type:                           MAC address
+        Chassis ID:                             A8:2B:CD:02:98:40
+        Port ID type:                           Interface name
+        Port ID:                                XGigabitEthernet0/0/1
+        System name:                            XG-1L-S5335
+        Management address type:                ipv4
+        Management address:                     192.168.1.253
+TL-SW#show interface status
+Port        Status      Speed     Duplex    FlowCtrl    Active-Medium
+ ----        ------      -----     ------    --------    -------------
+ Gi1/0/28    LinkUp      1000M     Full      Disable     Copper
+TL-SW#
+"""
+        r = parser.parse_snapshot_text(sample, "172.31.9.11", "T", "tplink")
+        self.assertEqual(len(r["lldp"]), 1)
+        self.assertEqual(r["lldp"][0]["local_interface"], "Gi1/0/28")
+        self.assertEqual(r["lldp"][0]["remote_device_name"], "XG-1L-S5335")
+        # 没有接口表时回退为 GE 前缀
+        only_lldp = sample.split("TL-SW#show interface status")[0]
+        r2 = parser.parse_snapshot_text(only_lldp, "172.31.9.12", "T", "tplink")
+        self.assertEqual(r2["lldp"][0]["local_interface"], "GE1/0/28")
 
     def test_parse_arp_numeric_ge_interface(self):
         rows = parser.parse_arp_huawei("10.29.219.207   2cf0-5d46-540b        S/6             10GE2/0/2\n")
@@ -325,6 +364,37 @@ class TopologyAndAnalysisTests(unittest.TestCase):
             self.assertTrue(e["mutual"])
             self.assertEqual(e["sourcePort"], "XGigabitEthernet0/0/2")
             self.assertEqual(e["targetPort"], "GigabitEthernet0/0/4")
+        finally:
+            with db.session() as conn:
+                for table in ("device_assets", "lldp_neighbors"):
+                    conn.execute(f"DELETE FROM {table} WHERE network_name = ?", (net,))
+
+    def test_build_graph_dedups_tplink_slot_ports(self):
+        """华为侧 GE1/0/28 与 TP-Link 侧 Gi1/0/28 应合并为同一条双向链路。"""
+        net = "T_TPLINK_DUP"
+        try:
+            with db.session() as conn:
+                for table in ("device_assets", "lldp_neighbors"):
+                    conn.execute(f"DELETE FROM {table} WHERE network_name = ?", (net,))
+                conn.execute("""INSERT INTO device_assets(network_name, device_ip, hostname, vendor, model)
+                                VALUES (?,'10.9.1.1','XG-1L-S5335','Huawei','S5335')""", (net,))
+                conn.execute("""INSERT INTO device_assets(network_name, device_ip, hostname, vendor, model)
+                                VALUES (?,'10.9.1.2','TL-SG3428-1L-TP1','TP-Link','TL-SG3428')""", (net,))
+                conn.execute("""INSERT INTO lldp_neighbors(network_name, device_ip, local_interface,
+                                remote_device_name, remote_interface, remote_ip)
+                                VALUES (?,'10.9.1.1','XGigabitEthernet0/0/1','TL-SG3428-1L-TP1','GE1/0/28','10.9.1.2')""", (net,))
+                conn.execute("""INSERT INTO lldp_neighbors(network_name, device_ip, local_interface,
+                                remote_device_name, remote_interface, remote_ip)
+                                VALUES (?,'10.9.1.2','Gi1/0/28','XG-1L-S5335','XGigabitEthernet0/0/1','192.168.1.253')""", (net,))
+            g = topology.build_graph(net)
+            self.assertEqual(g["stats"]["edges"], 1)
+            self.assertEqual(g["stats"]["aggregatedPairs"], 0)
+            e = g["edges"][0]
+            self.assertTrue(e["mutual"])
+            self.assertEqual(
+                {normalize_interface(e["sourcePort"]), normalize_interface(e["targetPort"])},
+                {"xge0/0/1", "ge1/0/28"},
+            )
         finally:
             with db.session() as conn:
                 for table in ("device_assets", "lldp_neighbors"):
