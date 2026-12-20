@@ -281,8 +281,11 @@ async function loadTaskDevices(networkId, preserve = false) {
     } else {
       taskDialog.form.device_ips = []
     }
-  } catch {
-    if (req === taskDevReq) taskDialog.devices = []
+  } catch (e) {
+    if (req === taskDevReq) {
+      taskDialog.devices = []
+      ElMessage.error(e?.message || '加载设备列表失败')
+    }
   } finally {
     if (req === taskDevReq) taskDialog.loadingDevices = false
   }
@@ -298,8 +301,12 @@ async function loadRunDevices() {
     if (req !== runDevReq) return
     runDialog.devices = res.devices || []
     runDialog.device_ips = []
-  } catch {
-    if (req === runDevReq) { runDialog.devices = []; runDialog.device_ips = [] }
+  } catch (e) {
+    if (req === runDevReq) {
+      runDialog.devices = []
+      runDialog.device_ips = []
+      ElMessage.error(e?.message || '加载设备列表失败')
+    }
   } finally {
     if (req === runDevReq) runDialog.loadingDevices = false
   }
