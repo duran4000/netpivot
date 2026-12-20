@@ -18,6 +18,33 @@
     >
       {{ tooltip.text }}
     </div>
+
+    <!-- 右键圆盘菜单：设备 / 链路快捷操作 -->
+    <div
+      v-if="radial.visible"
+      class="np-radial"
+      :class="'is-' + radial.kind"
+      :style="{ left: radial.x + 'px', top: radial.y + 'px' }"
+      @contextmenu.prevent
+    >
+      <div class="np-radial-core">
+        <el-icon :size="15"><Monitor v-if="radial.kind === 'device'" /><Connection v-else /></el-icon>
+        <span class="np-radial-core-label">{{ radial.title }}</span>
+      </div>
+      <button
+        v-for="(it, i) in radial.items"
+        :key="it.key"
+        type="button"
+        class="np-radial-item"
+        :class="{ danger: it.danger }"
+        :style="radialItemStyle(i, radial.items.length)"
+        :title="it.title || it.label"
+        @click.stop="onRadialItem(it)"
+      >
+        <el-icon :size="17"><component :is="it.icon" /></el-icon>
+        <span class="np-radial-item-label">{{ it.label }}</span>
+      </button>
+    </div>
   </div>
 </template>
 
@@ -25,6 +52,9 @@
 import { onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import { Graph, Shape } from '@antv/x6'
 import type { Cell, Edge, Node } from '@antv/x6'
+import {
+  Monitor, Connection, Position, FirstAidKit, CopyDocument, Delete, Aim, Flag,
+} from '@element-plus/icons-vue'
 import { History } from '@antv/x6-plugin-history'
 import { Snapline } from '@antv/x6-plugin-snapline'
 import { MiniMap } from '@antv/x6-plugin-minimap'
@@ -71,6 +101,8 @@ const emit = defineEmits<{
     source: { id: string; ip: string; label: string; portKey: string; portName: string }
     target: { id: string; ip: string; label: string; portKey: string; portName: string }
   }): void
+  (e: 'device-action', payload: { action: string; device: DeviceSpec }): void
+  (e: 'edge-action', payload: { action: string; link: LinkSpec }): void
 }>()
 
 const wrapRef = ref<HTMLElement | null>(null)
@@ -81,6 +113,105 @@ const tooltip = reactive({ visible: false, x: 0, y: 0, text: '' })
 const dragLine = reactive({ active: false, x1: 0, y1: 0, x2: 0, y2: 0 })
 let connectSource: { nodeId: string; portKey: string; el: HTMLElement } | null = null
 let connectHoverEl: HTMLElement | null = null
+
+interface RadialItem {
+  key: string
+  label: string
+  title?: string
+  icon: any
+  danger?: boolean
+}
+const radial = reactive({
+  visible: false,
+  x: 0,
+  y: 0,
+  kind: 'device' as 'device' | 'edge',
+  title: '',
+  items: [] as RadialItem[],
+  payload: null as DeviceSpec | LinkSpec | null,
+})
+
+function hideRadial() {
+  radial.visible = false
+}
+
+function radialItemStyle(i: number, n: number) {
+  const angle = -Math.PI / 2 + (Math.PI * 2 * i) / Math.max(1, n)
+  const r = 88
+  return {
+    transform: `translate(-50%, -50%) translate(${Math.round(Math.cos(angle) * r)}px, ${Math.round(Math.sin(angle) * r)}px)`,
+  }
+}
+
+function radialAnchor(ev: MouseEvent) {
+  if (!wrapRef.value) return { x: 0, y: 0 }
+  const rect = wrapRef.value.getBoundingClientRect()
+  const pad = 118
+  return {
+    x: Math.min(Math.max(ev.clientX - rect.left, pad), Math.max(pad, rect.width - pad)),
+    y: Math.min(Math.max(ev.clientY - rect.top, pad), Math.max(pad, rect.height - pad)),
+  }
+}
+
+function showDeviceRadial(node: Node, ev: MouseEvent) {
+  const d = node.getData() as DeviceSpec | undefined
+  if (!d) return
+  const items: RadialItem[] = []
+  if (d.managed && d.ip) items.push({ key: 'ports', label: '端口面板', title: '打开设备端口面板', icon: Monitor })
+  if (d.ip) {
+    items.push({ key: 'terminal', label: '终端追踪', title: '在终端追踪中查询该 IP', icon: Position })
+    items.push({ key: 'diagnose', label: '排障诊断', title: '一键排障诊断', icon: FirstAidKit })
+  }
+  items.push({ key: 'path-from', label: '设为起点', title: '设为路径查询起点', icon: Aim })
+  items.push({ key: 'path-to', label: '设为终点', title: '设为路径查询终点', icon: Flag })
+  items.push({ key: 'copy', label: '复制信息', title: '复制设备名称与 IP', icon: CopyDocument })
+  const pt = radialAnchor(ev)
+  radial.kind = 'device'
+  radial.title = d.label || d.ip || '设备'
+  radial.items = items
+  radial.payload = d
+  radial.x = pt.x
+  radial.y = pt.y
+  radial.visible = true
+}
+
+function showEdgeRadial(edge: Edge, ev: MouseEvent) {
+  const link = edge.getData() as LinkSpec | undefined
+  if (!link) return
+  const items: RadialItem[] = [
+    { key: 'locate-source', label: '源设备', title: '定位源设备', icon: Aim },
+    { key: 'locate-target', label: '目的设备', title: '定位目的设备', icon: Flag },
+    { key: 'copy', label: '复制链路', title: '复制链路信息', icon: CopyDocument },
+  ]
+  if (link.manual && link.manualId) {
+    items.push({ key: 'delete', label: '删除链路', title: '删除该手工/补充链路', icon: Delete, danger: true })
+  }
+  const pt = radialAnchor(ev)
+  const sSpec = deviceMap[link.source]
+  const tSpec = deviceMap[link.target]
+  radial.kind = 'edge'
+  radial.title = `${sSpec?.label || link.source} ⇄ ${tSpec?.label || link.target}`
+  radial.items = items
+  radial.payload = link
+  radial.x = pt.x
+  radial.y = pt.y
+  radial.visible = true
+}
+
+function onRadialItem(it: RadialItem) {
+  const { kind, payload } = radial
+  hideRadial()
+  if (!payload) return
+  if (kind === 'device') emit('device-action', { action: it.key, device: payload as DeviceSpec })
+  else emit('edge-action', { action: it.key, link: payload as LinkSpec })
+}
+
+function onDocumentPointerDown(ev: Event) {
+  if (!radial.visible) return
+  const target = ev.target as Element | null
+  if (target?.closest?.('.np-radial')) return
+  hideRadial()
+}
 
 const ROLE_TEXT: Record<string, string> = {
   core: '核心',
@@ -959,8 +1090,30 @@ function bindEvents() {
     selectEdge(edge.id)
   })
   graph.on('blank:click', () => {
+    hideRadial()
     if (selectedNodeId || selectedEdgeId) clearSelection()
   })
+  graph.on('node:contextmenu', ({ node, e }: { node: Node; e: MouseEvent }) => {
+    if (props.connectMode) return
+    e?.preventDefault?.()
+    hideTip()
+    selectNode(node.id)
+    showDeviceRadial(node, e)
+  })
+  graph.on('edge:contextmenu', ({ edge, e }: { edge: Edge; e: MouseEvent }) => {
+    if (props.connectMode) return
+    e?.preventDefault?.()
+    hideTip()
+    selectEdge(edge.id)
+    showEdgeRadial(edge, e)
+  })
+  graph.on('blank:contextmenu', ({ e }: { e: MouseEvent }) => {
+    e?.preventDefault?.()
+    hideRadial()
+  })
+  graph.on('blank:mousedown', () => hideRadial())
+  graph.on('scale', () => hideRadial())
+  graph.on('translate', () => hideRadial())
   graph.on('node:change:position', () => {
     scheduleReplan()
   })
@@ -990,6 +1143,11 @@ function onKeydown(e: KeyboardEvent) {
   if (target) {
     const tag = target.tagName
     if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || target.isContentEditable) return
+  }
+  if (e.key === 'Escape' && radial.visible) {
+    hideRadial()
+    e.preventDefault()
+    return
   }
   if (!(e.ctrlKey || e.metaKey)) return
   const key = e.key.toLowerCase()
@@ -1173,6 +1331,7 @@ function onConnectUp(ev: PointerEvent) {
 
 function onConnectDown(ev: Event) {
   if (!props.connectMode || !wrapRef.value) return
+  hideRadial()
   const target = ev.target as Element | null
   const ep = resolveEndpoint(target)
   if (!ep) return
@@ -1196,6 +1355,7 @@ function onConnectDown(ev: Event) {
 
 function disposeGraph() {
   endConnectDrag()
+  hideRadial()
   hideTip()
   hoveredEdgeId = ''
   routePlan = {}
@@ -1322,8 +1482,14 @@ watch(
   { deep: true },
 )
 
+function onWrapContextMenu(e: Event) {
+  e.preventDefault()
+}
+
 onMounted(() => {
   window.addEventListener('keydown', onKeydown)
+  window.addEventListener('pointerdown', onDocumentPointerDown, true)
+  wrapRef.value?.addEventListener('contextmenu', onWrapContextMenu)
   wrapRef.value?.addEventListener('pointerdown', onConnectDown, true)
   wrapRef.value?.addEventListener('mousedown', onConnectDown, true)
   initGraph()
@@ -1342,6 +1508,8 @@ watch(
 
 onBeforeUnmount(() => {
   window.removeEventListener('keydown', onKeydown)
+  window.removeEventListener('pointerdown', onDocumentPointerDown, true)
+  wrapRef.value?.removeEventListener('contextmenu', onWrapContextMenu)
   wrapRef.value?.removeEventListener('pointerdown', onConnectDown, true)
   wrapRef.value?.removeEventListener('mousedown', onConnectDown, true)
   endConnectDrag()

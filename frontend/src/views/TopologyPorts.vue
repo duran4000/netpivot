@@ -71,6 +71,8 @@
           @select-edge="onSelectEdge"
           @select-cleared="onSelectCleared"
           @connect-request="onConnectRequest"
+          @device-action="onDeviceAction"
+          @edge-action="onEdgeAction"
         />
         <div class="graph-legend">
           <span class="legend-item"><i class="dot up"></i>UP</span>
@@ -119,15 +121,9 @@
             </el-descriptions-item>
             <el-descriptions-item label="链路数量">{{ neighborLinks.length }}</el-descriptions-item>
           </el-descriptions>
-          <div class="action-col">
-            <el-button v-if="selectedNode.managed && selectedNode.ip" size="small" plain type="primary" @click="goPorts(selectedNode.ip)">
-              打开设备端口面板
-            </el-button>
-            <el-button v-if="selectedNode.managed && selectedNode.ip" size="small" plain @click="goTerminal(selectedNode.ip)">
-              在终端追踪中查询该 IP
-            </el-button>
-            <el-button v-if="selectedNode.ip" size="small" plain @click="goDiagnose(selectedNode.ip)">一键排障诊断</el-button>
-            <el-button v-if="selectedNode.ip" size="small" plain @click="copyText(`${selectedNode.label} ${selectedNode.ip}`)">复制设备信息</el-button>
+          <div class="radial-hint">
+            <el-icon><Connection /></el-icon>
+            在设备上点击右键可打开圆盘菜单：端口面板、终端追踪、排障诊断、复制信息、设为路径起终点
           </div>
 
           <div class="detail-sub">端口级链路</div>
@@ -176,13 +172,9 @@
               <el-descriptions-item v-if="selectedEdge.remark" label="备注">{{ selectedEdge.remark }}</el-descriptions-item>
             </template>
           </el-descriptions>
-          <div class="action-col">
-            <el-button size="small" plain @click="focusNeighbor(selectedEdge, 'source')">定位源设备</el-button>
-            <el-button size="small" plain @click="focusNeighbor(selectedEdge, 'target')">定位目的设备</el-button>
-            <el-button size="small" plain @click="copyText(edgeCopyText(selectedEdge))">复制链路信息</el-button>
-            <el-button v-if="selectedEdge.manual && selectedEdge.manualId" size="small" type="danger" plain @click="deleteManualLink(selectedEdge)">
-              删除链路
-            </el-button>
+          <div class="radial-hint">
+            <el-icon><Connection /></el-icon>
+            在连线上点击右键可打开圆盘菜单：定位源/目的设备、复制链路信息{{ selectedEdge.manual && selectedEdge.manualId ? '、删除链路' : '' }}
           </div>
         </template>
 
@@ -230,6 +222,7 @@
             <li>节点面板展示设备真实端口排布，圆点表示端口状态</li>
             <li>蓝框端口表示有 LLDP 链路接入，连线精确连到对应端口</li>
             <li>单击设备高亮它的所有链路，单击链路查看端口详情</li>
+            <li>右键设备或链路打开圆盘菜单：端口面板 / 终端追踪 / 排障诊断 / 复制 / 定位 / 删除等快捷操作</li>
             <li>拖拽节点调整位置，管理员可保存布局</li>
             <li>滚轮缩放、空白处拖动平移，右侧缩略图可快速定位</li>
           </ul>
@@ -276,7 +269,7 @@
 import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { ElMessage, ElMessageBox } from 'element-plus'
-import { Refresh, Search, Download, ArrowDown } from '@element-plus/icons-vue'
+import { Refresh, Search, Download, ArrowDown, Connection } from '@element-plus/icons-vue'
 import PortTopologyX6 from '../components/PortTopologyX6.vue'
 import ManualLinksDialog from '../components/ManualLinksDialog.vue'
 import { get, post, put, del, qs, shortPort, ROLE_COLORS, ROLE_LABELS } from '../api'
@@ -554,6 +547,40 @@ function loadAll() {
 
 function onManualLinksChanged() {
   loadData()
+}
+
+function onDeviceAction({ action, device }: any) {
+  const d = device || {}
+  if (action === 'ports') {
+    if (d.managed && d.ip) goPorts(d.ip)
+  } else if (action === 'terminal') {
+    if (d.ip) goTerminal(d.ip)
+  } else if (action === 'diagnose') {
+    if (d.ip) goDiagnose(d.ip)
+  } else if (action === 'copy') {
+    copyText(`${d.label || ''} ${d.ip || ''}`.trim())
+  } else if (action === 'path-from') {
+    pathFrom.value = d.id
+    clearPath()
+    ElMessage.success(`已设为路径起点：${d.label || d.id}`)
+  } else if (action === 'path-to') {
+    pathTo.value = d.id
+    clearPath()
+    ElMessage.success(`已设为路径终点：${d.label || d.id}`)
+  }
+}
+
+function onEdgeAction({ action, link }: any) {
+  if (!link) return
+  if (action === 'locate-source') {
+    canvasRef.value?.focusNode(link.source)
+  } else if (action === 'locate-target') {
+    canvasRef.value?.focusNode(link.target)
+  } else if (action === 'copy') {
+    copyText(edgeCopyText(link))
+  } else if (action === 'delete') {
+    deleteManualLink(link)
+  }
 }
 
 function edgeCopyText(link: LinkSpec) {
@@ -841,6 +868,24 @@ onBeforeUnmount(() => {
 .legend-item .line.transit {
   border-top-color: #8b5cf6;
   border-top-style: dashed;
+}
+.radial-hint {
+  display: flex;
+  align-items: flex-start;
+  gap: 5px;
+  margin: 8px 0 4px;
+  padding: 6px 8px;
+  font-size: 11.5px;
+  line-height: 1.5;
+  color: #64748b;
+  background: #f8fafc;
+  border: 1px dashed #cbd5e1;
+  border-radius: 6px;
+}
+html.dark .radial-hint {
+  color: #94a3b8;
+  background: #0f172a;
+  border-color: #334155;
 }
 .path-box {
   display: flex;
