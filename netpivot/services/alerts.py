@@ -17,6 +17,11 @@ RULE_LABELS = {
     "ip_util_high": "IP 使用率过高",
     "device_added": "新增设备",
     "parse_failed": "快照解析异常",
+    "probe_down": "探测目标不可达",
+    "snmp_down": "SNMP 采集失败",
+    "syslog_keyword": "Syslog 关键字告警",
+    "asset_eol": "资产 EOL 到期",
+    "asset_warranty": "资产保修到期",
 }
 
 
@@ -41,6 +46,16 @@ def _notify_wecom(alert: dict[str, Any]) -> None:
             f"详情：{(alert.get('detail') or '')[:400]}"
         )
         threading.Thread(target=lambda: wecom.send_text(text), daemon=True).start()
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def _notify_all(alert: dict[str, Any]) -> None:
+    _notify_wecom(alert)
+    try:
+        from . import webhook
+
+        webhook.send_alert(alert)
     except Exception:  # noqa: BLE001
         pass
 
@@ -78,7 +93,7 @@ def create(network_name: str, rule_key: str, title: str, detail: str = "", *,
         )
         row = db.query_one("SELECT * FROM alerts WHERE id = ?", (aid,))
     if row and notify:
-        _notify_wecom(row)
+        _notify_all(row)
     return row
 
 

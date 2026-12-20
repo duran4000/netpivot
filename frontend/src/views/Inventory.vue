@@ -65,20 +65,57 @@
           <template #default="{ row }">{{ row.serial_number || '-' }}</template>
         </el-table-column>
         <el-table-column prop="uptime" label="运行时间" min-width="180" show-overflow-tooltip />
+        <el-table-column label="位置 / 责任人" min-width="150" show-overflow-tooltip>
+          <template #default="{ row }">
+            <span>{{ lifeOf(row)?.location || '-' }}</span>
+            <span v-if="lifeOf(row)?.owner" class="muted"> · {{ lifeOf(row).owner }}</span>
+          </template>
+        </el-table-column>
+        <el-table-column label="保修 / EOL" min-width="150">
+          <template #default="{ row }">
+            <template v-if="lifeOf(row)?.warranty_until || lifeOf(row)?.eol_date">
+              <div v-if="lifeOf(row).warranty_until">保修至 {{ lifeOf(row).warranty_until }}</div>
+              <div v-if="lifeOf(row).eol_date">EOL {{ lifeOf(row).eol_date }}</div>
+            </template>
+            <span v-else class="muted">-</span>
+          </template>
+        </el-table-column>
+        <el-table-column label="操作" width="96" fixed="right">
+          <template #default="{ row }">
+            <el-button v-if="isAdmin" link type="primary" size="small" @click="openLife(row)">生命周期</el-button>
+            <span v-else class="muted">-</span>
+          </template>
+        </el-table-column>
         <el-table-column prop="updated_at" label="更新时间" width="156" fixed="right" />
       </el-table>
       <el-empty v-else-if="!loading" :description="data.total ? '没有匹配当前筛选条件的结果' : '暂无资产数据，请先解析快照'" :image-size="70">
         <el-button v-if="!data.total && isAdmin" type="primary" @click="$router.push('/snapshots')">前往快照管理</el-button>
       </el-empty>
     </div>
+
+    <el-dialog v-model="life.visible" :title="`资产生命周期 · ${life.hostname || life.device_ip}`" width="520px">
+      <el-form label-width="96px">
+        <el-form-item label="位置"><el-input v-model="life.location" placeholder="例如 A栋3楼机柜 2" /></el-form-item>
+        <el-form-item label="责任人"><el-input v-model="life.owner" placeholder="设备责任人" /></el-form-item>
+        <el-form-item label="采购日期"><el-date-picker v-model="life.purchase_date" type="date" value-format="YYYY-MM-DD" style="width: 100%" /></el-form-item>
+        <el-form-item label="保修截止"><el-date-picker v-model="life.warranty_until" type="date" value-format="YYYY-MM-DD" style="width: 100%" /></el-form-item>
+        <el-form-item label="EOL 日期"><el-date-picker v-model="life.eol_date" type="date" value-format="YYYY-MM-DD" style="width: 100%" /></el-form-item>
+        <el-form-item label="备注"><el-input v-model="life.note" type="textarea" :rows="2" /></el-form-item>
+      </el-form>
+      <div class="muted" style="font-size: 12px">保修/EOL 到期前 30 天或已过期时，调度器会自动生成告警。</div>
+      <template #footer>
+        <el-button @click="life.visible = false">取消</el-button>
+        <el-button type="primary" :loading="life.saving" @click="saveLife">保存</el-button>
+      </template>
+    </el-dialog>
   </div>
 </template>
 
 <script setup>
-import { computed, onMounted, ref } from 'vue'
+import { computed, onMounted, reactive, ref } from 'vue'
 import { ElMessage } from 'element-plus'
 import { Refresh, Search, Download } from '@element-plus/icons-vue'
-import { get, qs } from '../api'
+import { get, put, qs } from '../api'
 import { appState } from '../store'
 
 const VENDOR_NAMES = {
@@ -104,10 +141,57 @@ const filtered = computed(() => {
       .some((v) => String(v || '').toLowerCase().includes(k)))
 })
 
+const lifeMap = ref({})
+const life = reactive({
+  visible: false, saving: false, network_name: '', device_ip: '', hostname: '',
+  location: '', owner: '', purchase_date: '', warranty_until: '', eol_date: '', note: '',
+})
+const keyOf = (row) => `${row.network_name}|${row.device_ip}`
+function lifeOf(row) {
+  return lifeMap.value[keyOf(row)] || null
+}
+async function loadLifecycle() {
+  try {
+    const res = await get(`/api/assets/lifecycle${qs({ network: network.value })}`)
+    const map = {}
+    for (const it of res.items || []) map[`${it.network_name}|${it.device_ip}`] = it
+    lifeMap.value = map
+  } catch {
+    lifeMap.value = {}
+  }
+}
+function openLife(row) {
+  const cur = lifeOf(row) || {}
+  Object.assign(life, {
+    visible: true, saving: false, network_name: row.network_name, device_ip: row.device_ip,
+    hostname: row.hostname, location: cur.location || '', owner: cur.owner || '',
+    purchase_date: cur.purchase_date || '', warranty_until: cur.warranty_until || '',
+    eol_date: cur.eol_date || '', note: cur.note || '',
+  })
+}
+async function saveLife() {
+  life.saving = true
+  try {
+    await put('/api/assets/lifecycle', {
+      network_name: life.network_name, device_ip: life.device_ip, location: life.location,
+      owner: life.owner, purchase_date: life.purchase_date, warranty_until: life.warranty_until,
+      eol_date: life.eol_date, note: life.note,
+    })
+    ElMessage.success('生命周期信息已保存')
+    life.visible = false
+    await loadLifecycle()
+  } catch (e) {
+    ElMessage.error(e.message)
+  } finally {
+    life.saving = false
+  }
+}
+
 async function load() {
   loading.value = true
   try {
-    data.value = await get(`/api/analysis/inventory${qs({ network: network.value })}`)
+    const [inv] = await Promise.all([get(`/api/analysis/inventory${qs({ network: network.value })}`), loadLifecycle()])
+    data.value = inv
   } catch (e) {
     ElMessage.error(e.message)
   } finally {

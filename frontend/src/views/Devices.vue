@@ -43,6 +43,9 @@
           <el-button size="small" type="danger" plain :disabled="!selectedDevices.length" @click="batchDelete">
             批量删除 ({{ selectedDevices.length }})
           </el-button>
+          <el-button size="small" plain @click="exportDevicesCsv">导出 CSV</el-button>
+          <el-button size="small" plain @click="openCsvDialog">导入 CSV</el-button>
+          <el-button size="small" plain @click="openDiscover">自动发现</el-button>
           <el-button type="primary" :icon="Plus" @click="openDeviceDialog()">新建设备</el-button>
         </div>
         <el-table v-if="devices.length" :data="devices" size="small" v-loading="loading" @selection-change="(rows) => (selectedDevices = rows)">
@@ -217,6 +220,50 @@
         <el-button type="primary" :loading="credDialog.saving" @click="saveCred">保存</el-button>
       </template>
     </el-dialog>
+
+    <!-- CSV 导入导出 -->
+    <el-dialog v-model="csvDlg.visible" title="导入设备 CSV" width="640px">
+      <div class="muted" style="margin-bottom: 8px">
+        表头支持：<span class="mono">ip,name,vendor,device_type,description,network,is_locked</span>（ip 必填，其余可选；network 不存在时自动创建并关联；相同 IP 将更新已有设备）。
+      </div>
+      <div class="toolbar-row" style="margin-bottom: 8px">
+        <input type="file" accept=".csv,text/csv" @change="onCsvFile" />
+        <span class="muted">或直接粘贴 CSV 内容到下方</span>
+      </div>
+      <el-input v-model="csvDlg.text" type="textarea" :rows="10" class="mono" placeholder="ip,name,vendor,device_type,description,network&#10;10.0.0.1,SW-1,huawei,access,接入交换机,OA" />
+      <div v-if="csvDlg.result" class="muted" style="margin-top: 8px">
+        导入完成：新增 {{ csvDlg.result.created }}，更新 {{ csvDlg.result.updated }}，关联网络 {{ csvDlg.result.linked }}，新建网络 {{ csvDlg.result.networks_created }}<span v-if="csvDlg.result.errors?.length">，错误 {{ csvDlg.result.errors.length }} 行（如第 {{ csvDlg.result.errors[0].line }} 行：{{ csvDlg.result.errors[0].error }}）</span>
+      </div>
+      <template #footer>
+        <el-button @click="csvDlg.visible = false">关闭</el-button>
+        <el-button type="primary" :loading="csvDlg.saving" @click="submitCsv">开始导入</el-button>
+      </template>
+    </el-dialog>
+
+    <!-- 自动发现 -->
+    <el-dialog v-model="disc.visible" title="自动发现未纳管设备" width="720px">
+      <div class="toolbar-row" style="margin-bottom: 10px">
+        <el-input v-model="disc.cidr" placeholder="CIDR 网段，例如 172.31.9.0/24（留空则使用所选网络唯一的 IPAM 子网）" style="width: 380px" />
+        <el-input v-model="disc.timeout" placeholder="超时秒" style="width: 90px" />
+        <el-button type="primary" :loading="disc.scanning" @click="runDiscover">开始扫描</el-button>
+      </div>
+      <div class="muted" style="margin-bottom: 8px">扫描方式：对网段内主机并发探测 TCP 22/23/80/443/161 端口，并与设备台账比对；不会对设备做登录或修改。</div>
+      <template v-if="disc.result">
+        <div class="toolbar-row" style="margin-bottom: 8px">
+          <span>网段 <b class="mono">{{ disc.result.cidr }}</b>：存活 {{ disc.result.found }} 台，未纳管 {{ disc.result.unknown }} 台</span>
+          <el-button v-if="disc.result.unknown" size="small" type="primary" plain @click="importDiscovered">将未纳管设备批量导入台账</el-button>
+        </div>
+        <el-table :data="disc.result.items" size="small" max-height="340">
+          <el-table-column prop="ip" label="IP" width="140" />
+          <el-table-column label="开放端口" min-width="140"><template #default="{ row }">{{ (row.ports || []).join(', ') }}</template></el-table-column>
+          <el-table-column label="状态" width="90"><template #default="{ row }"><el-tag size="small" :type="row.managed ? 'success' : 'warning'">{{ row.managed ? '已纳管' : '未纳管' }}</el-tag></template></el-table-column>
+          <el-table-column label="推测类型" width="110"><template #default="{ row }">{{ row.guess || '-' }}</template></el-table-column>
+          <el-table-column prop="mac" label="ARP MAC" width="150" />
+          <el-table-column prop="vendor" label="厂商" width="100" />
+        </el-table>
+      </template>
+      <template #footer><el-button @click="disc.visible = false">关闭</el-button></template>
+    </el-dialog>
   </div>
 </template>
 
@@ -249,6 +296,92 @@ const vendorOptions = [
 const netDialog = reactive({ visible: false, saving: false, form: {} })
 const deviceDialog = reactive({ visible: false, saving: false, form: {} })
 const credDialog = reactive({ visible: false, saving: false, form: {} })
+const csvDlg = reactive({ visible: false, saving: false, text: '', result: null })
+const disc = reactive({ visible: false, cidr: '', timeout: '0.6', scanning: false, result: null })
+function openDiscover() {
+  disc.visible = true
+  disc.result = null
+  disc.cidr = ''
+  disc.timeout = '0.6'
+}
+async function runDiscover() {
+  disc.scanning = true
+  disc.result = null
+  try {
+    const net = networks.value.find((n) => n.id === deviceFilter.network_id)?.name || ''
+    disc.result = await post('/api/discovery/scan', {
+      network: net, cidr: disc.cidr.trim(), timeout: Number(disc.timeout) || 0.6,
+    })
+    if (!disc.result.found) ElMessage.info('扫描完成，未发现存活主机')
+  } catch (e) {
+    ElMessage.error(e.message)
+  } finally {
+    disc.scanning = false
+  }
+}
+async function importDiscovered() {
+  const rows = (disc.result?.items || []).filter((x) => !x.managed)
+  if (!rows.length) return
+  const net = networks.value.find((n) => n.id === deviceFilter.network_id)?.name || ''
+  const lines = ['ip,name,vendor,device_type,description,network']
+  for (const r of rows) {
+    lines.push(`${r.ip},${r.ip},huawei,access,自动发现（开放端口 ${(r.ports || []).join('/')}）,${net}`)
+  }
+  try {
+    const res = await post('/api/assets/devices/import', { csv: lines.join('\n'), network: net })
+    ElMessage.success(`已导入未纳管设备：新增 ${res.created}，关联 ${res.linked}`)
+    await loadAll()
+    runDiscover()
+  } catch (e) {
+    ElMessage.error(e.message)
+  }
+}
+
+function openCsvDialog() {
+  csvDlg.visible = true
+  csvDlg.text = ''
+  csvDlg.result = null
+}
+function onCsvFile(ev) {
+  const file = ev.target.files?.[0]
+  if (!file) return
+  const reader = new FileReader()
+  reader.onload = () => { csvDlg.text = String(reader.result || '') }
+  reader.readAsText(file, 'utf-8')
+  ev.target.value = ''
+}
+async function submitCsv() {
+  if (!csvDlg.text.trim()) return ElMessage.warning('请选择文件或粘贴 CSV 内容')
+  csvDlg.saving = true
+  csvDlg.result = null
+  try {
+    const currentNet = networks.value.find((n) => n.id === deviceFilter.network_id)?.name || ''
+    const res = await post('/api/assets/devices/import', { csv: csvDlg.text, network: currentNet })
+    csvDlg.result = res
+    ElMessage.success(`导入完成：新增 ${res.created}，更新 ${res.updated}`)
+    await loadAll()
+    refreshOverview().catch(() => {})
+  } catch (e) {
+    ElMessage.error(e.message)
+  } finally {
+    csvDlg.saving = false
+  }
+}
+async function exportDevicesCsv() {
+  try {
+    const net = networks.value.find((n) => n.id === deviceFilter.network_id)?.name || ''
+    const csvText = await get(`/api/assets/devices/export${qs({ network: net })}`)
+    const blob = new Blob([csvText], { type: 'text/csv;charset=utf-8' })
+    const a = document.createElement('a')
+    a.href = URL.createObjectURL(blob)
+    a.download = `netpivot-devices-${new Date().toISOString().slice(0, 10)}.csv`
+    a.click()
+    URL.revokeObjectURL(a.href)
+    ElMessage.success('已导出当前筛选网络下的设备清单')
+  } catch (e) {
+    ElMessage.error(e.message)
+  }
+}
 
 function mask(v) {
   if (!v) return '-'

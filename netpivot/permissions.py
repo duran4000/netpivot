@@ -63,10 +63,22 @@ def required_permission(method: str, path: str) -> str | None:
     """根据 HTTP 方法与路径推导所需权限点；None 表示仅需已登录。"""
     m = method.upper()
     # 认证与个人中心
-    if path.startswith("/api/auth/users") or path.startswith("/api/auth/registration-requests"):
+    if (path.startswith("/api/auth/users") or path.startswith("/api/auth/registration-requests")
+            or path.startswith("/api/auth/tokens")):
         return "users.manage"
     if path.startswith("/api/auth/"):
         return None
+    # 配置治理 / 可观测性 / 终端画像 / 工单 / 自动发现 / 资产生命周期
+    if path.startswith("/api/config") or path.startswith("/api/discovery") or path.startswith("/api/assets"):
+        return "data.view" if m == "GET" else "data.manage"
+    if path.startswith("/api/observability"):
+        return "data.view" if m == "GET" else "data.manage"
+    if path.startswith("/api/terminals"):
+        return "data.view"
+    if path.startswith("/api/tickets"):
+        return "data.view" if m == "GET" else "data.manage"
+    if path.startswith("/api/metrics"):
+        return "data.view"
     if path.startswith("/api/requests"):
         return "request.submit"
     # 系统设置与维护（仅管理员，含敏感配置）

@@ -480,6 +480,115 @@ CREATE INDEX IF NOT EXISTS idx_route_net_dev ON route_table(network_name, device
 CREATE INDEX IF NOT EXISTS idx_iface_net_dev ON interface_table(network_name, device_ip);
 CREATE INDEX IF NOT EXISTS idx_stp_net_dev ON stp_table(network_name, device_ip);
 CREATE INDEX IF NOT EXISTS idx_manual_links_net ON manual_links(network_name);
+
+-- ================= 平台扩展：可观测性 / 工单 / 资产生命周期 / API 令牌 =================
+CREATE TABLE IF NOT EXISTS syslog_events (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    received_at TEXT DEFAULT (datetime('now', 'localtime')),
+    event_time TEXT DEFAULT '',
+    facility INTEGER DEFAULT 0,
+    severity INTEGER DEFAULT 6,
+    host TEXT DEFAULT '',
+    app TEXT DEFAULT '',
+    message TEXT DEFAULT '',
+    raw TEXT DEFAULT '',
+    source_ip TEXT DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS idx_syslog_time ON syslog_events(received_at);
+CREATE INDEX IF NOT EXISTS idx_syslog_host ON syslog_events(host);
+
+CREATE TABLE IF NOT EXISTS probe_results (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    target TEXT NOT NULL,
+    name TEXT DEFAULT '',
+    method TEXT DEFAULT 'ping',
+    port INTEGER DEFAULT 0,
+    ok INTEGER DEFAULT 0,
+    latency_ms REAL DEFAULT 0,
+    detail TEXT DEFAULT '',
+    checked_at TEXT DEFAULT (datetime('now', 'localtime'))
+);
+CREATE INDEX IF NOT EXISTS idx_probe_target ON probe_results(target, id);
+
+CREATE TABLE IF NOT EXISTS port_metric_samples (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    network_name TEXT DEFAULT '',
+    device_ip TEXT DEFAULT '',
+    interface TEXT DEFAULT '',
+    in_util REAL DEFAULT 0,
+    out_util REAL DEFAULT 0,
+    in_errors INTEGER DEFAULT 0,
+    out_errors INTEGER DEFAULT 0,
+    phy_status TEXT DEFAULT '',
+    created_at TEXT DEFAULT (datetime('now', 'localtime'))
+);
+CREATE INDEX IF NOT EXISTS idx_port_metrics ON port_metric_samples(network_name, device_ip, interface, id);
+
+CREATE TABLE IF NOT EXISTS snmp_samples (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    target TEXT NOT NULL,
+    metric TEXT NOT NULL,
+    value REAL DEFAULT 0,
+    text_value TEXT DEFAULT '',
+    created_at TEXT DEFAULT (datetime('now', 'localtime'))
+);
+CREATE INDEX IF NOT EXISTS idx_snmp_samples ON snmp_samples(target, metric, id);
+
+CREATE TABLE IF NOT EXISTS tickets (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    title TEXT NOT NULL,
+    content TEXT DEFAULT '',
+    ticket_type TEXT DEFAULT 'manual',
+    priority TEXT DEFAULT 'normal',
+    status TEXT DEFAULT 'open',
+    network_name TEXT DEFAULT '',
+    source_type TEXT DEFAULT '',
+    source_id TEXT DEFAULT '',
+    assignee TEXT DEFAULT '',
+    created_by TEXT DEFAULT '',
+    created_at TEXT DEFAULT (datetime('now', 'localtime')),
+    updated_at TEXT DEFAULT (datetime('now', 'localtime')),
+    resolved_by TEXT DEFAULT '',
+    resolved_at TEXT DEFAULT '',
+    resolution TEXT DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS idx_tickets_status ON tickets(status);
+
+CREATE TABLE IF NOT EXISTS asset_lifecycle (
+    network_name TEXT NOT NULL,
+    device_ip TEXT NOT NULL,
+    location TEXT DEFAULT '',
+    owner TEXT DEFAULT '',
+    purchase_date TEXT DEFAULT '',
+    warranty_until TEXT DEFAULT '',
+    eol_date TEXT DEFAULT '',
+    note TEXT DEFAULT '',
+    updated_by TEXT DEFAULT '',
+    updated_at TEXT DEFAULT (datetime('now', 'localtime')),
+    PRIMARY KEY (network_name, device_ip)
+);
+
+CREATE TABLE IF NOT EXISTS api_tokens (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    name TEXT NOT NULL,
+    token_hash TEXT UNIQUE NOT NULL,
+    role TEXT DEFAULT 'maintainer',
+    enabled INTEGER DEFAULT 1,
+    created_by TEXT DEFAULT '',
+    created_at TEXT DEFAULT (datetime('now', 'localtime')),
+    last_used TEXT DEFAULT '',
+    expires_at TEXT DEFAULT ''
+);
+
+CREATE TABLE IF NOT EXISTS discovery_scans (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    network_name TEXT DEFAULT '',
+    cidr TEXT DEFAULT '',
+    created_at TEXT DEFAULT (datetime('now', 'localtime')),
+    found INTEGER DEFAULT 0,
+    unknown_count INTEGER DEFAULT 0,
+    result_json TEXT DEFAULT ''
+);
 """
 
 
@@ -521,6 +630,8 @@ def init_db() -> None:
             ("users", "org", "ALTER TABLE users ADD COLUMN org TEXT DEFAULT ''"),
             ("users", "wecom_account", "ALTER TABLE users ADD COLUMN wecom_account TEXT DEFAULT ''"),
             ("users", "must_change_password", "ALTER TABLE users ADD COLUMN must_change_password INTEGER DEFAULT 0"),
+            ("users", "totp_secret", "ALTER TABLE users ADD COLUMN totp_secret TEXT DEFAULT ''"),
+            ("users", "totp_enabled", "ALTER TABLE users ADD COLUMN totp_enabled INTEGER DEFAULT 0"),
             ("manual_links", "link_type", "ALTER TABLE manual_links ADD COLUMN link_type TEXT DEFAULT 'transit'"),
             ("interface_table", "in_util", "ALTER TABLE interface_table ADD COLUMN in_util REAL DEFAULT 0"),
             ("interface_table", "out_util", "ALTER TABLE interface_table ADD COLUMN out_util REAL DEFAULT 0"),

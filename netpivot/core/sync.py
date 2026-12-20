@@ -279,6 +279,14 @@ def sync_snapshots(emit: Callable[[str], None] | None = None, progress: Callable
             )
             if summary.get("changes"):
                 log(f"[{net}] 本次解析记录 {summary['changes']} 项变更，已生成拓扑时间线快照")
+            try:
+                from ..services import observability
+
+                metrics = observability.record_port_metrics(net)
+                if metrics:
+                    log(f"[{net}] 记录端口指标历史 {metrics} 条")
+            except Exception:  # noqa: BLE001
+                pass
         except Exception as exc:  # noqa: BLE001
             log(f"[{net}] 变更记录/拓扑快照生成失败: {exc}")
     log(f"同步完成：成功 {success}，失败 {failed}")

@@ -10,12 +10,14 @@ from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 
 from . import config, db
-from .api import auth_api, device_exec_api, integrations, ipam_api, ops_api, requests_api, routes
+from .api import auth_api, device_exec_api, integrations, ipam_api, ops_api, platform_api, requests_api, routes
 from .permissions import has_permission, required_permission
+from .services import api_tokens
 from .services import auth as auth_service
 from .services import crypto as crypto_service
 from .services import guard
 from .services import ipam as ipam_service
+from .services import observability
 from .services.scheduler import scheduler
 
 logger = logging.getLogger("netpivot.app")
@@ -38,10 +40,20 @@ async def lifespan(app: FastAPI):
     except Exception as exc:  # noqa: BLE001
         logger.warning("IPAM 启动对账失败: %s", exc)
     scheduler.start()
+    try:
+        sys_cfg = observability.syslog_settings()
+        if sys_cfg["enabled"]:
+            observability.syslog_server.start(port=sys_cfg["port"])
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("Syslog 服务启动失败: %s", exc)
     if guard.public_mode() and guard.default_admin_password_in_use():
         logger.warning("安全提示：已启用公网模式，但内置管理员仍在使用默认密码，非认证接口将被拒绝，请先登录修改密码")
     yield
     scheduler.stop()
+    try:
+        observability.syslog_server.stop()
+    except Exception:  # noqa: BLE001
+        pass
 
 
 app = FastAPI(title="NetPivot", version="1.0.0", lifespan=lifespan)
@@ -58,6 +70,7 @@ app.include_router(requests_api.router)
 app.include_router(ipam_api.router)
 app.include_router(ops_api.router)
 app.include_router(device_exec_api.router)
+app.include_router(platform_api.router)
 
 # 无需登录即可访问的接口（健康检查供托盘 Watchdog 使用，登录/注册与企微回调供外部调用）
 PUBLIC_API_PATHS = {
@@ -88,6 +101,8 @@ async def auth_middleware(request: Request, call_next):
     if len(parts) == 2 and parts[0].lower() == "bearer":
         token = parts[1].strip()
     user = auth_service.get_user_by_token(token) if token else None
+    if not user and token:
+        user = api_tokens.authenticate(token)
     if not user:
         return JSONResponse({"detail": "未登录或登录已过期"}, status_code=401)
     # 初始/重置密码用户、以及仍在使用默认口令的内置 admin 必须先修改密码

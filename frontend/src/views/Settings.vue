@@ -210,6 +210,84 @@
           </div>
         </div>
       </el-tab-pane>
+
+      <!-- 平台扩展 -->
+      <el-tab-pane label="平台扩展" name="platform">
+        <div style="max-width: 880px">
+          <div class="maint-card">
+            <div class="maint-title">Webhook 告警推送</div>
+            <div class="toolbar-row" style="margin-top: 10px">
+              <el-switch v-model="platform.webhook.enabled" active-text="启用" />
+              <el-input v-model="platform.webhook.url" placeholder="https://example.com/hook" style="width: 420px" />
+              <el-button type="primary" plain :loading="platform.webhook.saving" @click="saveWebhook">保存</el-button>
+              <el-button :loading="platform.webhook.testing" @click="testWebhook">测试</el-button>
+            </div>
+            <div class="hint" v-if="platform.webhook.testResult">{{ platform.webhook.testResult }}</div>
+          </div>
+          <div class="maint-card">
+            <div class="maint-title">数据保留策略</div>
+            <div class="hint">开启后调度器每天自动清理过期数据（0 表示不清理该类数据）。</div>
+            <div class="toolbar-row" style="margin-top: 10px">
+              <el-switch v-model="platform.retention.enabled" active-text="启用自动清理" />
+              <span class="muted">快照(天)</span><el-input-number v-model="platform.retention.retention_snapshot_days" :min="0" :max="3650" size="small" />
+              <span class="muted">日志(天)</span><el-input-number v-model="platform.retention.retention_log_days" :min="0" :max="3650" size="small" />
+              <span class="muted">会话(天)</span><el-input-number v-model="platform.retention.retention_session_days" :min="0" :max="3650" size="small" />
+            </div>
+            <div class="toolbar-row" style="margin-top: 8px">
+              <span class="muted">审计(天)</span><el-input-number v-model="platform.retention.retention_audit_days" :min="0" :max="3650" size="small" />
+              <span class="muted">可观测性(天)</span><el-input-number v-model="platform.retention.retention_metric_days" :min="0" :max="3650" size="small" />
+              <span class="muted">备份(天)</span><el-input-number v-model="platform.retention.retention_backup_days" :min="0" :max="3650" size="small" />
+              <el-button type="primary" plain :loading="platform.retention.saving" @click="saveRetention">保存策略</el-button>
+              <el-button :loading="platform.retention.previewing" @click="previewRetention">预览待清理</el-button>
+              <el-button type="danger" plain :loading="platform.retention.cleaning" @click="cleanRetention">立即清理</el-button>
+            </div>
+            <div class="hint" v-if="platform.retention.previewText">{{ platform.retention.previewText }}</div>
+          </div>
+          <div class="maint-card">
+            <div class="maint-title">双因子认证（TOTP）</div>
+            <div class="hint">开启后登录除密码外还需输入验证器 App 的 6 位动态验证码。当前状态：{{ appState.auth.user?.totp_enabled ? '已开启' : '未开启' }}</div>
+            <div v-if="!appState.auth.user?.totp_enabled" class="toolbar-row" style="margin-top: 10px">
+              <el-button type="primary" plain @click="startTotp">生成绑定密钥</el-button>
+              <template v-if="platform.totp.secret">
+                <el-input v-model="platform.totp.code" placeholder="输入 6 位动态码" style="width: 160px" />
+                <el-button type="primary" @click="enableTotp">验证并启用</el-button>
+              </template>
+            </div>
+            <div v-if="platform.totp.secret" class="hint">
+              密钥：<span class="mono">{{ platform.totp.secret }}</span>（添加到支持 TOTP 的验证器 App 后输入动态码）
+            </div>
+            <div v-else-if="appState.auth.user?.totp_enabled" class="toolbar-row" style="margin-top: 10px">
+              <el-input v-model="platform.totp.disablePassword" type="password" show-password placeholder="输入登录密码以关闭" style="width: 260px" />
+              <el-button type="danger" plain @click="disableTotp">关闭双因子</el-button>
+            </div>
+          </div>
+          <div class="maint-card">
+            <div class="maint-title">API 令牌（集成 / 只读抓取）</div>
+            <div class="hint">令牌只在创建时显示一次，服务端仅保存 SHA-256 摘要；维护人员角色令牌仅可访问只读接口。</div>
+            <div class="toolbar-row" style="margin-top: 10px">
+              <el-input v-model="platform.tokenForm.name" placeholder="令牌名称，例如 Prometheus 抓取" style="width: 260px" />
+              <el-select v-model="platform.tokenForm.role" style="width: 150px">
+                <el-option label="维护人员（只读）" value="maintainer" /><el-option label="管理员" value="admin" />
+              </el-select>
+              <el-input-number v-model="platform.tokenForm.days" :min="1" :max="3650" size="small" style="width: 110px" />
+              <span class="muted">有效天数</span>
+              <el-button type="primary" plain :loading="platform.tokenForm.saving" @click="createToken">创建令牌</el-button>
+            </div>
+            <el-alert v-if="platform.newToken" type="success" :closable="false" style="margin-top: 8px" :title="`新令牌已生成（请立即保存）：${platform.newToken}`" />
+            <el-table :data="platform.tokens" size="small" style="margin-top: 10px">
+              <el-table-column prop="id" label="#" width="60" />
+              <el-table-column prop="name" label="名称" min-width="140" />
+              <el-table-column prop="role" label="角色" width="100" />
+              <el-table-column prop="created_by" label="创建人" width="100" />
+              <el-table-column prop="created_at" label="创建时间" width="160" />
+              <el-table-column prop="expires_at" label="过期时间" width="160" />
+              <el-table-column label="操作" width="80">
+                <template #default="{ row }"><el-button link type="danger" size="small" @click="revokeToken(row)">吊销</el-button></template>
+              </el-table-column>
+            </el-table>
+          </div>
+        </div>
+      </el-tab-pane>
     </el-tabs>
   </div>
 </template>
@@ -218,7 +296,7 @@
 import { computed, onMounted, reactive, ref } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { Refresh } from '@element-plus/icons-vue'
-import { get, post, put } from '../api'
+import { del, get, post, put } from '../api'
 import { appState, refreshOverview } from '../store'
 
 const tab = ref('general')
@@ -245,6 +323,163 @@ const maint = reactive({
   clearNetwork: '', resetNetworks: true, resetDevices: true, resetCredentials: false,
   legacyDir: '', importing: false,
 })
+const platform = reactive({
+  webhook: { enabled: false, url: '', saving: false, testing: false, testResult: '' },
+  retention: {
+    enabled: false, retention_snapshot_days: 90, retention_log_days: 180, retention_session_days: 180,
+    retention_audit_days: 365, retention_metric_days: 30, retention_backup_days: 30,
+    saving: false, previewing: false, cleaning: false, previewText: '',
+  },
+  totp: { secret: '', code: '', disablePassword: '' },
+  tokenForm: { name: '', role: 'maintainer', days: 90, saving: false },
+  tokens: [],
+  newToken: '',
+})
+
+async function loadPlatform() {
+  try {
+    const [wh, ret, tok] = await Promise.all([
+      get('/api/observability/webhook'),
+      get('/api/system/retention'),
+      get('/api/auth/tokens').catch(() => ({ items: [] })),
+    ])
+    platform.webhook.enabled = !!wh.enabled
+    platform.webhook.url = wh.url || ''
+    Object.assign(platform.retention, ret || {})
+    platform.tokens = tok.items || []
+  } catch (e) {
+    ElMessage.error(e.message)
+  }
+}
+async function saveWebhook() {
+  platform.webhook.saving = true
+  try {
+    const res = await put('/api/observability/webhook', { enabled: platform.webhook.enabled, url: platform.webhook.url })
+    platform.webhook.enabled = !!res.enabled
+    platform.webhook.url = res.url || ''
+    ElMessage.success('Webhook 设置已保存')
+  } catch (e) {
+    ElMessage.error(e.message)
+  } finally {
+    platform.webhook.saving = false
+  }
+}
+async function testWebhook() {
+  platform.webhook.testing = true
+  platform.webhook.testResult = ''
+  try {
+    const res = await post('/api/observability/webhook/test', { url: platform.webhook.url })
+    platform.webhook.testResult = res.ok ? `测试成功：${res.message}` : `测试失败：${res.message}`
+  } catch (e) {
+    platform.webhook.testResult = `测试失败：${e.message}`
+  } finally {
+    platform.webhook.testing = false
+  }
+}
+async function saveRetention() {
+  platform.retention.saving = true
+  try {
+    const payload = { ...platform.retention }
+    delete payload.saving; delete payload.previewing; delete payload.cleaning; delete payload.previewText
+    const res = await put('/api/system/retention', payload)
+    Object.assign(platform.retention, res || {})
+    ElMessage.success('保留策略已保存')
+  } catch (e) {
+    ElMessage.error(e.message)
+  } finally {
+    platform.retention.saving = false
+  }
+}
+function formatRetentionPreview(res) {
+  const tables = Object.entries(res.tables || {}).filter(([, v]) => v > 0).map(([k, v]) => `${k}:${v}`).join('，')
+  return `待清理：快照目录 ${res.snapshots || 0} 个，备份文件 ${res.backups || 0} 个${tables ? '，数据表 ' + tables : ''}`
+}
+async function previewRetention() {
+  platform.retention.previewing = true
+  try {
+    platform.retention.previewText = formatRetentionPreview(await post('/api/system/retention/preview', {}))
+  } catch (e) {
+    ElMessage.error(e.message)
+  } finally {
+    platform.retention.previewing = false
+  }
+}
+async function cleanRetention() {
+  try {
+    await ElMessageBox.confirm('将按当前已保存的保留策略删除过期快照、日志、会话与备份文件，确定继续吗？', '清理确认', { type: 'warning' })
+  } catch {
+    return
+  }
+  platform.retention.cleaning = true
+  try {
+    const res = await post('/api/system/retention/clean', {})
+    platform.retention.previewText = `清理完成：${formatRetentionPreview(res)}`
+    ElMessage.success('清理完成')
+  } catch (e) {
+    ElMessage.error(e.message)
+  } finally {
+    platform.retention.cleaning = false
+  }
+}
+async function startTotp() {
+  try {
+    const res = await post('/api/auth/totp/setup', {})
+    platform.totp.secret = res.secret || ''
+    ElMessage.success('已生成密钥，请添加到验证器后输入动态码验证')
+  } catch (e) {
+    ElMessage.error(e.message)
+  }
+}
+async function enableTotp() {
+  try {
+    await post('/api/auth/totp/enable', { code: platform.totp.code })
+    if (appState.auth.user) appState.auth.user.totp_enabled = true
+    platform.totp.secret = ''
+    platform.totp.code = ''
+    ElMessage.success('双因子认证已启用')
+  } catch (e) {
+    ElMessage.error(e.message)
+  }
+}
+async function disableTotp() {
+  try {
+    await post('/api/auth/totp/disable', { password: platform.totp.disablePassword })
+    if (appState.auth.user) appState.auth.user.totp_enabled = false
+    platform.totp.disablePassword = ''
+    ElMessage.success('已关闭双因子认证')
+  } catch (e) {
+    ElMessage.error(e.message)
+  }
+}
+async function createToken() {
+  if (!platform.tokenForm.name.trim()) return ElMessage.warning('请输入令牌名称')
+  platform.tokenForm.saving = true
+  try {
+    const res = await post('/api/auth/tokens', {
+      name: platform.tokenForm.name.trim(), role: platform.tokenForm.role, days: platform.tokenForm.days,
+    })
+    platform.newToken = res.token || ''
+    platform.tokenForm.name = ''
+    ElMessage.success('令牌已创建，请立即复制保存')
+    const tok = await get('/api/auth/tokens')
+    platform.tokens = tok.items || []
+  } catch (e) {
+    ElMessage.error(e.message)
+  } finally {
+    platform.tokenForm.saving = false
+  }
+}
+async function revokeToken(row) {
+  try {
+    await ElMessageBox.confirm(`确定吊销令牌「${row.name}」吗？`, '吊销确认', { type: 'warning' })
+    await del(`/api/auth/tokens/${row.id}`)
+    ElMessage.success('令牌已吊销')
+    const tok = await get('/api/auth/tokens')
+    platform.tokens = tok.items || []
+  } catch (e) {
+    if (e !== 'cancel' && e !== 'close') ElMessage.error(e?.message || String(e))
+  }
+}
 
 function applyTemplate(t) {
   llm.api_base = t.api_base
@@ -270,6 +505,7 @@ async function loadAll() {
     if (!llm.system_prompt) llm.system_prompt = t.default_system_prompt
     if (!wecom.network) wecom.network = appState.currentNetwork || appState.networks[0]?.network || ''
     if (!remote.network) remote.network = appState.currentNetwork || appState.networks[0]?.network || ''
+    loadPlatform()
   } catch (e) {
     ElMessage.error(e.message)
   }

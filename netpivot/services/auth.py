@@ -43,6 +43,7 @@ def public_user(row: dict[str, Any] | None) -> dict[str, Any] | None:
         "last_login": row.get("last_login", "") or "",
         "must_change_password": bool(row.get("must_change_password", 0)),
         "password_reset_required": bool(row.get("must_change_password", 0)),
+        "totp_enabled": bool(row.get("totp_enabled", 0)),
     }
 
 
@@ -228,7 +229,7 @@ def _clear_fail(key: str) -> None:
         _login_failures.pop(key, None)
 
 
-def authenticate(username: str, password: str, client_key: str = "") -> dict[str, Any]:
+def authenticate(username: str, password: str, client_key: str = "", otp_code: str = "") -> dict[str, Any]:
     name = (username or "").strip()
     key = _fail_key(name, client_key)
     _ensure_not_locked(key)
@@ -238,8 +239,55 @@ def authenticate(username: str, password: str, client_key: str = "") -> dict[str
         raise ValueError("用户名或密码错误")
     if not row["enabled"]:
         raise ValueError("账号已被禁用，请联系管理员")
+    if row.get("totp_enabled"):
+        from . import totp
+
+        if not totp.verify(row.get("totp_secret") or "", otp_code):
+            _record_fail(key)
+            if not str(otp_code or "").strip():
+                raise ValueError("该账号已开启双因子认证，请输入 6 位动态验证码")
+            raise ValueError("动态验证码不正确或已过期")
     _clear_fail(key)
     return public_user(row)  # type: ignore[return-value]
+
+
+def totp_setup(user_id: int, username: str = "") -> dict[str, Any]:
+    """生成新的 TOTP 密钥（尚未启用，需调用 enable 验证一次动态码后生效）。"""
+    from . import totp
+
+    row = get_user_row(int(user_id))
+    if not row:
+        raise ValueError("用户不存在")
+    secret = totp.generate_secret()
+    with db.session() as conn:
+        conn.execute("UPDATE users SET totp_secret = ?, totp_enabled = 0 WHERE id = ?", (secret, int(user_id)))
+    return {"secret": secret, "enabled": False,
+            "uri": totp.otpauth_uri(secret, row["username"], "NetPivot")}
+
+
+def totp_enable(user_id: int, code: str) -> dict[str, Any]:
+    from . import totp
+
+    row = get_user_row(int(user_id))
+    if not row:
+        raise ValueError("用户不存在")
+    secret = row.get("totp_secret") or ""
+    if not secret:
+        raise ValueError("请先获取绑定密钥")
+    if not totp.verify(secret, code):
+        raise ValueError("动态验证码不正确，请核对手机时间与密钥")
+    db.execute("UPDATE users SET totp_enabled = 1 WHERE id = ?", (int(user_id),))
+    return {"enabled": True}
+
+
+def totp_disable(user_id: int, password: str) -> dict[str, Any]:
+    row = get_user_row(int(user_id))
+    if not row:
+        raise ValueError("用户不存在")
+    if not verify_password(password or "", row["password_hash"]):
+        raise ValueError("密码不正确，无法关闭双因子认证")
+    db.execute("UPDATE users SET totp_secret = '', totp_enabled = 0 WHERE id = ?", (int(user_id),))
+    return {"enabled": False}
 
 
 def change_password(user_id: int, old_password: str, new_password: str) -> None:
@@ -308,7 +356,7 @@ def get_user_by_token(token: str) -> dict[str, Any] | None:
     return {**user, "token": token}
 
 
-def login_and_issue(username: str, password: str, client_key: str = "") -> dict[str, Any]:
-    user = _apply_default_admin_flag(authenticate(username, password, client_key))
+def login_and_issue(username: str, password: str, client_key: str = "", otp_code: str = "") -> dict[str, Any]:
+    user = _apply_default_admin_flag(authenticate(username, password, client_key, otp_code))
     token = issue_token(user["id"])
     return {"token": token, "user": user}

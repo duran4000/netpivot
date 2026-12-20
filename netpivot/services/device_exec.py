@@ -60,9 +60,36 @@ MAX_SESSIONS_PER_USER = 3
 WS_IDLE_TIMEOUT = 600       # 10 分钟无操作自动断开
 WS_MAX_DURATION = 3600      # 单会话最长 1 小时
 
+# 可能修改设备配置的命令特征（管理员执行时需前端二次确认；只读模式仍受白名单限制）
+CONFIG_COMMAND_PATTERNS: list[str] = [
+    r"^\s*(system-view|sys|configure|conf|config)\b",
+    r"^\s*(interface|int)\s+\S+",
+    r"^\s*(vlan|undo\s+vlan)\b",
+    r"^\s*(acl|acl-adv|rule)\b",
+    r"^\s*(ip\s+route|ipv6\s+route|route-static)\b",
+    r"^\s*(stp|spanning-tree)\s+(?!show|display)",
+    r"^\s*(ntp|ntp-service|snmp-agent|snmp-server|info-center|logging)\s+(?!show|display)",
+    r"^\s*(lldp\s+(enable|disable|admin-status))",
+    r"^\s*(port|description|name|speed|duplex)\b",
+    r"^\s*(undo|no)\s+\S+",
+    r"^\s*(set|delete|clear|reset|save|write)\b",
+    r"^\s*(create|add)\s+\S+",
+]
+
 
 class DeviceExecError(Exception):
     """设备命令执行相关业务错误（消息可直接展示给用户）。"""
+
+
+def is_config_command(command: str) -> bool:
+    """粗略判断命令是否可能修改设备配置（用于管理员执行前的二次确认）。"""
+    cmd = (command or "").strip()
+    if not cmd:
+        return False
+    low = cmd.lower()
+    if re.match(r"^(display|displ|displa|disp|dis|show|sho|sh|ping|pin|pi|traceroute|tracert|dir|pwd|more|help|cat|whoami|uname|ifconfig|netstat|arp|route|ip\s+(addr|a|route|r)|version|ver)\b", low):
+        return False
+    return any(re.search(pat, cmd, re.I) for pat in CONFIG_COMMAND_PATTERNS)
 
 
 def validate_command(command: str, *, read_only: bool = False, role: str = "admin") -> str:
@@ -245,17 +272,24 @@ def current_prompt(conn: Any) -> str:
 
 
 # ============ 单次命令执行 ============
+def _target_label(device_id: Any) -> str:
+    dev_hint = db.query_one("SELECT name, ip FROM devices WHERE id = ?", (device_id,)) or {}
+    return f"{dev_hint.get('name') or dev_hint.get('ip') or device_id}({dev_hint.get('ip') or '-'})"
+
+
 def run_once(device_id: Any, command: str, user: dict[str, Any], *, timeout: int = 30,
-             read_only: bool = False) -> dict[str, Any]:
+             read_only: bool = False, confirm: bool = False) -> dict[str, Any]:
     username = (user or {}).get("username", "")
     role = (user or {}).get("role", "requester")
     if role not in ("admin", "maintainer"):
         raise DeviceExecError("当前角色无设备命令执行权限")
     timeout = max(5, min(int(timeout or 30), 120))
-    dev_hint = db.query_one("SELECT name, ip FROM devices WHERE id = ?", (device_id,)) or {}
-    target = f"{dev_hint.get('name') or dev_hint.get('ip') or device_id}({dev_hint.get('ip') or '-'})"
+    target = _target_label(device_id)
     try:
         cmd = validate_command(command, read_only=read_only, role=role)
+        # 管理员完整模式下，可能修改配置的命令需要显式二次确认
+        if role == "admin" and not read_only and not confirm and is_config_command(cmd):
+            raise DeviceExecError("该命令可能修改设备配置，请确认后再次执行（二次确认）")
     except DeviceExecError as exc:
         audit.log("设备命令被拦截", target, f"命令: {str(command or '')[:200]} | {exc}", user)
         raise
@@ -289,6 +323,60 @@ def run_once(device_id: Any, command: str, user: dict[str, Any], *, timeout: int
         "duration_ms": duration_ms,
         "read_only": bool(read_only or role != "admin"),
     }
+
+
+def run_batch(device_ids: list[Any], command: str, user: dict[str, Any], *, timeout: int = 30) -> dict[str, Any]:
+    """多设备并行执行同一条只读查询命令，返回逐台结果用于汇总对比。"""
+    from concurrent.futures import ThreadPoolExecutor
+
+    role = (user or {}).get("role", "requester")
+    if role not in ("admin", "maintainer"):
+        raise DeviceExecError("当前角色无设备命令执行权限")
+    ids: list[int] = []
+    for raw in device_ids or []:
+        try:
+            did = int(raw)
+        except (TypeError, ValueError):
+            continue
+        if did not in ids:
+            ids.append(did)
+    if not ids:
+        raise DeviceExecError("请至少选择一台设备")
+    if len(ids) > 60:
+        raise DeviceExecError("单次批量执行最多选择 60 台设备")
+    timeout = max(5, min(int(timeout or 30), 120))
+    # 批量执行固定使用只读策略校验命令（不允许批量下发配置变更）
+    cmd = validate_command(command, read_only=True, role="maintainer")
+    started = time.time()
+
+    def _one(did: int) -> dict[str, Any]:
+        hint = db.query_one("SELECT id, name, ip, vendor FROM devices WHERE id = ?", (did,)) or {}
+        try:
+            res = run_once(did, cmd, user, timeout=timeout, read_only=True)
+            return {"device_id": did, "name": hint.get("name") or hint.get("ip") or "",
+                    "ip": hint.get("ip") or "", "vendor": hint.get("vendor") or "",
+                    "ok": True, "output": res.get("output", ""),
+                    "duration_ms": res.get("duration_ms", 0), "error": ""}
+        except Exception as exc:  # noqa: BLE001
+            return {"device_id": did, "name": hint.get("name") or hint.get("ip") or "",
+                    "ip": hint.get("ip") or "", "vendor": hint.get("vendor") or "",
+                    "ok": False, "output": "", "duration_ms": 0, "error": str(exc)[:300]}
+
+    results: list[dict[str, Any]] = []
+    with ThreadPoolExecutor(max_workers=max(1, min(8, len(ids)))) as pool:
+        futs = [pool.submit(_one, did) for did in ids]
+        for fut in futs:
+            try:
+                results.append(fut.result())
+            except Exception as exc:  # noqa: BLE001
+                results.append({"device_id": 0, "name": "", "ip": "", "vendor": "", "ok": False,
+                                "output": "", "duration_ms": 0, "error": str(exc)[:300]})
+    results.sort(key=lambda r: (r.get("ip") or "", r.get("device_id") or 0))
+    ok = sum(1 for r in results if r["ok"])
+    audit.log("批量执行设备命令", f"{len(results)} 台设备",
+              f"命令: {cmd} | 成功 {ok}，失败 {len(results) - ok}", user)
+    return {"command": cmd, "total": len(results), "success": ok, "failed": len(results) - ok,
+            "duration_ms": int((time.time() - started) * 1000), "results": results}
 
 
 # ============ 交互式终端票据与会话 ============
@@ -462,6 +550,50 @@ def get_session_detail(session_id: Any, user: dict[str, Any]) -> dict[str, Any]:
         "duration_ms": row.get("duration_ms"), "command_count": row.get("command_count"),
         "status": row.get("status"), "error": row.get("error"),
         "text": format_session_text(row),
+    }
+
+
+def get_session_replay(session_id: Any, user: dict[str, Any]) -> dict[str, Any]:
+    """读取会话回放数据：按时间顺序返回命令/输出/拦截/错误条目。"""
+    import json
+
+    try:
+        sid = int(session_id)
+    except (TypeError, ValueError) as exc:
+        raise DeviceExecError("无效的会话编号") from exc
+    row = db.query_one("SELECT * FROM device_exec_sessions WHERE id = ?", (sid,))
+    if not row:
+        raise DeviceExecError("会话记录不存在")
+    role = (user or {}).get("role", "")
+    username = (user or {}).get("username", "")
+    if role != "admin" and row.get("username") != username:
+        raise PermissionError("仅管理员或会话所属用户可以查看该会话回放")
+    try:
+        items = json.loads(row.get("transcript") or "[]")
+    except Exception:  # noqa: BLE001
+        items = []
+    if not isinstance(items, list):
+        items = []
+    entries: list[dict[str, Any]] = []
+    for it in items:
+        if not isinstance(it, dict):
+            continue
+        entries.append({
+            "ts": it.get("ts", ""),
+            "command": it.get("command", ""),
+            "output": it.get("output") or "",
+            "blocked": it.get("blocked") or "",
+            "error": it.get("error") or "",
+            "ok": not bool(it.get("blocked") or it.get("error")),
+        })
+    return {
+        "id": row.get("id"), "username": row.get("username"), "role": row.get("role"),
+        "device_name": row.get("device_name"), "device_ip": row.get("device_ip"),
+        "vendor": row.get("vendor"), "mode": row.get("mode"),
+        "started_at": row.get("started_at"), "ended_at": row.get("ended_at"),
+        "duration_ms": row.get("duration_ms"), "command_count": row.get("command_count"),
+        "status": row.get("status"), "error": row.get("error"),
+        "items": entries, "truncated": len(entries) == 0 and bool(row.get("transcript")),
     }
 
 

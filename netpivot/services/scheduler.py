@@ -79,13 +79,30 @@ class Scheduler:
                 self.check_once()
             except Exception:  # noqa: BLE001
                 logger.exception("定时采集调度检查失败")
-            try:
-                from . import reports
-
-                reports.maybe_run_scheduled()
-            except Exception:  # noqa: BLE001
-                logger.exception("定时巡检报告检查失败")
+            for label, fn in self._periodic_jobs():
+                try:
+                    fn()
+                except Exception:  # noqa: BLE001
+                    logger.exception("定时任务执行失败: %s", label)
             self._stop.wait(self.interval)
+
+    def _periodic_jobs(self):
+        from . import asset_ops, observability, reports, retention
+
+        def lifecycle_daily():
+            today = datetime.datetime.now().strftime("%Y-%m-%d")
+            if db.get_setting("asset_alert_last_date", "") == today:
+                return
+            db.set_setting("asset_alert_last_date", today)
+            asset_ops.check_lifecycle_alerts()
+
+        return [
+            ("巡检报告", reports.maybe_run_scheduled),
+            ("主动探测", observability.maybe_run_probes),
+            ("SNMP 采集", observability.maybe_run_snmp),
+            ("数据保留清理", retention.maybe_run_scheduled),
+            ("资产生命周期提醒", lifecycle_daily),
+        ]
 
     def check_once(self) -> None:
         now = datetime.datetime.now()

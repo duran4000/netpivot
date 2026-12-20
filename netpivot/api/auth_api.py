@@ -6,7 +6,7 @@ from typing import Any
 from fastapi import APIRouter, Body, Depends, Header, HTTPException, Query, Request
 
 from ..permissions import has_permission
-from ..services import audit, guard
+from ..services import api_tokens, audit, guard
 from ..services import auth as auth_service
 from ..services import registration as reg_service
 
@@ -25,6 +25,9 @@ def _extract_token(authorization: str | None) -> str:
 def get_current_user(authorization: str | None = Header(default=None)) -> dict[str, Any]:
     token = _extract_token(authorization)
     user = auth_service.get_user_by_token(token)
+    if not user:
+        # 会话令牌无效时尝试按 API 令牌认证（仅限集成/只读或管理员显式签发的令牌）
+        user = api_tokens.authenticate(token)
     if not user:
         raise HTTPException(401, "登录已过期，请重新登录", headers={"WWW-Authenticate": "Bearer"})
     return user
@@ -47,7 +50,8 @@ def login(request: Request, payload: dict[str, Any] = Body(...)):
     client_key = guard.client_ip(request)
     username = payload.get("username", "")
     try:
-        res = auth_service.login_and_issue(username, payload.get("password", ""), client_key)
+        res = auth_service.login_and_issue(username, payload.get("password", ""), client_key,
+                                           otp_code=str(payload.get("otp_code") or ""))
     except ValueError as exc:
         audit.log("登录失败", username, str(exc), {"username": username, "role": ""}, ip=client_key)
         guard.note_login_failure(client_key)
@@ -171,3 +175,69 @@ def reject_registration(req_id: int, payload: dict[str, Any] = Body(default={}),
         return res
     except ValueError as exc:
         raise HTTPException(400, str(exc)) from exc
+
+
+# ================= 双因子认证（TOTP） =================
+@router.post("/totp/setup")
+def totp_setup(user: dict[str, Any] = Depends(get_current_user)):
+    if user.get("api_token"):
+        raise HTTPException(400, "API 令牌无法绑定双因子认证")
+    try:
+        res = auth_service.totp_setup(int(user["id"]), user.get("username", ""))
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    audit.log("生成双因子密钥", user.get("username", ""), "待验证启用", user)
+    return res
+
+
+@router.post("/totp/enable")
+def totp_enable(payload: dict[str, Any] = Body(...), user: dict[str, Any] = Depends(get_current_user)):
+    if user.get("api_token"):
+        raise HTTPException(400, "API 令牌无法启用双因子认证")
+    try:
+        res = auth_service.totp_enable(int(user["id"]), str(payload.get("code") or ""))
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    audit.log("启用双因子认证", user.get("username", ""), "", user)
+    return res
+
+
+@router.post("/totp/disable")
+def totp_disable(payload: dict[str, Any] = Body(...), user: dict[str, Any] = Depends(get_current_user)):
+    if user.get("api_token"):
+        raise HTTPException(400, "API 令牌无法关闭双因子认证")
+    try:
+        res = auth_service.totp_disable(int(user["id"]), str(payload.get("password") or ""))
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    audit.log("关闭双因子认证", user.get("username", ""), "", user)
+    return res
+
+
+# ================= 管理员：API 令牌 =================
+@router.get("/tokens")
+def list_api_tokens(user: dict[str, Any] = Depends(require_admin)):
+    return {"items": api_tokens.list_tokens()}
+
+
+@router.post("/tokens")
+def create_api_token(payload: dict[str, Any] = Body(...), user: dict[str, Any] = Depends(require_admin)):
+    try:
+        item, raw = api_tokens.create_token(
+            payload.get("name", ""), role=payload.get("role") or "maintainer",
+            days=int(payload.get("days") or 90), created_by=user.get("username", ""),
+        )
+    except (ValueError, TypeError) as exc:
+        raise HTTPException(400, str(exc)) from exc
+    audit.log("创建 API 令牌", item.get("name", ""), f"角色={item.get('role')} 过期={item.get('expires_at')}", user)
+    return {"ok": True, "token": raw, "item": item}
+
+
+@router.delete("/tokens/{tid}")
+def revoke_api_token(tid: int, user: dict[str, Any] = Depends(require_admin)):
+    try:
+        api_tokens.revoke_token(tid)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    audit.log("吊销 API 令牌", f"#{tid}", "", user)
+    return {"ok": True}

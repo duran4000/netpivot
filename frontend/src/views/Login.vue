@@ -22,6 +22,10 @@
           <el-input v-model="loginForm.password" size="large" type="password" show-password placeholder="密码"
                     autocomplete="current-password" :prefix-icon="Lock" @keyup.enter="doLogin" />
         </el-form-item>
+        <el-form-item v-if="otpRequired">
+          <el-input v-model="otpCode" size="large" placeholder="6 位动态验证码（TOTP）" maxlength="6"
+                    :prefix-icon="Key" @keyup.enter="doLogin" />
+        </el-form-item>
         <el-button type="primary" size="large" class="submit-btn" :loading="loading" @click="doLogin">登 录</el-button>
         <div class="hint-box">
           默认管理员账号：<b>admin</b>，默认密码：<b>netpivot</b>（登录后请尽快修改密码）<br />
@@ -86,7 +90,7 @@ import { reactive, ref } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { ElMessage } from 'element-plus'
 import {
-  User, Lock, Postcard, Phone, OfficeBuilding, ChatDotRound, CircleCheckFilled,
+  User, Lock, Key, Postcard, Phone, OfficeBuilding, ChatDotRound, CircleCheckFilled,
 } from '@element-plus/icons-vue'
 import { get, post } from '../api'
 import { setAuth } from '../store'
@@ -98,6 +102,8 @@ const loading = ref(false)
 const submitted = ref(false)
 const submittedId = ref(null)
 const loginForm = reactive({ username: '', password: '' })
+const otpRequired = ref(false)
+const otpCode = ref('')
 const regForm = reactive({
   username: '', name: '', phone: '', org: '', role: 'maintainer', wecom_account: '', reason: '',
 })
@@ -125,10 +131,15 @@ async function doLogin() {
   }
   loading.value = true
   try {
-    const res = await post('/api/auth/login', { username: loginForm.username.trim(), password: loginForm.password })
+    const res = await post('/api/auth/login', {
+      username: loginForm.username.trim(), password: loginForm.password, otp_code: otpCode.value.trim(),
+    })
+    otpRequired.value = false
+    otpCode.value = ''
     await enterApp(res.token, res.user)
     ElMessage.success(`欢迎回来，${res.user.name || res.user.username}`)
   } catch (e) {
+    if (String(e.message || '').includes('动态验证码')) otpRequired.value = true
     ElMessage.error(e.message)
   } finally {
     loading.value = false

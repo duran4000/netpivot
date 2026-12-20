@@ -30,6 +30,20 @@ def device_exec_run(payload: dict[str, Any] = Body(...), request: Request = None
             payload.get("device_id"), payload.get("command", ""), user,
             timeout=payload.get("timeout") or 30,
             read_only=bool(payload.get("read_only", False)),
+            confirm=bool(payload.get("confirm", False)),
+        )
+    except DeviceExecError as exc:
+        raise HTTPException(400, str(exc)) from exc
+
+
+@router.post("/device-exec/batch")
+def device_exec_batch(payload: dict[str, Any] = Body(...), request: Request = None):
+    """多设备并行执行同一只读命令，返回结果用于横向对比。"""
+    user = _current_user(request)
+    try:
+        return device_exec.run_batch(
+            payload.get("device_ids") or [], payload.get("command", ""), user,
+            timeout=payload.get("timeout") or 30,
         )
     except DeviceExecError as exc:
         raise HTTPException(400, str(exc)) from exc
@@ -67,6 +81,18 @@ def device_exec_session_detail(sid: int, request: Request = None):
     user = _current_user(request)
     try:
         return device_exec.get_session_detail(sid, user)
+    except PermissionError as exc:
+        raise HTTPException(403, str(exc)) from exc
+    except DeviceExecError as exc:
+        raise HTTPException(404, str(exc)) from exc
+
+
+@router.get("/device-exec/sessions/{sid}/replay")
+def device_exec_session_replay(sid: int, request: Request = None):
+    """会话回放：返回逐条命令/输出时间线。"""
+    user = _current_user(request)
+    try:
+        return device_exec.get_session_replay(sid, user)
     except PermissionError as exc:
         raise HTTPException(403, str(exc)) from exc
     except DeviceExecError as exc:

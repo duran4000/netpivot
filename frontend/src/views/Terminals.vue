@@ -1,0 +1,125 @@
+<template>
+  <div class="page">
+    <div class="page-header">
+      <div>
+        <h2 class="page-title">终端画像</h2>
+        <div class="page-subtitle">IP-MAC-交换机端口四位一体台账，识别 OUI 厂商、终端类型与异常（IP 冲突、未登记、绑定不一致、随机 MAC、多接入点）</div>
+      </div>
+      <div class="toolbar-row">
+        <el-button :icon="Refresh" :loading="loading" @click="load">刷新</el-button>
+      </div>
+    </div>
+
+    <div class="stat-grid" style="margin-bottom: 12px">
+      <div class="stat-card"><div class="stat-label">终端总数</div><div class="stat-value">{{ data.summary?.total || 0 }}</div><div class="stat-hint">按 MAC 去重</div></div>
+      <div class="stat-card"><div class="stat-label">异常终端</div><div class="stat-value">{{ data.summary?.with_anomaly || 0 }}</div><div class="stat-hint">存在至少一项异常</div></div>
+      <div class="stat-card"><div class="stat-label">IP 冲突</div><div class="stat-value">{{ anomalyCount('ip_conflict') }}</div><div class="stat-hint">同一 IP 对应多 MAC</div></div>
+      <div class="stat-card"><div class="stat-label">未登记 IP</div><div class="stat-value">{{ anomalyCount('unregistered_ip') }}</div><div class="stat-hint">IPAM 无记录</div></div>
+      <div class="stat-card"><div class="stat-label">绑定不一致</div><div class="stat-value">{{ anomalyCount('ipam_mac_mismatch') }}</div><div class="stat-hint">与 IPAM 绑定 MAC 不符</div></div>
+    </div>
+
+    <div class="card card-pad">
+      <div class="toolbar-row" style="margin-bottom: 10px">
+        <el-select v-model="network" placeholder="全部网络" clearable style="width: 180px" @change="load">
+          <el-option v-for="n in networks" :key="n.network" :label="n.network" :value="n.network" />
+        </el-select>
+        <el-input v-model="keyword" placeholder="搜索 MAC / IP / 主机名 / 交换机 / 端口 / 责任人" clearable style="width: 300px" @keyup.enter="reloadPage">
+          <template #prefix><el-icon><Search /></el-icon></template>
+        </el-input>
+        <el-checkbox v-model="onlyAnomaly" @change="reloadPage">仅看异常终端</el-checkbox>
+        <el-button type="primary" plain @click="reloadPage">查询</el-button>
+        <span class="muted">共 {{ data.total || 0 }} 条</span>
+      </div>
+      <el-table :data="data.items || []" size="small" v-loading="loading" max-height="calc(100vh - 380px)">
+        <el-table-column label="MAC" width="150">
+          <template #default="{ row }"><span class="mono">{{ row.mac_display }}</span></template>
+        </el-table-column>
+        <el-table-column label="IP" width="135">
+          <template #default="{ row }"><span class="mono">{{ row.ip || '-' }}</span></template>
+        </el-table-column>
+        <el-table-column label="主机名 / 责任人" min-width="170" show-overflow-tooltip>
+          <template #default="{ row }">
+            <span>{{ row.hostname || '-' }}</span>
+            <span v-if="row.owner" class="muted"> · {{ row.owner }}</span>
+          </template>
+        </el-table-column>
+        <el-table-column label="厂商 / 类型" width="150">
+          <template #default="{ row }">
+            <div>{{ row.vendor || '-' }}</div>
+            <div class="muted" style="font-size: 12px">{{ row.kind }}</div>
+          </template>
+        </el-table-column>
+        <el-table-column label="接入位置" min-width="220" show-overflow-tooltip>
+          <template #default="{ row }">
+            <template v-if="row.switch_ip">
+              <span>{{ row.switch_name || row.switch_ip }}</span>
+              <span class="mono" style="margin-left: 6px">{{ row.interface }}</span>
+              <el-tag v-if="row.vlan" size="small" effect="plain" style="margin-left: 4px">VLAN {{ row.vlan }}</el-tag>
+            </template>
+            <span v-else class="muted">未定位</span>
+          </template>
+        </el-table-column>
+        <el-table-column label="IPAM 状态" width="100">
+          <template #default="{ row }">
+            <el-tag size="small" effect="plain" :type="row.ipam_status === 'allocated' ? 'success' : row.ipam_status === 'observed' ? 'info' : 'warning'">{{ row.ipam_status || '-' }}</el-tag>
+          </template>
+        </el-table-column>
+        <el-table-column label="异常" min-width="240">
+          <template #default="{ row }">
+            <el-tag v-for="a in row.anomalies" :key="a.key" size="small" :type="a.severity === 'critical' ? 'danger' : a.severity === 'warning' ? 'warning' : 'info'" effect="plain" style="margin: 2px 4px 2px 0">{{ a.label }}</el-tag>
+            <span v-if="!row.anomalies.length" class="muted">正常</span>
+          </template>
+        </el-table-column>
+      </el-table>
+      <div class="toolbar-row" style="justify-content: flex-end; margin-top: 10px">
+        <el-pagination
+          background layout="prev, pager, next, total" :total="data.total || 0"
+          :page-size="pageSize" :current-page="page" @current-change="onPage" />
+      </div>
+    </div>
+  </div>
+</template>
+
+<script setup>
+import { computed, onMounted, ref } from 'vue'
+import { ElMessage } from 'element-plus'
+import { Refresh, Search } from '@element-plus/icons-vue'
+import { get, qs } from '../api'
+import { appState } from '../store'
+
+const networks = computed(() => appState.networks || [])
+const network = ref('')
+const keyword = ref('')
+const onlyAnomaly = ref(false)
+const page = ref(1)
+const pageSize = 100
+const loading = ref(false)
+const data = ref({ items: [], total: 0, summary: {} })
+
+function anomalyCount(key) {
+  return data.value.summary?.anomaly_counts?.[key] || 0
+}
+
+async function load() {
+  loading.value = true
+  try {
+    data.value = await get(`/api/terminals${qs({
+      network: network.value, q: keyword.value.trim(),
+      only_anomaly: onlyAnomaly.value ? 1 : '', page: page.value, page_size: pageSize,
+    })}`)
+  } catch (e) {
+    ElMessage.error(e.message)
+  } finally {
+    loading.value = false
+  }
+}
+function reloadPage() {
+  page.value = 1
+  load()
+}
+function onPage(p) {
+  page.value = p
+  load()
+}
+onMounted(load)
+</script>

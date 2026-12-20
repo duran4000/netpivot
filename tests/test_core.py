@@ -2209,6 +2209,563 @@ class DeviceExecTests(unittest.TestCase):
 REAL_SNAPSHOTS = Path(_REAL_ENV).expanduser() if _REAL_ENV else None
 
 
+class PlatformFeatureTests(unittest.TestCase):
+    """平台扩展功能：配置治理、可观测性、终端画像、工单、资产运维、保留策略、令牌与双因子。"""
+
+    def test_config_governance_api(self):
+        import shutil
+        import uuid
+        from pathlib import Path
+        from fastapi.testclient import TestClient
+        from netpivot import db
+        from netpivot.app import app
+
+        with TestClient(app) as c:
+            ah = OpsFeatureTests._admin(c)
+            net = f"UTCFG_{uuid.uuid4().hex[:6]}"
+            good_cfg = "\n".join([
+                "sysname CORE-SW-01",
+                "ntp-service unicast-server 10.0.0.1",
+                "info-center loghost 10.0.0.2",
+                "stp enable",
+                "snmp-agent community read cipher MyStrong@123",
+                "password cipher xxx",
+            ])
+            bad_cfg = "\n".join([
+                "sysname Huawei",
+                "snmp-agent community read public",
+                "password simple 123456",
+                "telnet server enable",
+            ])
+            try:
+                with db.session() as conn:
+                    conn.execute("""INSERT INTO device_assets(network_name, device_ip, hostname, vendor, model)
+                                    VALUES (?, '10.70.0.1', 'CORE-SW-01', 'huawei', 'S5720')""", (net,))
+                    conn.execute("""INSERT INTO device_assets(network_name, device_ip, hostname, vendor, model)
+                                    VALUES (?, '10.70.0.2', 'EDGE-SW', 'huawei', 'S5720')""", (net,))
+                    conn.execute("INSERT INTO device_configs(network_name, device_ip, config_text) VALUES (?, '10.70.0.1', ?)", (net, good_cfg))
+                    conn.execute("INSERT INTO device_configs(network_name, device_ip, config_text) VALUES (?, '10.70.0.2', ?)", (net, bad_cfg))
+                res = c.get(f"/api/config/compliance?network={net}", headers=ah)
+                self.assertEqual(res.status_code, 200, res.text)
+                data = res.json()
+                by_ip = {d["device_ip"]: d for d in data["devices"]}
+                self.assertEqual(by_ip["10.70.0.1"]["score"], 100)
+                self.assertLess(by_ip["10.70.0.2"]["score"], 100)
+                keys = {v["key"] for v in by_ip["10.70.0.2"]["violations"]}
+                for key in ("snmp_default_community", "plaintext_password", "telnet_enabled", "default_hostname"):
+                    self.assertIn(key, keys)
+                s = c.get(f"/api/config/search?network={net}&q=unicast-server", headers=ah).json()
+                self.assertEqual(s["total"], 1)
+                self.assertEqual(s["items"][0]["device_ip"], "10.70.0.1")
+                tmp = Path(tempfile.mkdtemp(prefix="np_cfgv_"))
+                old_root = db.get_setting("snapshot_root", "")
+                try:
+                    b1 = tmp / net / "20261220_010000_full_snapshot"
+                    b2 = tmp / net / "20261221_010000_full_snapshot"
+                    b1.mkdir(parents=True)
+                    b2.mkdir(parents=True)
+                    (b1 / "10.70.0.1.txt").write_text(
+                        "CORE-SW-01#display current-configuration\nsysname CORE-SW-01\nvlan 10\nCORE-SW-01#display version\nHuawei\n",
+                        encoding="utf-8")
+                    (b2 / "10.70.0.1.txt").write_text(
+                        "CORE-SW-01#display current-configuration\nsysname CORE-SW-01\nvlan 10\nvlan 20\nCORE-SW-01#display version\nHuawei\n",
+                        encoding="utf-8")
+                    db.set_setting("snapshot_root", str(tmp))
+                    versions = c.get(f"/api/config/versions?network={net}&device_ip=10.70.0.1", headers=ah).json()
+                    self.assertEqual([v["batch"] for v in versions["versions"]],
+                                     ["20261221_010000_full_snapshot", "20261220_010000_full_snapshot"])
+                    diff = c.get(
+                        f"/api/config/diff?network={net}&device_ip=10.70.0.1&a=20261220_010000_full_snapshot&b=20261221_010000_full_snapshot",
+                        headers=ah).json()
+                    self.assertTrue(diff["changed"])
+                    self.assertIn("+vlan 20", diff["unified"])
+                    bad = c.get(
+                        f"/api/config/diff?network={net}&device_ip=10.70.0.1&a=../x&b=20261221_010000_full_snapshot",
+                        headers=ah)
+                    self.assertEqual(bad.status_code, 400)
+                finally:
+                    db.set_setting("snapshot_root", old_root)
+                    shutil.rmtree(tmp, ignore_errors=True)
+            finally:
+                db.execute("DELETE FROM device_configs WHERE network_name = ?", (net,))
+                db.execute("DELETE FROM device_assets WHERE network_name = ?", (net,))
+
+    def test_terminals_and_topology_layers(self):
+        import json
+        import uuid
+        from fastapi.testclient import TestClient
+        from netpivot import db
+        from netpivot.app import app
+
+        with TestClient(app) as c:
+            ah = OpsFeatureTests._admin(c)
+            net = f"UTTERM_{uuid.uuid4().hex[:6]}"
+            try:
+                with db.session() as conn:
+                    for ip, host in (("10.71.0.1", "SW-ACCESS-1"), ("10.71.0.2", "SW-ACCESS-2")):
+                        conn.execute(
+                            "INSERT INTO device_assets(network_name, device_ip, hostname, vendor, model) VALUES (?,?,?,?,?)",
+                            (net, ip, host, "huawei", "S5720"))
+                    conn.execute("""INSERT INTO lldp_neighbors(network_name, device_ip, local_interface, remote_device_name, remote_interface, remote_ip)
+                                    VALUES (?, '10.71.0.1', 'GigabitEthernet0/0/1', 'SW-ACCESS-2', 'GigabitEthernet0/0/1', '10.71.0.2')""", (net,))
+                    conn.execute("INSERT INTO mac_table(network_name, device_ip, mac_address, vlan, interface) VALUES (?, '10.71.0.1', '00:00:0C:11:22:33', '10', 'GigabitEthernet0/0/5')", (net,))
+                    conn.execute("INSERT INTO arp_table(network_name, device_ip, ip_address, mac_address, vlan, interface) VALUES (?, '10.71.0.1', '10.71.0.50', '00:00:0C:11:22:33', '10', 'GigabitEthernet0/0/5')", (net,))
+                    conn.execute("INSERT INTO mac_table(network_name, device_ip, mac_address, vlan, interface) VALUES (?, '10.71.0.1', '00:00:0C:11:22:44', '10', 'GigabitEthernet0/0/6')", (net,))
+                    conn.execute("INSERT INTO arp_table(network_name, device_ip, ip_address, mac_address, vlan, interface) VALUES (?, '10.71.0.1', '10.71.0.50', '00:00:0C:11:22:44', '10', 'GigabitEthernet0/0/6')", (net,))
+                    conn.execute("INSERT INTO arp_table(network_name, device_ip, ip_address, mac_address) VALUES (?, '10.71.0.1', '10.71.0.60', '02:11:22:33:44:55')", (net,))
+                    conn.execute("INSERT INTO ip_addresses(network_name, ip_address, status, mac_address, owner) VALUES (?, '10.71.0.50', 'allocated', '00:00:0C:99:99:99', '张三')", (net,))
+                    conn.execute("INSERT INTO interface_table(network_name, device_ip, name, phy_status, proto_status, mode, vlan) VALUES (?, '10.71.0.1', 'GigabitEthernet0/0/5', 'up', 'up', 'access', '10')", (net,))
+                    conn.execute("INSERT INTO interface_table(network_name, device_ip, name, phy_status, proto_status, mode, vlan) VALUES (?, '10.71.0.1', 'GigabitEthernet0/0/1', 'up', 'up', 'trunk', '2 to 6 10')", (net,))
+                    conn.execute("INSERT INTO interface_table(network_name, device_ip, name, phy_status, proto_status, mode, vlan) VALUES (?, '10.71.0.2', 'GigabitEthernet0/0/1', 'up', 'up', 'trunk', '10')", (net,))
+                res = c.get(f"/api/terminals?network={net}&page_size=50", headers=ah)
+                self.assertEqual(res.status_code, 200, res.text)
+                by_mac = {x["mac"]: x for x in res.json()["items"]}
+                term = by_mac["00000c112233"]
+                self.assertEqual(term["vendor"], "Cisco")
+                self.assertEqual(term["switch_ip"], "10.71.0.1")
+                self.assertEqual(term["interface"], "GigabitEthernet0/0/5")
+                keys1 = {a["key"] for a in term["anomalies"]}
+                self.assertIn("ip_conflict", keys1)
+                self.assertIn("ipam_mac_mismatch", keys1)
+                keys2 = {a["key"] for a in by_mac["021122334455"]["anomalies"]}
+                self.assertIn("random_mac", keys2)
+                self.assertIn("unregistered_ip", keys2)
+                only = c.get(f"/api/terminals?network={net}&only_anomaly=1", headers=ah).json()
+                self.assertGreaterEqual(only["total"], 2)
+                vlan = c.get(f"/api/topology/{net}/layers/vlan?vlan_id=10", headers=ah)
+                self.assertEqual(vlan.status_code, 200, vlan.text)
+                vd = vlan.json()
+                self.assertEqual(vd["device_count"], 2)
+                self.assertGreaterEqual(vd["port_count"], 3)
+                self.assertGreaterEqual(vd["edge_count"], 1)
+                self.assertGreaterEqual(vd["terminal_count"], 1)
+                with db.session() as conn:
+                    g1 = {"nodes": [{"id": "n1", "label": "A", "ip": "10.71.0.1"},
+                                    {"id": "n2", "label": "B", "ip": "10.71.0.2"}],
+                          "edges": [{"source": "n1", "target": "n2"}]}
+                    g2 = {"nodes": [{"id": "n1", "label": "A", "ip": "10.71.0.1"},
+                                    {"id": "n2", "label": "B", "ip": "10.71.0.2"},
+                                    {"id": "n3", "label": "C", "ip": "10.71.0.3"}],
+                          "edges": [{"source": "n1", "target": "n2"}]}
+                    c1 = conn.execute("INSERT INTO parse_runs(network_name, started_at, topology_json) VALUES (?, '2026-12-20 10:00:00', ?)", (net, json.dumps(g1)))
+                    c2 = conn.execute("INSERT INTO parse_runs(network_name, started_at, topology_json) VALUES (?, '2026-12-21 10:00:00', ?)", (net, json.dumps(g2)))
+                    rid1, rid2 = c1.lastrowid, c2.lastrowid
+                cmp_res = c.get(f"/api/topology/{net}/compare?from_run={rid1}&to_run={rid2}", headers=ah).json()
+                self.assertEqual(cmp_res["stats"]["nodes_added"], 1)
+                self.assertEqual(cmp_res["diff"]["nodes_added"][0]["label"], "C")
+            finally:
+                for table in ("device_assets", "lldp_neighbors", "mac_table", "arp_table",
+                              "interface_table", "ip_addresses", "parse_runs"):
+                    db.execute(f"DELETE FROM {table} WHERE network_name = ?", (net,))
+
+    def test_tickets_webhook_and_metrics(self):
+        import uuid
+        from unittest import mock
+        from fastapi.testclient import TestClient
+        from netpivot import db
+        from netpivot.app import app
+        from netpivot.services import alerts as alerts_svc
+
+        with TestClient(app) as c:
+            ah = OpsFeatureTests._admin(c)
+            net = f"UTTKT_{uuid.uuid4().hex[:6]}"
+            alert_id = None
+            tid = None
+            try:
+                alert = alerts_svc.create(net, "probe_down", "测试告警", "详情", notify=False)
+                alert_id = alert["id"]
+                t1 = c.post(f"/api/tickets/from-alert/{alert_id}", headers=ah)
+                self.assertEqual(t1.status_code, 200, t1.text)
+                tid = t1.json()["id"]
+                self.assertEqual(t1.json()["source_type"], "alert")
+                t2 = c.post(f"/api/tickets/from-alert/{alert_id}", headers=ah).json()
+                self.assertEqual(t2["id"], tid)
+                upd = c.patch(f"/api/tickets/{tid}", json={"status": "resolved", "resolution": "已修复", "assignee": "张三"}, headers=ah)
+                self.assertEqual(upd.status_code, 200, upd.text)
+                self.assertEqual(upd.json()["status"], "resolved")
+                self.assertEqual(upd.json()["resolved_by"], "admin")
+                listed = c.get(f"/api/tickets?network={net}", headers=ah).json()
+                self.assertEqual(listed["total"], 1)
+                manual = c.post("/api/tickets", json={"title": "人工工单", "priority": "high", "network_name": net}, headers=ah)
+                self.assertEqual(manual.status_code, 200)
+                self.assertEqual(c.post("/api/tickets", json={"title": ""}, headers=ah).status_code, 400)
+                put = c.put("/api/observability/webhook", json={"enabled": True, "url": "http://127.0.0.1:9/hook"}, headers=ah)
+                self.assertEqual(put.status_code, 200)
+                self.assertEqual(c.put("/api/observability/webhook", json={"url": "ftp://x"}, headers=ah).status_code, 400)
+                with mock.patch("netpivot.services.webhook.post_json", return_value=(True, "HTTP 204")):
+                    tw = c.post("/api/observability/webhook/test", headers=ah).json()
+                    self.assertTrue(tw["ok"])
+                m = c.get("/api/metrics", headers=ah)
+                self.assertEqual(m.status_code, 200)
+                self.assertIn("netpivot_devices_total", m.text)
+                self.assertIn("netpivot_tickets_active", m.text)
+            finally:
+                db.execute("DELETE FROM tickets WHERE network_name = ?", (net,))
+                if alert_id:
+                    db.execute("DELETE FROM alerts WHERE id = ?", (alert_id,))
+                db.set_setting("webhook_enabled", "false")
+                db.set_setting("webhook_url", "")
+
+    def test_observability_syslog_probe_port_snmp(self):
+        import socket
+        import time
+        import uuid
+        from unittest import mock
+        from fastapi.testclient import TestClient
+        from netpivot import db
+        from netpivot.app import app
+        from netpivot.services import observability, snmp
+
+        with TestClient(app) as c:
+            ah = OpsFeatureTests._admin(c)
+            net = f"UTOBS_{uuid.uuid4().hex[:6]}"
+            try:
+                parsed = observability.parse_syslog_line(
+                    "<34>Oct 11 22:14:15 mymachine su: 'su root' failed for lonvick on /dev/pts/8")
+                self.assertEqual(parsed["facility"], 4)
+                self.assertEqual(parsed["severity"], 2)
+                self.assertEqual(parsed["host"], "mymachine")
+                self.assertEqual(parsed["app"], "su")
+                # Syslog 接收线程（使用随机 UDP 端口，避免与默认端口冲突）
+                observability.syslog_server.stop()
+                tmp_sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+                tmp_sock.bind(("127.0.0.1", 0))
+                port = tmp_sock.getsockname()[1]
+                tmp_sock.close()
+                self.assertTrue(observability.syslog_server.start(host="127.0.0.1", port=port))
+                try:
+                    sender = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+                    sender.sendto(b"<131>Dec 21 02:00:00 SW-CORE kernel: link error detected on GE0/0/9", ("127.0.0.1", port))
+                    sender.close()
+                    got = None
+                    for _ in range(30):
+                        time.sleep(0.05)
+                        got = db.query_one("SELECT * FROM syslog_events WHERE host = 'SW-CORE' ORDER BY id DESC LIMIT 1")
+                        if got:
+                            break
+                    self.assertIsNotNone(got)
+                    self.assertIn("link error", got["message"])
+                    alert = db.query_one("SELECT * FROM alerts WHERE rule_key = 'syslog_keyword' AND object_id LIKE 'SW-CORE|%' ORDER BY id DESC LIMIT 1")
+                    self.assertIsNotNone(alert)
+                finally:
+                    observability.syslog_server.stop()
+                # 主动探测：一个成功（本地 TCP 监听），一个失败（未监听端口）
+                srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+                srv.bind(("127.0.0.1", 0))
+                srv.listen(1)
+                good_port = srv.getsockname()[1]
+                tmp2 = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+                tmp2.bind(("127.0.0.1", 0))
+                bad_port = tmp2.getsockname()[1]
+                tmp2.close()
+                try:
+                    targets = [
+                        {"name": "本地服务", "target": "127.0.0.1", "method": "tcp", "port": good_port},
+                        {"name": "关闭端口", "target": "127.0.0.1", "method": "tcp", "port": bad_port},
+                    ]
+                    put = c.put("/api/observability/probes", json={"targets": targets, "interval_minutes": 5}, headers=ah)
+                    self.assertEqual(put.status_code, 200, put.text)
+                    run = c.post("/api/observability/probes/run", headers=ah).json()
+                    self.assertEqual(run["ok"], 1)
+                    self.assertEqual(run["failed"], 1)
+                    ov = c.get("/api/observability/probes", headers=ah).json()
+                    self.assertEqual(len(ov["targets"]), 2)
+                    self.assertIsNotNone(ov["targets"][0]["latest"])
+                    down_alert = db.query_one("SELECT * FROM alerts WHERE rule_key = 'probe_down' AND object_id = '127.0.0.1' AND status = 'open'")
+                    self.assertIsNotNone(down_alert)
+                finally:
+                    srv.close()
+                    db.set_setting("probe_targets", "[]")
+                    db.execute("DELETE FROM probe_results WHERE target = '127.0.0.1'")
+                    db.execute("DELETE FROM alerts WHERE rule_key = 'probe_down'")
+                # 端口指标趋势
+                with db.session() as conn:
+                    conn.execute("INSERT INTO interface_table(network_name, device_ip, name, phy_status, proto_status, in_util, out_util) VALUES (?, '10.72.0.1', 'GE0/0/1', 'up', 'up', 12.5, 3.2)", (net,))
+                self.assertEqual(observability.record_port_metrics(net), 1)
+                tr = c.get(f"/api/observability/ports/trend?network={net}&device_ip=10.72.0.1&interface=GE0/0/1", headers=ah).json()
+                self.assertEqual(len(tr["items"]), 1)
+                self.assertAlmostEqual(tr["items"][0]["in_util"], 12.5)
+                top = c.get(f"/api/observability/ports/top?network={net}", headers=ah).json()
+                self.assertEqual(top["items"][0]["interface"], "GE0/0/1")
+                # SNMP 编解码与轮询（mock 传输层）
+                oid = "1.3.6.1.2.1.1.5.0"
+                req = snmp.build_get_request("public", [oid], 42)
+                self.assertTrue(req.startswith(b"\x30"))
+                vb = snmp._tlv(0x30, snmp._encode_oid(oid) + snmp._tlv(0x04, b"TEST-SNMP"))
+                pdu = snmp._tlv(0xA2, snmp._encode_int(42) + snmp._encode_int(0) + snmp._encode_int(0) + snmp._tlv(0x30, vb))
+                resp = snmp._tlv(0x30, snmp._encode_int(1) + snmp._tlv(0x04, b"public") + pdu)
+                err, items = snmp.parse_response(resp)
+                self.assertEqual(err, 0)
+                self.assertEqual(items[0][0], oid)
+                self.assertEqual(items[0][2], "TEST-SNMP")
+                fake = {"ok": True, "values": {oid: {"type": "str", "value": "TEST-SNMP"}}, "error": "", "latency_ms": 1.0}
+                with mock.patch("netpivot.services.snmp.get", return_value=fake):
+                    polled = observability.run_snmp([
+                        {"name": "SW", "host": "10.72.0.9", "port": 161, "community": "public",
+                         "oids": [{"key": "sysName", "oid": oid}]}
+                    ])
+                self.assertEqual(polled["ok"], 1)
+                row = db.query_one("SELECT * FROM snmp_samples WHERE target = '10.72.0.9' AND metric = 'sysName' ORDER BY id DESC LIMIT 1")
+                self.assertEqual(row["text_value"], "TEST-SNMP")
+            finally:
+                db.execute("DELETE FROM syslog_events WHERE host = 'SW-CORE'")
+                db.execute("DELETE FROM alerts WHERE rule_key IN ('syslog_keyword','probe_down')")
+                db.execute("DELETE FROM port_metric_samples WHERE network_name = ?", (net,))
+                db.execute("DELETE FROM interface_table WHERE network_name = ?", (net,))
+                db.execute("DELETE FROM snmp_samples WHERE target = '10.72.0.9'")
+                db.set_setting("probe_targets", "[]")
+                db.set_setting("snmp_targets", "[]")
+
+    def test_retention_cleanup(self):
+        import os
+        import shutil
+        import time
+        import uuid
+        from pathlib import Path
+        from fastapi.testclient import TestClient
+        from netpivot import config, db
+        from netpivot.app import app
+        from netpivot.services import retention
+
+        with TestClient(app) as c:
+            ah = OpsFeatureTests._admin(c)
+            net = f"UTRET_{uuid.uuid4().hex[:6]}"
+            tmp = Path(tempfile.mkdtemp(prefix="np_ret_"))
+            old_root = db.get_setting("snapshot_root", "")
+            old_settings = {k: db.get_setting(k, "") for k in retention.RETENTION_KEYS}
+            bak = None
+            try:
+                old_batch = tmp / net / "20200101_000000_full_snapshot"
+                old_batch.mkdir(parents=True)
+                f_old = old_batch / "1.1.1.1.txt"
+                f_old.write_text("x", encoding="utf-8")
+                old_ts = time.time() - 200 * 86400
+                os.utime(f_old, (old_ts, old_ts))
+                os.utime(old_batch, (old_ts, old_ts))
+                new_batch = tmp / net / "20261220_000000_full_snapshot"
+                new_batch.mkdir(parents=True)
+                (new_batch / "1.1.1.1.txt").write_text("y", encoding="utf-8")
+                db.set_setting("snapshot_root", str(tmp))
+                db.execute("INSERT INTO backup_logs(task_id, network_name, start_time, end_time, status) VALUES (0, ?, '2020-01-01 00:00:00', '2020-01-01 00:01:00', 'success')", (net,))
+                db.execute("INSERT INTO device_exec_sessions(username, started_at, status) VALUES ('ret_olduser', '2020-01-01 00:00:00', 'closed')")
+                db.execute("INSERT INTO syslog_events(host, message, received_at) VALUES ('RET_OLDHOST', 'old', '2020-01-01 00:00:00')")
+                config.BACKUP_DIR.mkdir(parents=True, exist_ok=True)
+                bak = config.BACKUP_DIR / f"old_{uuid.uuid4().hex[:6]}.db"
+                bak.write_bytes(b"x")
+                os.utime(bak, (old_ts, old_ts))
+                for key, default in retention.RETENTION_KEYS.items():
+                    db.set_setting(key, str(default))
+                prev = retention.preview()
+                self.assertGreaterEqual(prev["snapshots"], 1)
+                self.assertGreaterEqual(prev["tables"]["backup_logs"], 1)
+                res = retention.cleanup(dry_run=False)
+                self.assertGreaterEqual(res["snapshots"], 1)
+                self.assertFalse(old_batch.exists())
+                self.assertTrue(new_batch.exists())
+                self.assertFalse(bak.exists())
+                self.assertIsNone(db.query_one("SELECT 1 AS x FROM backup_logs WHERE network_name = ?", (net,)))
+                self.assertIsNone(db.query_one("SELECT 1 AS x FROM device_exec_sessions WHERE username = 'ret_olduser'"))
+                self.assertIsNone(db.query_one("SELECT 1 AS x FROM syslog_events WHERE host = 'RET_OLDHOST'"))
+                got = c.get("/api/system/retention", headers=ah)
+                self.assertEqual(got.status_code, 200)
+                self.assertIn("retention_snapshot_days", got.json())
+                put = c.put("/api/system/retention", json={"enabled": False, "retention_snapshot_days": 120}, headers=ah)
+                self.assertEqual(put.status_code, 200)
+                self.assertEqual(put.json()["retention_snapshot_days"], 120)
+                dry = c.post("/api/system/retention/preview", headers=ah)
+                self.assertEqual(dry.status_code, 200)
+            finally:
+                db.set_setting("snapshot_root", old_root)
+                for key, val in old_settings.items():
+                    db.set_setting(key, val)
+                db.set_setting("retention_enabled", "false")
+                db.execute("DELETE FROM backup_logs WHERE network_name = ?", (net,))
+                db.execute("DELETE FROM device_exec_sessions WHERE username = 'ret_olduser'")
+                db.execute("DELETE FROM syslog_events WHERE host = 'RET_OLDHOST'")
+                if bak and bak.exists():
+                    bak.unlink()
+                shutil.rmtree(tmp, ignore_errors=True)
+
+    def test_assets_csv_lifecycle_and_discovery(self):
+        import datetime
+        import uuid
+        from unittest import mock
+        from fastapi.testclient import TestClient
+        from netpivot import db
+        from netpivot.app import app
+        from netpivot.services import asset_ops
+
+        with TestClient(app) as c:
+            ah = OpsFeatureTests._admin(c)
+            net = f"UTAST_{uuid.uuid4().hex[:6]}"
+            ip = "10.73.9.9"
+            try:
+                csv_text = f"ip,name,vendor,device_type,description,network\n{ip},CSV-SW-1,tplink,access,导入测试,{net}\n"
+                res = c.post("/api/assets/devices/import", json={"csv": csv_text}, headers=ah)
+                self.assertEqual(res.status_code, 200, res.text)
+                st = res.json()
+                self.assertEqual(st["created"], 1)
+                self.assertGreaterEqual(st["linked"], 1)
+                self.assertEqual(st["networks_created"], 1)
+                dev = db.query_one(
+                    """SELECT d.*, n.name AS net FROM devices d
+                       JOIN network_devices nd ON nd.device_id = d.id
+                       JOIN networks n ON n.id = nd.network_id WHERE d.ip = ?""", (ip,))
+                self.assertEqual(dev["vendor"], "tplink")
+                self.assertEqual(dev["net"], net)
+                st2 = c.post("/api/assets/devices/import", json={"csv": f"ip,name,description\n{ip},CSV-SW-1-新,更新描述\n"}, headers=ah).json()
+                self.assertEqual(st2["updated"], 1)
+                self.assertEqual(db.query_one("SELECT description FROM devices WHERE ip = ?", (ip,))["description"], "更新描述")
+                exp = c.get(f"/api/assets/devices/export?network={net}", headers=ah)
+                self.assertEqual(exp.status_code, 200)
+                self.assertIn(ip, exp.text)
+                self.assertIn("CSV-SW-1-新", exp.text)
+                db.execute("INSERT INTO device_assets(network_name, device_ip, hostname, vendor, model) VALUES (?, ?, 'CSV-SW-1', 'tplink', 'TL-SG3428')", (net, ip))
+                eol = (datetime.date.today() + datetime.timedelta(days=10)).strftime("%Y-%m-%d")
+                put = c.put("/api/assets/lifecycle", json={
+                    "network_name": net, "device_ip": ip, "location": "A栋3楼机柜",
+                    "owner": "李四", "warranty_until": eol, "eol_date": eol,
+                }, headers=ah)
+                self.assertEqual(put.status_code, 200, put.text)
+                lst = c.get(f"/api/assets/lifecycle?network={net}", headers=ah).json()
+                item = lst["items"][0]
+                self.assertEqual(item["location"], "A栋3楼机柜")
+                self.assertEqual(len(item["flags"]), 2)
+                self.assertEqual(lst["expiring"], 1)
+                chk = asset_ops.check_lifecycle_alerts()
+                self.assertGreaterEqual(chk["flagged"], 2)
+                a = db.query_one("SELECT * FROM alerts WHERE rule_key = 'asset_eol' AND object_id = ? AND status = 'open'", (ip,))
+                self.assertIsNotNone(a)
+                self.assertEqual(c.put("/api/assets/lifecycle", json={"network_name": net, "device_ip": ip, "eol_date": "2026/01/01"}, headers=ah).status_code, 400)
+                with mock.patch("netpivot.services.discovery.scan_cidr",
+                                return_value=[{"ip": "10.74.0.1", "ports": [22, 23]}, {"ip": "10.74.0.2", "ports": [80]}]):
+                    sc = c.post("/api/discovery/scan", json={"network": net, "cidr": "10.74.0.0/29"}, headers=ah)
+                    self.assertEqual(sc.status_code, 200, sc.text)
+                    sd = sc.json()
+                self.assertEqual(sd["found"], 2)
+                self.assertEqual(sd["unknown"], 2)
+                last = c.get("/api/discovery/last", headers=ah).json()
+                self.assertEqual(last["cidr"], "10.74.0.0/29")
+                self.assertEqual(len(last["items"]), 2)
+                scans = c.get("/api/discovery/scans", headers=ah).json()
+                self.assertGreaterEqual(len(scans["items"]), 1)
+                self.assertEqual(c.post("/api/discovery/scan", json={"cidr": "999.1.1.0/24"}, headers=ah).status_code, 400)
+            finally:
+                db.execute("DELETE FROM device_assets WHERE network_name = ?", (net,))
+                db.execute("DELETE FROM asset_lifecycle WHERE network_name = ?", (net,))
+                db.execute("DELETE FROM alerts WHERE rule_key IN ('asset_eol','asset_warranty') AND object_id = ?", (ip,))
+                db.execute("DELETE FROM discovery_scans WHERE network_name = ?", (net,))
+                d = db.query_one("SELECT id FROM devices WHERE ip = ?", (ip,))
+                n = db.query_one("SELECT id FROM networks WHERE name = ?", (net,))
+                if d:
+                    db.execute("DELETE FROM network_devices WHERE device_id = ?", (d["id"],))
+                    db.execute("DELETE FROM devices WHERE id = ?", (d["id"],))
+                if n:
+                    db.execute("DELETE FROM network_devices WHERE network_id = ?", (n["id"],))
+                    db.execute("DELETE FROM networks WHERE id = ?", (n["id"],))
+
+    def test_api_tokens_and_totp(self):
+        import uuid
+        from fastapi.testclient import TestClient
+        from netpivot import db
+        from netpivot.app import app
+        from netpivot.services import totp as totp_svc
+
+        with TestClient(app) as c:
+            ah = OpsFeatureTests._admin(c)
+            secret = "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ"
+            self.assertEqual(totp_svc.totp(secret, for_time=59), "287082")
+            self.assertTrue(totp_svc.verify(secret, "287082", for_time=59))
+            self.assertFalse(totp_svc.verify(secret, "000000", for_time=59, window=0))
+            tok_res = c.post("/api/auth/tokens", json={"name": "监控采集", "role": "maintainer", "days": 30}, headers=ah)
+            self.assertEqual(tok_res.status_code, 200, tok_res.text)
+            raw = tok_res.json()["token"]
+            tid = tok_res.json()["item"]["id"]
+            self.assertTrue(raw.startswith("np_"))
+            self.assertIsNone(db.query_one("SELECT 1 AS x FROM api_tokens WHERE token_hash = ?", (raw,)))
+            th = {"Authorization": f"Bearer {raw}"}
+            self.assertEqual(c.get("/api/overview", headers=th).status_code, 200)
+            self.assertEqual(c.get("/api/metrics", headers=th).status_code, 200)
+            self.assertEqual(c.post("/api/networks", json={"name": "X"}, headers=th).status_code, 403)
+            self.assertEqual(c.get("/api/auth/tokens", headers=th).status_code, 403)
+            self.assertEqual(c.delete(f"/api/auth/tokens/{tid}", headers=ah).status_code, 200)
+            self.assertEqual(c.get("/api/overview", headers=th).status_code, 401)
+            uname = f"totp_{uuid.uuid4().hex[:6]}"
+            pw = "NetPivot@2026!"
+            cu = c.post("/api/auth/users", json={"username": uname, "password": pw, "role": "maintainer"}, headers=ah)
+            self.assertEqual(cu.status_code, 200, cu.text)
+            uid = cu.json()["user"]["id"]
+            try:
+                login = c.post("/api/auth/login", json={"username": uname, "password": pw}).json()
+                lh = {"Authorization": f"Bearer {login['token']}"}
+                setup = c.post("/api/auth/totp/setup", headers=lh)
+                self.assertEqual(setup.status_code, 200, setup.text)
+                sec = setup.json()["secret"]
+                self.assertNotEqual(c.post("/api/auth/totp/enable", json={"code": "000000"}, headers=lh).status_code, 200)
+                en = c.post("/api/auth/totp/enable", json={"code": totp_svc.totp(sec)}, headers=lh)
+                self.assertEqual(en.status_code, 200, en.text)
+                r1 = c.post("/api/auth/login", json={"username": uname, "password": pw})
+                self.assertEqual(r1.status_code, 400)
+                self.assertIn("动态验证码", r1.json()["detail"])
+                r2 = c.post("/api/auth/login", json={"username": uname, "password": pw, "otp_code": totp_svc.totp(sec)})
+                self.assertEqual(r2.status_code, 200, r2.text)
+                lh2 = {"Authorization": f"Bearer {r2.json()['token']}"}
+                self.assertEqual(c.post("/api/auth/totp/disable", json={"password": "wrong"}, headers=lh2).status_code, 400)
+                self.assertEqual(c.post("/api/auth/totp/disable", json={"password": pw}, headers=lh2).status_code, 200)
+                self.assertEqual(c.post("/api/auth/login", json={"username": uname, "password": pw}).status_code, 200)
+            finally:
+                c.delete(f"/api/auth/users/{uid}", headers=ah)
+
+    def test_batch_exec_confirm_and_session_replay(self):
+        import json
+        from unittest import mock
+        from fastapi.testclient import TestClient
+        from netpivot import db
+        from netpivot.app import app
+        from netpivot.services import device_exec
+
+        with TestClient(app) as c:
+            ah = OpsFeatureTests._admin(c)
+            self.assertTrue(device_exec.is_config_command("system-view"))
+            self.assertTrue(device_exec.is_config_command("interface GigabitEthernet0/0/1"))
+            self.assertFalse(device_exec.is_config_command("display version"))
+            self.assertFalse(device_exec.is_config_command("show running-config"))
+            admin_user = {"username": "admin", "role": "admin", "id": 1}
+            with self.assertRaises(device_exec.DeviceExecError) as ctx:
+                device_exec.run_once(99999, "system-view", admin_user)
+            self.assertIn("二次确认", str(ctx.exception))
+
+            def fake_once(did, cmd, user, *, timeout=30, read_only=False, confirm=False):
+                return {"ok": True, "device": {"id": did}, "command": cmd, "output": f"out-{did}",
+                        "duration_ms": 5, "read_only": True}
+
+            with mock.patch.object(device_exec, "run_once", side_effect=fake_once):
+                batch = device_exec.run_batch([101, 102], "display version", admin_user)
+            self.assertEqual(batch["total"], 2)
+            self.assertEqual(batch["success"], 2)
+            self.assertEqual({r["output"] for r in batch["results"]}, {"out-101", "out-102"})
+            with self.assertRaises(device_exec.DeviceExecError):
+                device_exec.run_batch([101], "system-view", admin_user)
+            transcript = json.dumps([
+                {"ts": "2026-12-21 02:00:00", "command": "display version", "output": "VRP software"},
+                {"ts": "2026-12-21 02:00:01", "command": "reboot", "blocked": "安全策略禁止重启/关机/重置类命令"},
+            ], ensure_ascii=False)
+            sid = db.execute(
+                """INSERT INTO device_exec_sessions(username, role, device_name, device_ip, mode, status, transcript)
+                   VALUES ('admin', 'admin', 'SW-REPLAY', '10.75.0.1', 'full', 'closed', ?)""", (transcript,))
+            try:
+                rp = c.get(f"/api/device-exec/sessions/{sid}/replay", headers=ah)
+                self.assertEqual(rp.status_code, 200, rp.text)
+                data = rp.json()
+                self.assertEqual(data["device_name"], "SW-REPLAY")
+                self.assertEqual(len(data["items"]), 2)
+                self.assertTrue(data["items"][0]["ok"])
+                self.assertFalse(data["items"][1]["ok"])
+                self.assertIn("安全策略禁止", data["items"][1]["blocked"])
+            finally:
+                db.execute("DELETE FROM device_exec_sessions WHERE id = ?", (sid,))
+
+
 @unittest.skipUnless(REAL_SNAPSHOTS is not None and REAL_SNAPSHOTS.exists(),
                      "未设置 NETPIVOT_REAL_SNAPSHOTS 或目录不存在，跳过真实快照解析测试")
 class RealSnapshotTests(unittest.TestCase):

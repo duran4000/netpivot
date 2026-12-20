@@ -86,6 +86,7 @@
           </div>
           <div class="ac-actions">
             <el-button size="small" plain @click="goDiagnose(a)">排障</el-button>
+            <el-button v-if="isAdmin" size="small" type="warning" plain @click="toTicket(a)">转工单</el-button>
             <template v-if="isAdmin && a.status !== 'closed'">
               <el-button v-if="a.status === 'open'" size="small" type="primary" plain @click="ack(a)">确认</el-button>
               <el-button size="small" type="danger" plain @click="close(a)">关闭</el-button>
@@ -180,6 +181,14 @@ async function close(a) {
     ElMessage.success('已关闭告警')
     await load()
     refreshOverview().catch(() => {})
+  } catch (e) {
+    ElMessage.error(e.message)
+  }
+}
+async function toTicket(a) {
+  try {
+    const row = await post(`/api/tickets/from-alert/${a.id}`, {})
+    ElMessage.success(`已转为工单 #${row.id}，可在「工单中心」跟踪处理`)
   } catch (e) {
     ElMessage.error(e.message)
   }

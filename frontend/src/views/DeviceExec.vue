@@ -152,13 +152,63 @@
             <el-table-column label="备注" min-width="140">
               <template #default="{ row }"><span class="muted">{{ row.error || '-' }}</span></template>
             </el-table-column>
-            <el-table-column label="操作" width="150" fixed="right">
+            <el-table-column label="操作" width="220" fixed="right">
               <template #default="{ row }">
                 <el-button link type="primary" size="small" @click="openSessionLog(row)">查看日志</el-button>
+                <el-button link type="primary" size="small" @click="openReplay(row)">回放</el-button>
                 <el-button link type="primary" size="small" @click="copySessionLog(row)">复制</el-button>
               </template>
             </el-table-column>
           </el-table>
+        </el-tab-pane>
+
+        <!-- 批量只读命令 -->
+        <el-tab-pane label="批量只读命令" name="batch">
+          <div class="cmd-row">
+            <el-select v-model="batchIds" multiple filterable collapse-tags collapse-tags-tooltip placeholder="选择多台设备（最多 60 台）" style="width: 420px">
+              <el-option v-for="d in devices" :key="d.id" :label="`${d.name || d.ip} · ${d.ip}`" :value="d.id" />
+            </el-select>
+            <el-input v-model="batchCommand" placeholder="只读命令，例如 display version / show ip interface brief" clearable class="mono cmd-input" @keyup.enter="runBatch">
+              <template #prefix><el-icon><CaretRight /></el-icon></template>
+            </el-input>
+            <el-input-number v-model="batchTimeout" :min="5" :max="120" :step="5" size="default" style="width: 110px" />
+            <el-button type="primary" :icon="VideoPlay" :loading="batchRunning" :disabled="!batchIds.length || !batchCommand.trim()" @click="runBatch">批量执行</el-button>
+          </div>
+          <div class="quick-cmds">
+            <span class="muted">常用查询：</span>
+            <el-tag v-for="c in batchQuickCommands" :key="c" size="small" class="quick-tag" @click="batchCommand = c">{{ c }}</el-tag>
+            <span class="muted" style="margin-left: 8px">批量模式固定只读策略，禁止配置类命令；相同命令并行采集后横向对比输出</span>
+          </div>
+          <template v-if="batchResult">
+            <div class="output-head">
+              <div class="oh-left">
+                <span class="mono">{{ batchResult.command }}</span>
+                <el-tag size="small" type="success" effect="plain">成功 {{ batchResult.success }}</el-tag>
+                <el-tag v-if="batchResult.failed" size="small" type="danger" effect="plain">失败 {{ batchResult.failed }}</el-tag>
+                <span class="muted">总耗时 {{ batchResult.duration_ms }} ms</span>
+              </div>
+              <div class="oh-right">
+                <el-button link type="primary" size="small" @click="copyBatchSummary">复制汇总</el-button>
+              </div>
+            </div>
+            <el-table :data="batchResult.results" size="small" max-height="52vh">
+              <el-table-column type="expand">
+                <template #default="{ row }">
+                  <pre class="session-log" style="max-height: 300px">{{ row.ok ? (row.output || '(无输出)') : '[失败] ' + row.error }}</pre>
+                </template>
+              </el-table-column>
+              <el-table-column label="设备" min-width="180">
+                <template #default="{ row }"><span class="mono">{{ row.name }}</span> <span class="muted mono">{{ row.ip }}</span></template>
+              </el-table-column>
+              <el-table-column label="状态" width="90">
+                <template #default="{ row }"><el-tag size="small" :type="row.ok ? 'success' : 'danger'">{{ row.ok ? '成功' : '失败' }}</el-tag></template>
+              </el-table-column>
+              <el-table-column label="耗时" width="90"><template #default="{ row }">{{ row.duration_ms }} ms</template></el-table-column>
+              <el-table-column label="输出摘要 / 错误" min-width="280" show-overflow-tooltip>
+                <template #default="{ row }">{{ row.ok ? (row.output || '').split('\n').slice(0, 3).join(' ') : row.error }}</template>
+              </el-table-column>
+            </el-table>
+          </template>
         </el-tab-pane>
       </el-tabs>
     </div>
@@ -171,12 +221,33 @@
         <el-button @click="logDialog.visible = false">关闭</el-button>
       </template>
     </el-dialog>
+
+    <el-dialog v-model="replayDialog.visible" :title="replayDialog.title" width="860px">
+      <div v-if="replayDialog.loading" class="muted">加载回放数据...</div>
+      <template v-else>
+        <div class="muted" style="margin-bottom: 8px">
+          共 {{ replayDialog.items.length }} 条命令记录；模式：{{ replayDialog.mode === 'full' ? '完整' : '只读' }}，时长 {{ ((replayDialog.duration_ms || 0) / 1000).toFixed(1) }} s
+        </div>
+        <div v-if="!replayDialog.items.length" class="muted">该会话没有可回放的命令记录</div>
+        <div v-for="(it, i) in replayDialog.items" :key="i" class="replay-item" :class="{ blocked: !it.ok }">
+          <div class="replay-cmd">
+            <span class="muted mono">{{ it.ts }}</span>
+            <span class="mono replay-line">$ {{ it.command }}</span>
+            <el-tag v-if="!it.ok" size="small" type="danger" effect="plain">{{ it.blocked ? '被拦截' : '失败' }}</el-tag>
+          </div>
+          <pre v-if="it.blocked" class="replay-out err">{{ it.blocked }}</pre>
+          <pre v-else-if="it.error" class="replay-out err">{{ it.error }}</pre>
+          <pre v-else class="replay-out">{{ it.output || '(无输出)' }}</pre>
+        </div>
+      </template>
+      <template #footer><el-button @click="replayDialog.visible = false">关闭</el-button></template>
+    </el-dialog>
   </div>
 </template>
 
 <script setup>
 import { computed, nextTick, onActivated, onBeforeUnmount, onDeactivated, onMounted, reactive, ref, watch } from 'vue'
-import { ElMessage } from 'element-plus'
+import { ElMessage, ElMessageBox } from 'element-plus'
 import {
   Refresh, CaretRight, VideoPlay, Delete, Connection, SwitchButton, Monitor, CopyDocument, Download,
 } from '@element-plus/icons-vue'
@@ -269,21 +340,87 @@ async function runOnce() {
   running.value = true
   errorOutput.value = ''
   try {
-    const res = await post('/api/device-exec/run', {
-      device_id: deviceId.value, command: cmd, timeout: timeout.value,
-      read_only: !isAdmin.value,
-    })
+    let res
+    try {
+      res = await post('/api/device-exec/run', {
+        device_id: deviceId.value, command: cmd, timeout: timeout.value,
+        read_only: !isAdmin.value,
+      })
+    } catch (e) {
+      if (String(e.message || '').includes('二次确认')) {
+        await ElMessageBox.confirm(
+          `命令「${cmd}」可能修改设备配置，目标：${currentDevice.value?.name || currentDevice.value?.ip}。确定继续执行吗？`,
+          '高危/配置命令二次确认', { type: 'warning', confirmButtonText: '确认执行', cancelButtonText: '取消' },
+        )
+        res = await post('/api/device-exec/run', {
+          device_id: deviceId.value, command: cmd, timeout: timeout.value,
+          read_only: !isAdmin.value, confirm: true,
+        })
+      } else {
+        throw e
+      }
+    }
     lastResult.value = res
     if (!history.value.includes(cmd)) {
       history.value.unshift(cmd)
       if (history.value.length > 20) history.value.pop()
     }
   } catch (e) {
+    if (e === 'cancel' || e === 'close') return
     lastResult.value = null
     errorOutput.value = `[执行失败]\n${e.message}`
     ElMessage.error(e.message)
   } finally {
     running.value = false
+  }
+}
+
+// ---------- 批量只读命令 ----------
+const batchIds = ref([])
+const batchCommand = ref('')
+const batchTimeout = ref(30)
+const batchRunning = ref(false)
+const batchResult = ref(null)
+const batchQuickCommands = ['display version', 'display interface brief', 'display arp', 'display lldp neighbor brief', 'show version', 'show ip interface brief', 'show arp', 'show lldp neighbors']
+async function runBatch() {
+  if (!batchIds.value.length) return ElMessage.warning('请先选择设备')
+  if (!batchCommand.value.trim()) return ElMessage.warning('请输入命令')
+  batchRunning.value = true
+  batchResult.value = null
+  try {
+    batchResult.value = await post('/api/device-exec/batch', {
+      device_ids: batchIds.value, command: batchCommand.value.trim(), timeout: batchTimeout.value,
+    })
+  } catch (e) {
+    ElMessage.error(e.message)
+  } finally {
+    batchRunning.value = false
+  }
+}
+async function copyBatchSummary() {
+  if (!batchResult.value) return
+  const rows = batchResult.value.results.map((r) => `### ${r.name} (${r.ip}) ${r.ok ? '成功' : '失败: ' + r.error}\n${r.output || ''}`)
+  await copyLogText(`# 批量命令：${batchResult.value.command}\n\n${rows.join('\n\n')}`, '批量结果已复制')
+}
+
+// ---------- 会话回放 ----------
+const replayDialog = reactive({ visible: false, loading: false, title: '', items: [], mode: '', duration_ms: 0 })
+async function openReplay(row) {
+  replayDialog.visible = true
+  replayDialog.loading = true
+  replayDialog.title = `会话回放 #${row.id} · ${row.device_name || row.device_ip}`
+  replayDialog.items = []
+  try {
+    const d = await get(`/api/device-exec/sessions/${row.id}/replay`)
+    replayDialog.title = `会话回放 #${d.id} · ${d.device_name || d.device_ip} · ${d.started_at || ''}`
+    replayDialog.items = d.items || []
+    replayDialog.mode = d.mode || ''
+    replayDialog.duration_ms = d.duration_ms || 0
+  } catch (e) {
+    ElMessage.error(e.message)
+    replayDialog.visible = false
+  } finally {
+    replayDialog.loading = false
   }
 }
 
@@ -971,4 +1108,10 @@ onBeforeUnmount(() => {
 }
 html.dark .bar-label { color: #cbd5e1; }
 html.dark .output-box, html.dark .term-wrap { border: 1px solid #1e293b; }
+.replay-item { border: 1px solid #e5e7eb; border-radius: 8px; padding: 8px 10px; margin-bottom: 10px; }
+.replay-item.blocked { border-color: #fca5a5; background: #fef2f2; }
+.replay-cmd { display: flex; align-items: center; gap: 8px; margin-bottom: 6px; flex-wrap: wrap; }
+.replay-line { font-weight: 600; }
+.replay-out { margin: 0; max-height: 200px; overflow: auto; background: #0b1220; color: #dbeafe; border-radius: 6px; padding: 8px 10px; font-size: 12px; line-height: 1.55; white-space: pre-wrap; word-break: break-word; }
+.replay-out.err { background: #1f0a0a; color: #fecaca; }
 </style>

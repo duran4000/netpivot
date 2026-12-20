@@ -45,6 +45,26 @@ SETTINGS_DEFAULTS: dict[str, str] = {
     "sec_block_minutes": "30",
     "sec_max_body_mb": "8",
     "sec_hsts": "false",
+    # 平台扩展：可观测性 / 通知 / 数据保留
+    "webhook_enabled": "false",
+    "webhook_url": "",
+    "syslog_enabled": "true",
+    "syslog_port": "5514",
+    "syslog_alert_keywords": "error,fail,down,conflict,loop",
+    "probe_targets": "[]",
+    "probe_interval_minutes": "5",
+    "probe_last_run": "",
+    "snmp_targets": "[]",
+    "snmp_interval_minutes": "10",
+    "snmp_last_run": "",
+    "retention_enabled": "false",
+    "retention_snapshot_days": "90",
+    "retention_log_days": "180",
+    "retention_session_days": "180",
+    "retention_audit_days": "365",
+    "retention_metric_days": "30",
+    "retention_backup_days": "30",
+    "retention_last_run": "",
 }
 
 
