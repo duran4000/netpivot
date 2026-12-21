@@ -630,11 +630,44 @@ def session() -> Iterator[sqlite3.Connection]:
         conn.close()
 
 
+DEFAULT_NETWORK = "default"
+DEFAULT_NETWORK_DESC = "默认网络（未指定归属的网络设备）"
+
+
 def new_device_uid() -> str:
     """生成设备唯一标识（内部不可变主键，IP / sysname 变化不影响设备身份）。"""
     import uuid
 
     return "NP-" + uuid.uuid4().hex[:12].upper()
+
+
+def ensure_default_network(conn: sqlite3.Connection) -> int:
+    """确保存在默认网络 default，并把没有任何网络归属的设备挂到该网络下。"""
+    row = conn.execute("SELECT id FROM networks WHERE name = ?", (DEFAULT_NETWORK,)).fetchone()
+    if row:
+        nid = row["id"]
+    else:
+        cur = conn.execute(
+            "INSERT INTO networks(name, description) VALUES (?, ?)",
+            (DEFAULT_NETWORK, DEFAULT_NETWORK_DESC),
+        )
+        nid = cur.lastrowid
+    conn.execute(
+        """INSERT OR IGNORE INTO network_devices(network_id, device_id)
+           SELECT ?, d.id FROM devices d
+           WHERE NOT EXISTS (SELECT 1 FROM network_devices nd WHERE nd.device_id = d.id)""",
+        (nid,),
+    )
+    return nid
+
+
+def attach_default_network(conn: sqlite3.Connection, device_id: int) -> None:
+    """设备没有指定网络归属时，挂到 default 默认网络。"""
+    nid = ensure_default_network(conn)
+    conn.execute(
+        "INSERT OR IGNORE INTO network_devices(network_id, device_id) VALUES (?, ?)",
+        (nid, int(device_id)),
+    )
 
 
 def init_db() -> None:
@@ -688,6 +721,8 @@ def init_db() -> None:
             conn.execute("INSERT OR IGNORE INTO settings(key, value) VALUES (?, ?)", (k, v))
         conn.execute("INSERT OR IGNORE INTO wecom_config(id) VALUES (1)")
         conn.execute("INSERT OR IGNORE INTO remote_server(id) VALUES (1)")
+        # 默认网络：没有指定归属的设备统一挂在 default 网络下，避免出现“所属网络为空”
+        ensure_default_network(conn)
         # 首次初始化：创建默认管理员 admin / netpivot
         user_count = conn.execute("SELECT COUNT(*) AS c FROM users").fetchone()["c"]
         if user_count == 0:

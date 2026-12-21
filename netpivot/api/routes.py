@@ -237,16 +237,32 @@ def create_network(payload: dict[str, Any] = Body(...)):
 
 @router.put("/networks/{nid}")
 def update_network(nid: int, payload: dict[str, Any] = Body(...)):
+    row = db.query_one("SELECT name FROM networks WHERE id = ?", (nid,)) or {}
+    new_name = (payload.get("name") or "").strip()
+    if not new_name:
+        raise HTTPException(400, "网络名称不能为空")
+    if row.get("name") == db.DEFAULT_NETWORK and new_name != db.DEFAULT_NETWORK:
+        raise HTTPException(400, "默认网络 default 不可重命名（用于承载未指定归属的设备）")
     db.execute("UPDATE networks SET name=?, description=? WHERE id=?",
-               (payload.get("name", ""), payload.get("description", ""), nid))
-    audit.log("修改网络", payload.get("name", "") or f"#{nid}", "")
+               (new_name, payload.get("description", ""), nid))
+    audit.log("修改网络", new_name or f"#{nid}", "")
     return db.query_one("SELECT * FROM networks WHERE id = ?", (nid,))
 
 
 @router.delete("/networks/{nid}")
 def delete_network(nid: int):
     row = db.query_one("SELECT name FROM networks WHERE id = ?", (nid,)) or {}
-    db.execute("DELETE FROM networks WHERE id = ?", (nid,))
+    if row.get("name") == db.DEFAULT_NETWORK:
+        raise HTTPException(400, "默认网络 default 不可删除（用于承载未指定归属的设备）")
+    with db.session() as conn:
+        affected = [r["device_id"] for r in conn.execute(
+            "SELECT device_id FROM network_devices WHERE network_id = ?", (nid,)).fetchall()]
+        conn.execute("DELETE FROM networks WHERE id = ?", (nid,))
+        # 删除网络后失去全部归属的设备自动回落到默认网络
+        for did in affected:
+            has = conn.execute("SELECT 1 FROM network_devices WHERE device_id = ? LIMIT 1", (did,)).fetchone()
+            if not has:
+                db.attach_default_network(conn, did)
     audit.log("删除网络", row.get("name", "") or f"#{nid}", "")
     return {"ok": True}
 
@@ -307,6 +323,10 @@ def _set_device_networks(device_id: int, network_ids: list[int]) -> None:
         conn.execute("DELETE FROM network_devices WHERE device_id = ?", (device_id,))
         for nid in network_ids:
             conn.execute("INSERT OR IGNORE INTO network_devices(network_id, device_id) VALUES (?,?)", (nid, device_id))
+        # 未指定网络（或清空网络）时归入 default 默认网络，避免出现“所属网络为空”的设备
+        has = conn.execute("SELECT 1 FROM network_devices WHERE device_id = ? LIMIT 1", (device_id,)).fetchone()
+        if not has:
+            db.attach_default_network(conn, device_id)
 
 
 @router.put("/devices/{did}")
@@ -460,8 +480,11 @@ def batch_add_devices(payload: dict[str, Any] = Body(...)):
                 (ip, ip, uid, vendor, cred_id, description, locked, dtype),
             )
             did = cur.lastrowid
-            for nid in network_ids:
-                conn.execute("INSERT OR IGNORE INTO network_devices(network_id, device_id) VALUES (?,?)", (nid, did))
+            if network_ids:
+                for nid in network_ids:
+                    conn.execute("INSERT OR IGNORE INTO network_devices(network_id, device_id) VALUES (?,?)", (nid, did))
+            else:
+                db.attach_default_network(conn, did)
             created.append({"id": did, "ip": ip, "device_uid": uid})
             existing_ips.add(ip)
     audit.log("批量新增设备", f"解析到 {len(ips)} 个 IP",

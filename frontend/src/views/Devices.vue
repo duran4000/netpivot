@@ -117,7 +117,10 @@
           <el-table-column label="操作" width="130">
             <template #default="{ row }">
               <el-button link size="small" type="primary" @click="openNetDialog(row)">编辑</el-button>
-              <el-button link size="small" type="danger" @click="removeNetwork(row)">删除</el-button>
+              <el-button v-if="row.name !== 'default'" link size="small" type="danger" @click="removeNetwork(row)">删除</el-button>
+              <el-tooltip v-else content="默认网络用于承载未指定归属的设备，不可删除或重命名" placement="top">
+                <el-tag size="small" type="info" effect="plain">默认</el-tag>
+              </el-tooltip>
             </template>
           </el-table-column>
         </el-table>

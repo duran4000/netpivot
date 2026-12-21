@@ -149,6 +149,12 @@ def import_devices_csv(text: str, default_network: str = "") -> dict[str, Any]:
                     "INSERT OR IGNORE INTO network_devices(network_id, device_id) VALUES (?,?)", (nid, did))
                 if cur.rowcount > 0:
                     stats["linked"] += 1
+            else:
+                # 未指定网络时归入 default 默认网络，避免所属网络为空
+                has = conn.execute("SELECT 1 FROM network_devices WHERE device_id = ? LIMIT 1", (did,)).fetchone()
+                if not has:
+                    db.attach_default_network(conn, did)
+                    stats["linked"] += 1
     return stats
 
 

@@ -3058,22 +3058,25 @@ class BatchDeviceTests(unittest.TestCase):
                 res = c.post("/api/assets/devices/import", json={"csv": f"ip,name\n{ip},AUTODISC\n"}, headers=ah)
                 self.assertEqual(res.status_code, 200, res.text)
                 did = db.query_one("SELECT id FROM devices WHERE ip = ?", (ip,))["id"]
-                self.assertEqual(db.query_one(
-                    "SELECT COUNT(*) AS c FROM network_devices WHERE device_id = ?", (did,))["c"], 0)
+                default_id = db.query_one("SELECT id FROM networks WHERE name = 'default'")["id"]
+                # 未指定网络导入的设备自动归入 default 默认网络
+                nets = {r["network_id"] for r in db.query(
+                    "SELECT network_id FROM network_devices WHERE device_id = ?", (did,))}
+                self.assertEqual(nets, {default_id})
                 r1 = c.post("/api/devices/batch", json={
                     "action": "network", "ids": [did], "network_ids": [nids[0]], "mode": "add",
                 }, headers=ah)
                 self.assertEqual(r1.status_code, 200, r1.text)
                 nets = {r["network_id"] for r in db.query(
                     "SELECT network_id FROM network_devices WHERE device_id = ?", (did,))}
-                self.assertEqual(nets, {nids[0]})
+                self.assertEqual(nets, {default_id, nids[0]})
                 # 追加第二个网络（保留原有）
                 c.post("/api/devices/batch", json={
                     "action": "network", "ids": [did], "network_ids": [nids[1]], "mode": "add",
                 }, headers=ah)
                 nets = {r["network_id"] for r in db.query(
                     "SELECT network_id FROM network_devices WHERE device_id = ?", (did,))}
-                self.assertEqual(nets, {nids[0], nids[1]})
+                self.assertEqual(nets, {default_id, nids[0], nids[1]})
                 # 仅保留模式
                 c.post("/api/devices/batch", json={
                     "action": "network", "ids": [did], "network_ids": [nids[1]], "mode": "set",
@@ -3099,6 +3102,50 @@ class BatchDeviceTests(unittest.TestCase):
                 for nid in nids:
                     db.execute("DELETE FROM network_devices WHERE network_id = ?", (nid,))
                     db.execute("DELETE FROM networks WHERE id = ?", (nid,))
+
+
+    def test_default_network_for_unassigned_devices(self):
+        """没有指定归属网络的设备统一挂在网络列表的 default 网络中；default 不可删除/重命名。"""
+        import uuid
+        from fastapi.testclient import TestClient
+        from netpivot import db
+        from netpivot.app import app
+
+        with TestClient(app) as c:
+            ah = OpsFeatureTests._admin(c)
+            ip = f"10.96.{uuid.uuid4().int % 200 + 10}.{uuid.uuid4().int % 200 + 10}"
+            tmp_net = f"UTDN_{uuid.uuid4().hex[:6]}"
+            did = nid = None
+            try:
+                nets = c.get("/api/networks", headers=ah).json()
+                default_net = next((n for n in nets if n["name"] == "default"), None)
+                self.assertIsNotNone(default_net)
+                default_id = default_net["id"]
+                # 新建设备不指定网络 → 自动归入 default
+                d = c.post("/api/devices", json={"name": "NO-NET-SW", "ip": ip}, headers=ah)
+                self.assertEqual(d.status_code, 200, d.text)
+                did = d.json()["id"]
+                self.assertEqual({r["network_id"] for r in db.query(
+                    "SELECT network_id FROM network_devices WHERE device_id = ?", (did,))}, {default_id})
+                # 指定网络后删除该网络 → 设备自动回落到 default
+                nid = c.post("/api/networks", json={"name": tmp_net}, headers=ah).json()["id"]
+                c.put(f"/api/devices/{did}", json={"name": "NO-NET-SW", "ip": ip, "network_ids": [nid]}, headers=ah)
+                self.assertEqual({r["network_id"] for r in db.query(
+                    "SELECT network_id FROM network_devices WHERE device_id = ?", (did,))}, {nid})
+                self.assertEqual(c.delete(f"/api/networks/{nid}", headers=ah).status_code, 200)
+                nid = None
+                self.assertEqual({r["network_id"] for r in db.query(
+                    "SELECT network_id FROM network_devices WHERE device_id = ?", (did,))}, {default_id})
+                # default 不可删除、不可重命名
+                self.assertEqual(c.delete(f"/api/networks/{default_id}", headers=ah).status_code, 400)
+                self.assertEqual(c.put(f"/api/networks/{default_id}", json={"name": "renamed"}, headers=ah).status_code, 400)
+            finally:
+                if nid:
+                    db.execute("DELETE FROM network_devices WHERE network_id = ?", (nid,))
+                    db.execute("DELETE FROM networks WHERE id = ?", (nid,))
+                if did:
+                    db.execute("DELETE FROM network_devices WHERE device_id = ?", (did,))
+                    db.execute("DELETE FROM devices WHERE id = ?", (did,))
 
 
 @unittest.skipUnless(REAL_SNAPSHOTS is not None and REAL_SNAPSHOTS.exists(),
