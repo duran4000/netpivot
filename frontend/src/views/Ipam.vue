@@ -24,7 +24,7 @@
         <div class="stat-label">已分配 / 占用 IP</div>
         <div class="stat-value">{{ summary.allocated || 0 }}</div>
         <div class="stat-hint">
-          按快照观测统计 · 保留 {{ summary.reserved || 0 }} · 未登记占用 {{ summary.observed || 0 }}<template v-if="summary.registered"> · 仅登记参考 {{ summary.registered }}</template><template v-if="summary.out_of_subnet"> · 网段外台账 {{ summary.out_of_subnet }}</template>
+          按快照观测统计 · 网关 {{ summary.gateway || 0 }} · 保留 {{ summary.reserved || 0 }} · 未登记占用 {{ summary.observed || 0 }}<template v-if="summary.registered"> · 仅登记参考 {{ summary.registered }}</template><template v-if="summary.out_of_subnet"> · 网段外台账 {{ summary.out_of_subnet }}</template>
         </div>
       </div>
       <div class="stat-card">
@@ -68,6 +68,7 @@
               <span><b>{{ s.allocated }}</b> 已分配</span>
               <span><b>{{ s.observed }}</b> 未登记</span>
               <span v-if="s.registered"><b>{{ s.registered }}</b> 仅登记</span>
+              <span><b>{{ s.gateway ?? 0 }}</b> 网关</span>
               <span><b>{{ s.reserved }}</b> 保留</span>
               <span><b>{{ s.free }}</b> 空闲</span>
             </div>
@@ -102,7 +103,8 @@
             <span class="legend-item"><i class="sq state-allocated"></i>已分配 / 快照观测在用</span>
             <span class="legend-item"><i class="sq state-observed"></i>已观测未登记（占用）</span>
             <span class="legend-item"><i class="sq state-registered"></i>仅登记（参考，未观测）</span>
-            <span class="legend-item"><i class="sq state-reserved"></i>保留 / 网关</span>
+            <span class="legend-item"><i class="sq state-gateway"></i>网关（自动保留）</span>
+            <span class="legend-item"><i class="sq state-reserved"></i>保留地址</span>
             <span class="legend-item"><i class="sq state-conflict"></i>冲突 / 异常</span>
             <span class="muted legend-tip">共 {{ gridTotals.groups || 0 }} 个 C 段 / {{ gridTotals.ips || 0 }} 个受管 IP；是否占用以设备快照观测为准，导入台账仅作参考登记；点击方块查看详情或操作</span>
           </div>
@@ -157,6 +159,7 @@
                   <span class="cc"><i class="sq state-allocated"></i>{{ g.counts.allocated }}</span>
                   <span class="cc"><i class="sq state-observed"></i>{{ g.counts.observed }}</span>
                   <span v-if="g.counts.registered" class="cc"><i class="sq state-registered"></i>{{ g.counts.registered }}</span>
+                  <span v-if="g.counts.gateway" class="cc"><i class="sq state-gateway"></i>{{ g.counts.gateway }}</span>
                   <span class="cc"><i class="sq state-reserved"></i>{{ g.counts.reserved }}</span>
                   <span class="cc"><i class="sq state-free"></i>{{ g.counts.free }}</span>
                   <span v-if="g.counts.conflict" class="cc"><i class="sq state-conflict"></i>{{ g.counts.conflict }}</span>
@@ -669,9 +672,12 @@ const pagedConflicts = computed(() => {
 
 const TILE_STATE_LABELS = {
   free: '空闲', allocated: '已分配 / 快照观测在用', observed: '已观测未登记（占用）',
-  registered: '仅登记（参考，未观测）', reserved: '保留 / 网关', conflict: '冲突 / 异常',
+  registered: '仅登记（参考，未观测）', reserved: '保留地址', gateway: '网关（自动保留）', conflict: '冲突 / 异常',
 }
-const TILE_STATE_TYPES = { free: 'info', allocated: 'success', observed: 'warning', registered: 'info', reserved: 'primary', conflict: 'danger' }
+const TILE_STATE_TYPES = {
+  free: 'info', allocated: 'success', observed: 'warning', registered: 'info',
+  reserved: 'warning', gateway: 'primary', conflict: 'danger',
+}
 
 function tileStateLabel(s) {
   return TILE_STATE_LABELS[s] || s
@@ -1583,6 +1589,10 @@ onMounted(async () => {
   background: #8b5cf6;
   border-color: #7c3aed;
 }
+.sq.state-gateway {
+  background: #0d9488;
+  border-color: #0f766e;
+}
 .sq.state-conflict {
   background: #ef4444;
   border-color: #dc2626;
@@ -1730,6 +1740,11 @@ onMounted(async () => {
 .ip-tile.state-reserved {
   background: #8b5cf6;
   border-color: #7c3aed;
+  color: #ffffff;
+}
+.ip-tile.state-gateway {
+  background: #0d9488;
+  border-color: #0f766e;
   color: #ffffff;
 }
 .ip-tile.state-conflict {

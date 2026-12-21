@@ -931,7 +931,8 @@ class IpamTests(unittest.TestCase):
                 sub = r.json()
                 sid = sub["id"]
                 self.assertEqual(sub["usable_total"], 6)
-                self.assertEqual(sub["reserved"], 2)  # 网关 + 保留地址
+                self.assertEqual(sub["gateway"], 1)   # 网关单独统计
+                self.assertEqual(sub["reserved"], 1)  # 保留地址
                 self.assertEqual(sub["free"], 4)
                 self.assertEqual(c.post("/api/ipam/subnets", json={"network_name": net, "cidr": "10.77.0.0/28"}, headers=ah).status_code, 400)
                 # IP 列表
@@ -946,7 +947,7 @@ class IpamTests(unittest.TestCase):
                 self.assertEqual(grid["groups"][0]["c_segment"], "10.77.0.0/24")
                 self.assertEqual(grid["totals"]["ips"], 6)
                 tiles = {t["ip_address"]: t["tile_state"] for t in grid["groups"][0]["ips"]}
-                self.assertEqual(tiles["10.77.0.1"], "reserved")
+                self.assertEqual(tiles["10.77.0.1"], "gateway")
                 self.assertTrue(grid["groups"][0]["ips"][0]["is_gateway"])
                 self.assertEqual(tiles["10.77.0.2"], "free")
                 self.assertEqual(tiles["10.77.0.6"], "reserved")
@@ -1062,7 +1063,7 @@ class IpamTests(unittest.TestCase):
                 self.assertEqual(gtiles["10.88.0.5"], "conflict")
                 self.assertEqual(gtiles["10.88.0.3"], "allocated")
                 self.assertEqual(gtiles["10.88.0.2"], "observed")
-                self.assertEqual(gtiles["10.88.0.1"], "reserved")
+                self.assertEqual(gtiles["10.88.0.1"], "gateway")
                 # 导出 CSV
                 exp = c.get(f"/api/ipam/export?network={net}", headers=ah)
                 self.assertEqual(exp.status_code, 200)
@@ -3587,6 +3588,63 @@ class UserMappingAndAliasTests(unittest.TestCase):
             finally:
                 with db.session() as conn:
                     conn.execute("DELETE FROM ip_user_mappings WHERE network_name = ?", (net,))
+                    if net_id:
+                        conn.execute("DELETE FROM network_devices WHERE network_id = ?", (net_id,))
+                        conn.execute("DELETE FROM networks WHERE id = ?", (net_id,))
+
+    def test_gateway_reserved_split_and_auto_infer_gateway(self):
+        """网关与保留地址分开统计/颜色区分；未配置网关时按快照观测到的首个可用地址自动推断网关。"""
+        import uuid
+        from fastapi.testclient import TestClient
+        from netpivot import db
+        from netpivot.app import app
+
+        s = uuid.uuid4().hex[:6]
+        net = f"UTGW_{s}"
+        o = uuid.uuid4().int % 200 + 10
+        gw = f"10.85.{o}.1"
+        rsv = f"10.85.{o}.6"
+        net_id = None
+        with TestClient(app) as c:
+            ah = OpsFeatureTests._admin(c)
+            try:
+                net_id = c.post("/api/networks", json={"name": net}, headers=ah).json()["id"]
+                r = c.post("/api/ipam/subnets", json={
+                    "network_name": net, "cidr": f"10.85.{o}.0/29", "reserved_ranges": rsv,
+                }, headers=ah)
+                self.assertEqual(r.status_code, 200, r.text)
+                sid = r.json()["id"]
+                sub = next(x for x in c.get("/api/ipam/subnets", params={"network": net}, headers=ah).json()["subnets"]
+                           if x["id"] == sid)
+                self.assertEqual(sub["gateway"], 0)
+                self.assertEqual(sub["reserved"], 1)
+
+                # 快照观测到首个可用地址 .1 → 自动推断为网关并保留，与保留地址分开显示
+                with db.session() as conn:
+                    conn.execute("DELETE FROM arp_table WHERE network_name = ?", (net,))
+                    conn.execute(
+                        """INSERT INTO arp_table(network_name, device_ip, ip_address, mac_address, interface, type)
+                           VALUES (?,?,?,?,'GE0/0/1','Dynamic')""",
+                        (net, gw, gw, "00e0-fc85-0001"),
+                    )
+                r = c.post("/api/ipam/reconcile", json={"network": net}, headers=ah)
+                self.assertEqual(r.status_code, 200, r.text)
+                sub = next(x for x in c.get("/api/ipam/subnets", params={"network": net}, headers=ah).json()["subnets"]
+                           if x["id"] == sid)
+                self.assertEqual(sub["gateway"], 1)
+                self.assertEqual(sub["reserved"], 1)
+                grid = c.get("/api/ipam/grid", params={"subnet_id": sid}, headers=ah).json()
+                tiles = {t["ip_address"]: t["tile_state"] for t in grid["groups"][0]["ips"]}
+                self.assertEqual(tiles[gw], "gateway")
+                self.assertEqual(tiles[rsv], "reserved")
+                self.assertEqual(grid["groups"][0]["counts"]["gateway"], 1)
+                self.assertEqual(grid["groups"][0]["counts"]["reserved"], 1)
+            finally:
+                with db.session() as conn:
+                    conn.execute("DELETE FROM arp_table WHERE network_name = ?", (net,))
+                    conn.execute("DELETE FROM ip_history WHERE network_name = ?", (net,))
+                    conn.execute("DELETE FROM ip_addresses WHERE network_name = ?", (net,))
+                    conn.execute("DELETE FROM ip_subnets WHERE network_name = ?", (net,))
                     if net_id:
                         conn.execute("DELETE FROM network_devices WHERE network_id = ?", (net_id,))
                         conn.execute("DELETE FROM networks WHERE id = ?", (net_id,))

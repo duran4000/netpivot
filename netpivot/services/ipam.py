@@ -190,6 +190,8 @@ def reconcile(network: str | None = None, operator: str = "system") -> dict[str,
     if not infos:
         return {"observed": 0, "added": 0, "updated": 0, "cleared": 0, "message": "尚未配置网段，无需对账"}
     obs = observed_map(network)
+    # 网段未配置网关时：若快照观测到首个可用地址（通常为 .1），自动推断并保留为网关
+    infer_missing_gateways(network, obs)
     matched: dict[tuple[str, str], dict[str, str]] = {}
     for (net_name, ip), item in obs.items():
         if _find_info(net_name, ip, infos):
@@ -268,6 +270,15 @@ def _subnet_stats(network: str | None = None) -> list[dict[str, Any]]:
             continue
         usable = max(net.num_addresses - 2, 0)
         reserved_cfg = _reserved_set(net, row.get("gateway") or "", row.get("reserved_ranges") or "")
+        gateway_set: set[str] = set()
+        gateway_ip = (row.get("gateway") or "").strip()
+        if gateway_ip and is_valid_ipv4(gateway_ip):
+            try:
+                gw_obj = ipaddress.IPv4Address(gateway_ip)
+                if gw_obj in net and gw_obj not in (net.network_address, net.broadcast_address):
+                    gateway_set.add(gateway_ip)
+            except ValueError:
+                pass
         alloc: set[str] = set()
         reserved_led: set[str] = set()
         observed: set[str] = set()
@@ -290,7 +301,10 @@ def _subnet_stats(network: str | None = None) -> list[dict[str, Any]]:
             if st == STATUS_ALLOCATED:
                 alloc.add(ip)
             elif st == STATUS_RESERVED:
-                reserved_led.add(ip)
+                if r.get("source") == "auto" and "网关" in (r.get("purpose") or ""):
+                    gateway_set.add(ip)
+                else:
+                    reserved_led.add(ip)
             elif st == STATUS_OBSERVED:
                 observed.add(ip)
             elif st == STATUS_REGISTERED:
@@ -309,17 +323,20 @@ def _subnet_stats(network: str | None = None) -> list[dict[str, Any]]:
             ip_obj = ipaddress.IPv4Address(ip)
             if ip_obj in net and ip_obj not in (net.network_address, net.broadcast_address):
                 observed.add(ip)
-        reserved_union = reserved_cfg | reserved_led
-        # 保留/网关地址优先归入保留，不重复计算为占用、观测或登记
-        alloc_eff = alloc - reserved_union
+        reserved_cfg_only = reserved_cfg - gateway_set
+        reserved_union = reserved_cfg_only | reserved_led
+        # 网关/保留地址优先归类，不重复计算为占用、观测或登记
+        hold_union = gateway_set | reserved_union
+        alloc_eff = alloc - hold_union
         allocated_cnt = len(alloc_eff)
+        gateway_cnt = len(gateway_set)
         reserved_cnt = len(reserved_union)
-        observed_cnt = len(observed - reserved_union - alloc_eff - registered)
-        registered_cnt = len(registered - reserved_union - alloc_eff - observed)
-        free = max(usable - allocated_cnt - reserved_cnt - observed_cnt - registered_cnt, 0)
+        observed_cnt = len(observed - hold_union - alloc_eff - registered)
+        registered_cnt = len(registered - hold_union - alloc_eff - observed)
+        free = max(usable - allocated_cnt - gateway_cnt - reserved_cnt - observed_cnt - registered_cnt, 0)
         result.append(_subnet_public(row, {
             "usable_total": usable, "allocated": allocated_cnt, "reserved": reserved_cnt,
-            "observed": observed_cnt, "registered": registered_cnt, "free": free,
+            "gateway": gateway_cnt, "observed": observed_cnt, "registered": registered_cnt, "free": free,
             "utilization": round((allocated_cnt + observed_cnt) / max(usable, 1) * 100, 1),
             "_net": net, "_enabled": bool(row["enabled"]),
         }))
@@ -405,13 +422,50 @@ def _ensure_gateway_row(subnet: dict[str, Any], operator: str = "") -> None:
                  now, operator, now, now),
             )
             _log(conn, cur.lastrowid, network, gw, "reserve", f"自动保留网关地址（网段 {subnet['cidr']}）", operator or "system")
-    elif existing["status"] == STATUS_FREE:
+    elif existing["status"] in (STATUS_FREE, STATUS_OBSERVED):
         with db.session() as conn:
             conn.execute(
                 "UPDATE ip_addresses SET status=?, subnet_id=?, source='auto', purpose='网关地址', note='自动保留的网关地址', updated_by=?, updated_at=? WHERE id=?",
                 (STATUS_RESERVED, subnet["id"], operator, now, existing["id"]),
             )
             _log(conn, existing["id"], network, gw, "reserve", f"自动保留网关地址（网段 {subnet['cidr']}）", operator or "system")
+
+
+def infer_missing_gateways(network: str | None = None,
+                          obs: dict[tuple[str, str], dict[str, str]] | None = None) -> list[tuple[str, str, str]]:
+    """对未配置网关的启用网段：若快照观测到该网段首个可用地址，则自动推断为网关并保留。"""
+    obs = obs if obs is not None else observed_map(network)
+    sql = "SELECT * FROM ip_subnets WHERE enabled = 1 AND COALESCE(gateway, '') = ''"
+    params: list[Any] = []
+    if network:
+        sql += " AND network_name = ?"
+        params.append(network)
+    adopted: list[tuple[str, str, str]] = []
+    for row in db.query(sql, params):
+        try:
+            net = ipaddress.ip_network(row["cidr"], strict=False)
+            hosts = net.hosts()
+            first = str(next(hosts))
+        except (ValueError, StopIteration):
+            continue
+        if (row["network_name"], first) not in obs:
+            continue
+        existing = db.query_one(
+            "SELECT * FROM ip_addresses WHERE network_name = ? AND ip_address = ?",
+            (row["network_name"], first),
+        )
+        if existing and existing["status"] in (STATUS_ALLOCATED, STATUS_REGISTERED, STATUS_RESERVED):
+            continue
+        now = _now()
+        try:
+            db.execute("UPDATE ip_subnets SET gateway = ?, updated_at = ? WHERE id = ?", (first, now, row["id"]))
+        except Exception:  # noqa: BLE001
+            continue
+        updated = db.query_one("SELECT * FROM ip_subnets WHERE id = ?", (row["id"],))
+        if updated:
+            _ensure_gateway_row(updated, "system")
+            adopted.append((row["network_name"], row["cidr"], first))
+    return adopted
 
 
 def update_subnet(subnet_id: int, payload: dict[str, Any], operator: str = "") -> dict[str, Any]:
@@ -541,12 +595,13 @@ def summary() -> dict[str, Any]:
     total = sum(s["usable_total"] for s in subs)
     allocated = sum(s["allocated"] for s in subs)
     reserved = sum(s["reserved"] for s in subs)
+    gateway = sum(s.get("gateway", 0) for s in subs)
     observed = sum(s["observed"] for s in subs)
     registered = sum(s.get("registered", 0) for s in subs)
     free = sum(s["free"] for s in subs)
     return {
         "subnet_count": len(subs), "total_ips": total, "allocated": allocated, "reserved": reserved,
-        "observed": observed, "registered": registered, "free": free,
+        "gateway": gateway, "observed": observed, "registered": registered, "free": free,
         "utilization": round((allocated + observed) / max(total, 1) * 100, 1),
         "conflicts": len(errors) + len(warnings), "error_count": len(errors),
         "warning_count": len(warnings), "unregistered": unregistered,
@@ -563,6 +618,7 @@ def _entry_from_row(row: dict[str, Any] | None, subnet: dict[str, Any] | None, n
     entry = {
         "id": row["id"] if row else None, "network_name": network, "subnet_id": subnet["id"] if subnet else ((row or {}).get("subnet_id")),
         "subnet_name": (subnet or {}).get("name", ""), "subnet_cidr": (subnet or {}).get("cidr", ""),
+        "subnet_gateway": (subnet or {}).get("gateway", "") or "",
         "ip_address": ip, "status": status, "status_label": STATUS_LABELS.get(status, status),
         "mac_address": mac, "mac_display": format_mac(mac) if mac else "",
         "hostname": (row or {}).get("hostname") or "", "owner": (row or {}).get("owner") or "",
@@ -1117,7 +1173,7 @@ def suggest_free_ips(network: str, subnet: str = "", count: int = 5) -> dict[str
 
 
 # ================= C 段方块视图 =================
-TILE_STATES = ("free", "allocated", "observed", "registered", "reserved", "conflict")
+TILE_STATES = ("free", "allocated", "observed", "registered", "reserved", "gateway", "conflict")
 _CONFLICT_TILE_TYPES = {"mac_mismatch", "duplicate_mac", "gateway_in_use", "out_of_subnet", "observed_on_free"}
 
 
@@ -1136,7 +1192,12 @@ def _tile_state(entry: dict[str, Any]) -> str:
     if st == STATUS_OBSERVED:
         return "observed"
     if st == STATUS_RESERVED:
-        return "reserved"
+        is_gw = bool(
+            entry.get("is_gateway")
+            or (entry.get("subnet_gateway") and entry.get("ip_address") == entry.get("subnet_gateway"))
+            or (entry.get("source") == "auto" and "网关" in (entry.get("purpose") or ""))
+        )
+        return "gateway" if is_gw else "reserved"
     if observed:
         return "observed"
     return "free"
@@ -1171,11 +1232,12 @@ def ip_grid(network: str = "", subnet_id: int | None = None) -> dict[str, Any]:
             g = {"network_name": netname, "c_segment": cseg, "ips": [],
                  "counts": {s: 0 for s in TILE_STATES}, "subnets": []}
             groups_map[key] = g
-        tile_state = _tile_state(e)
-        tile = {
-            **e, "octet": octet, "tile_state": tile_state,
-            "is_gateway": e.get("source") == "auto" and "网关" in (e.get("purpose") or ""),
-        }
+        is_gateway = bool(
+            (e.get("subnet_gateway") and e.get("ip_address") == e.get("subnet_gateway"))
+            or (e.get("source") == "auto" and "网关" in (e.get("purpose") or ""))
+        )
+        tile_state = _tile_state({**e, "is_gateway": is_gateway})
+        tile = {**e, "octet": octet, "tile_state": tile_state, "is_gateway": is_gateway}
         g["ips"].append(tile)
         g["counts"][tile_state] = g["counts"].get(tile_state, 0) + 1
         sid = e.get("subnet_id")
