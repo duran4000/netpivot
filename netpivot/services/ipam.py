@@ -1102,11 +1102,25 @@ def import_csv(subnet_id: int, csv_text: str, operator: str = "") -> dict[str, A
         col_map = header_map
     if "ip" not in col_map:
         raise ValueError("表头缺少 IP 列（支持：IP地址、IP）")
-    imported = 0
+    col_present = set(col_map.keys())
+    network = subnet["network_name"]
+    imported = updated = skipped = 0
     errors: list[str] = []
     warnings: list[str] = []
     mac_cleared = 0
     out_of_subnet = 0
+    mapping_sync: dict[tuple[str, str], dict[str, str]] = {}
+    now = _now()
+
+    def record_warnings(idx: int, ip: str, ip_outside: bool, mac_warn: str) -> None:
+        nonlocal mac_cleared, out_of_subnet
+        if ip_outside:
+            out_of_subnet += 1
+            warnings.append(f"第 {idx} 行 {ip}：不在已配置的网段内，已导入（未归属网段）")
+        if mac_warn:
+            mac_cleared += 1
+            warnings.append(mac_warn)
+
     for idx, r in enumerate(data_rows, start=2 if has_header else 1):
         def cell(key: str) -> str:
             n = col_map.get(key)
@@ -1121,7 +1135,6 @@ def import_csv(subnet_id: int, csv_text: str, operator: str = "") -> dict[str, A
         if not is_valid_ipv4(ip):
             errors.append(f"第 {idx} 行 {ip}：IP 地址格式不正确")
             continue
-        network = subnet["network_name"]
         # MAC 地址格式不正确或与其他 IP 冲突时置空后继续导入，仅做提醒
         raw_mac = cell("mac")
         mac_arg = raw_mac
@@ -1138,24 +1151,87 @@ def import_csv(subnet_id: int, csv_text: str, operator: str = "") -> dict[str, A
                 mac_warn = f"第 {idx} 行 {ip}：{exc}，已置空 MAC 后继续导入"
         info, has_subnets = _find_covering(network, ip)
         ip_outside = bool(has_subnets and not info)
+        existing = db.query_one(
+            "SELECT * FROM ip_addresses WHERE network_name = ? AND ip_address = ?", (network, ip))
+        if existing and existing.get("status") == STATUS_RESERVED:
+            skipped += 1
+            warnings.append(f"第 {idx} 行 {ip}：该 IP 已被保留（网关/保留地址），已跳过")
+            continue
+        if existing and existing.get("status") == STATUS_ALLOCATED:
+            # 重复导入：更新已有记录的非空字段，不重复新增、不判定失败
+            updates: dict[str, Any] = {}
+            for key, field in (("hostname", "hostname"), ("owner", "owner"), ("org", "org"),
+                               ("phone", "phone"), ("purpose", "purpose"), ("note", "note")):
+                if key in col_present:
+                    val = cell(key)
+                    if val:
+                        updates[field] = val
+            if raw_mac:
+                updates["mac_address"] = mac_arg
+            if updates:
+                sets = ", ".join(f"{f}=?" for f in updates) + ", source='import', updated_by=?, updated_at=?"
+                with db.session() as conn:
+                    conn.execute(
+                        f"UPDATE ip_addresses SET {sets} WHERE id=?",
+                        list(updates.values()) + [operator, now, existing["id"]],
+                    )
+                    _log(conn, existing["id"], network, ip, "update",
+                         f"批量导入更新（使用人：{updates.get('owner') or existing.get('owner') or '-'}）",
+                         operator)
+            updated += 1
+            record_warnings(idx, ip, ip_outside, mac_warn)
+            merged = {
+                k: updates.get(k, existing.get(k)) or ""
+                for k in ("mac_address", "owner", "org", "phone", "note")
+            }
+            if merged.get("owner") or merged.get("org") or merged.get("phone"):
+                mapping_sync[(network, ip)] = merged
+            continue
+        # 新记录（或空闲/已观测记录）：走分配流程
         try:
-            allocate_ip(network, ip, mac_address=mac_arg, hostname=cell("hostname"),
-                        owner=cell("owner"), org=cell("org"), phone=cell("phone"),
-                        purpose=cell("purpose") or "批量导入", note=cell("note"),
-                        source="import", operator=operator,
-                        history_detail=f"批量导入分配（网段 {subnet['cidr']}）",
-                        allow_out_of_subnet=True)
-            imported += 1
-            if ip_outside:
-                out_of_subnet += 1
-                warnings.append(f"第 {idx} 行 {ip}：不在已配置的网段内，已导入（未归属网段）")
-            if mac_warn:
-                mac_cleared += 1
-                warnings.append(mac_warn)
+            entry = allocate_ip(
+                network, ip, mac_address=mac_arg, hostname=cell("hostname"),
+                owner=cell("owner"), org=cell("org"), phone=cell("phone"),
+                purpose=cell("purpose") or "批量导入", note=cell("note"),
+                source="import", operator=operator,
+                history_detail=f"批量导入分配（网段 {subnet['cidr']}）",
+                allow_out_of_subnet=True,
+            )
         except ValueError as exc:
             errors.append(f"第 {idx} 行 {ip}：{exc}")
+            continue
+        if existing:
+            updated += 1
+        else:
+            imported += 1
+        record_warnings(idx, ip, ip_outside, mac_warn)
+        m = {
+            "mac_address": entry.get("mac_address") or "", "owner": entry.get("owner") or "",
+            "org": entry.get("org") or "", "phone": entry.get("phone") or "", "note": entry.get("note") or "",
+        }
+        if m["owner"] or m["org"] or m["phone"]:
+            mapping_sync[(network, ip)] = m
+
+    # 同步到 IP-使用者对应关系表，使对应关系表可统一展示、编辑与批量维护
+    if mapping_sync:
+        with db.session() as conn:
+            for (net_k, ip_k), m in mapping_sync.items():
+                conn.execute(
+                    """INSERT INTO ip_user_mappings(network_name, ip_address, mac_address, owner, org, phone,
+                       note, source, updated_by, created_at, updated_at) VALUES (?,?,?,?,?,?,?,'import',?,?,?)
+                       ON CONFLICT(network_name, ip_address) DO UPDATE SET
+                       mac_address = CASE WHEN excluded.mac_address <> '' THEN excluded.mac_address ELSE ip_user_mappings.mac_address END,
+                       owner = CASE WHEN excluded.owner <> '' THEN excluded.owner ELSE ip_user_mappings.owner END,
+                       org = CASE WHEN excluded.org <> '' THEN excluded.org ELSE ip_user_mappings.org END,
+                       phone = CASE WHEN excluded.phone <> '' THEN excluded.phone ELSE ip_user_mappings.phone END,
+                       note = CASE WHEN excluded.note <> '' THEN excluded.note ELSE ip_user_mappings.note END,
+                       source = 'import', updated_by = excluded.updated_by, updated_at = excluded.updated_at""",
+                    (net_k, ip_k, m.get("mac_address") or "", m.get("owner") or "", m.get("org") or "",
+                     m.get("phone") or "", m.get("note") or "", operator or "", now, now),
+                )
     return {
-        "total": len(data_rows), "imported": imported, "failed": len(errors), "errors": errors[:100],
+        "total": len(data_rows), "imported": imported, "updated": updated, "skipped": skipped,
+        "failed": len(errors), "errors": errors[:100],
         "warnings": warnings[:100], "warning_count": len(warnings),
         "mac_cleared": mac_cleared, "out_of_subnet": out_of_subnet,
     }

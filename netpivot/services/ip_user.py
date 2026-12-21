@@ -53,6 +53,24 @@ def _public(row: dict[str, Any]) -> dict[str, Any]:
     return item
 
 
+def _sync_ledger(conn, network: str, ip: str, fields: dict[str, str], now: str) -> None:
+    """同步 IP 使用者信息到 IP 台账（仅同网络、非空闲记录），保持对应关系表与台账一致。"""
+    if not network or not ip or not fields:
+        return
+    allowed = {"owner", "org", "phone", "note", "mac_address", "hostname"}
+    updates = {k: v for k, v in fields.items() if k in allowed}
+    if not updates:
+        return
+    sets = ", ".join(f"{k}=?" for k in updates) + ", updated_at=?"
+    try:
+        conn.execute(
+            f"UPDATE ip_addresses SET {sets} WHERE network_name = ? AND ip_address = ? AND status <> 'free'",
+            list(updates.values()) + [now, network, ip],
+        )
+    except Exception:  # noqa: BLE001
+        pass
+
+
 def _match_keyword(row: dict[str, Any], keyword: str) -> bool:
     vals = [
         row.get("network_name"), row.get("ip_address"), row.get("mac_address"), row.get("owner"),
@@ -133,15 +151,68 @@ def save_mapping(payload: dict[str, Any], operator: str = "", mapping_id: int | 
                     (network, ip, mac, owner, org, phone, note, "manual", operator or "", now, now),
                 )
                 row_id = cur.lastrowid
+        _sync_ledger(conn, network, ip, {
+            "owner": owner, "org": org, "phone": phone, "note": note, "mac_address": mac,
+        }, now)
     row = db.query_one("SELECT * FROM ip_user_mappings WHERE id = ?", (row_id,))
     return _public(row)
 
 
 def delete_mapping(mapping_id: int) -> None:
-    row = db.query_one("SELECT id FROM ip_user_mappings WHERE id = ?", (mapping_id,))
+    row = db.query_one("SELECT id, network_name, ip_address FROM ip_user_mappings WHERE id = ?", (mapping_id,))
     if not row:
         raise ValueError("对应关系记录不存在")
-    db.execute("DELETE FROM ip_user_mappings WHERE id = ?", (mapping_id,))
+    now = _now()
+    with db.session() as conn:
+        conn.execute("DELETE FROM ip_user_mappings WHERE id = ?", (mapping_id,))
+        # 删除对应关系时清空台账中的使用人信息（不释放 IP、不移除 MAC/主机名）
+        _sync_ledger(conn, row.get("network_name") or "", row.get("ip_address") or "",
+                     {"owner": "", "org": "", "phone": "", "note": ""}, now)
+
+
+def batch_update_mappings(ids: list[int], fields: dict[str, str], operator: str = "") -> int:
+    """批量修改对应关系（支持 owner / org / phone / note），并同步到 IP 台账。"""
+    if not ids:
+        return 0
+    allowed = ("owner", "org", "phone", "note")
+    clean = {k: str(fields.get(k) or "").strip()[:200] for k in allowed if k in (fields or {})}
+    if not clean:
+        raise ValueError("请提供需要修改的字段（如所属单位 org）")
+    now = _now()
+    ph = ",".join("?" * len(ids))
+    with db.session() as conn:
+        rows = conn.execute(
+            f"SELECT id, network_name, ip_address FROM ip_user_mappings WHERE id IN ({ph})", ids,
+        ).fetchall()
+        if not rows:
+            return 0
+        sets = ", ".join(f"{k}=?" for k in clean) + ", updated_by=?, updated_at=?"
+        conn.execute(
+            f"UPDATE ip_user_mappings SET {sets} WHERE id IN ({ph})",
+            list(clean.values()) + [operator or "", now] + list(ids),
+        )
+        for r in rows:
+            _sync_ledger(conn, r["network_name"] or "", r["ip_address"] or "", clean, now)
+        return len(rows)
+
+
+def batch_delete_mappings(ids: list[int]) -> int:
+    """批量删除对应关系，并清空同步台账中的使用人信息。"""
+    if not ids:
+        return 0
+    now = _now()
+    ph = ",".join("?" * len(ids))
+    with db.session() as conn:
+        rows = conn.execute(
+            f"SELECT id, network_name, ip_address FROM ip_user_mappings WHERE id IN ({ph})", ids,
+        ).fetchall()
+        if not rows:
+            return 0
+        conn.execute(f"DELETE FROM ip_user_mappings WHERE id IN ({ph})", ids)
+        for r in rows:
+            _sync_ledger(conn, r["network_name"] or "", r["ip_address"] or "",
+                         {"owner": "", "org": "", "phone": "", "note": ""}, now)
+        return len(rows)
 
 
 def _header_key(cell: str) -> str:
@@ -293,6 +364,13 @@ def import_csv(csv_text: str, default_network: str = "", operator: str = "") -> 
                     (params["mac_address"], params["owner"], params["org"], params["phone"], params["note"],
                      operator or "", now, existing["id"]),
                 )
+                sync_fields = {
+                    "owner": params["owner"], "org": params["org"],
+                    "phone": params["phone"], "note": params["note"],
+                }
+                if mac:
+                    sync_fields["mac_address"] = mac
+                _sync_ledger(conn, network, ip, sync_fields, now)
                 stats["updated"] += 1
             else:
                 conn.execute(
@@ -300,6 +378,10 @@ def import_csv(csv_text: str, default_network: str = "", operator: str = "") -> 
                        note, source, updated_by, created_at, updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?)""",
                     (network, ip, mac, owner, org, phone, note, "import", operator or "", now, now),
                 )
+                sync_fields = {"owner": owner, "org": org, "phone": phone, "note": note}
+                if mac:
+                    sync_fields["mac_address"] = mac
+                _sync_ledger(conn, network, ip, sync_fields, now)
                 stats["created"] += 1
     stats["failed"] = len(stats["errors"])
     stats["errors"] = stats["errors"][:100]

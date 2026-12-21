@@ -3389,6 +3389,64 @@ class UserMappingAndAliasTests(unittest.TestCase):
                 self.assertEqual(outside[0]["mac_address"], "")
                 self.assertEqual(outside[0]["status"], "allocated")
 
+                # 台账导入的使用人信息同步到「IP-使用者对应」表
+                synced = c.get("/api/ipam/user-mappings", params={"network": net, "q": f"10.91.{o}.2"}, headers=ah).json()["items"]
+                self.assertEqual(len(synced), 1)
+                self.assertEqual(synced[0]["owner"], "张三")
+                self.assertEqual(synced[0]["org"], "信息部")
+                self.assertEqual(synced[0]["phone"], "13800000001")
+
+                # 重复导入同一文件：更新已有记录，不重复新增、不判定失败
+                csv3 = header + "\n" + (
+                    f"开机\t10.91.{o}.2\tFA:16:3E:98:97:5E\tPC-1\t张三\t信息部\t13800000001\n"
+                    f"开机\t10.91.{o}.3\tFA:16:3E-98:97:5F\tPC-2\t李四\t研发部\t13800000002\n"
+                    f"开机\t{out_ip}\tNOT-A-MAC\tPC-3\t王五\t信息部\t13800000003\n"
+                )
+                r = c.post("/api/ipam/ips/import", json={"subnet_id": sid, "csv": csv3}, headers=ah)
+                self.assertEqual(r.status_code, 200, r.text)
+                res2 = r.json()
+                self.assertEqual(res2["imported"], 0, res2)
+                self.assertEqual(res2["updated"], 3, res2)
+                self.assertEqual(res2["failed"], 0, res2)
+                self.assertEqual(res2["warning_count"], 2, res2)
+                ips3 = c.get("/api/ipam/ips", params={"network": net, "q": f"10.91.{o}.3"}, headers=ah).json()["items"]
+                row3 = next(x for x in ips3 if x["ip_address"] == f"10.91.{o}.3")
+                self.assertEqual(row3["org"], "研发部")
+                m3 = c.get("/api/ipam/user-mappings", params={"network": net, "q": f"10.91.{o}.3"}, headers=ah).json()["items"]
+                self.assertEqual(len(m3), 1)
+                self.assertEqual(m3[0]["org"], "研发部")
+
+                # 批量修改所属单位（同步更新 IP 台账）
+                allm = c.get("/api/ipam/user-mappings", params={"network": net, "page_size": 100}, headers=ah).json()["items"]
+                targets = [f"10.91.{o}.2", f"10.91.{o}.3", out_ip]
+                sel_ids = [x["id"] for x in allm if x["ip_address"] in targets]
+                self.assertEqual(len(sel_ids), 3)
+                r = c.post("/api/ipam/user-mappings/batch", json={
+                    "action": "update", "ids": sel_ids, "fields": {"org": "集团信息中心"},
+                }, headers=ah)
+                self.assertEqual(r.status_code, 200, r.text)
+                self.assertEqual(r.json()["affected"], 3)
+                ips4 = c.get("/api/ipam/ips", params={"subnet_id": sid}, headers=ah).json()["items"]
+                by_ip3 = {x["ip_address"]: x for x in ips4}
+                self.assertEqual(by_ip3[f"10.91.{o}.2"]["org"], "集团信息中心")
+                out4 = c.get("/api/ipam/ips", params={"network": net, "q": out_ip}, headers=ah).json()["items"][0]
+                self.assertEqual(out4["org"], "集团信息中心")
+                changed = c.get("/api/ipam/user-mappings", params={"network": net, "q": "集团信息中心"}, headers=ah).json()["items"]
+                self.assertEqual(len([x for x in changed if x["ip_address"] in targets]), 3)
+
+                # 批量删除对应关系（清空台账使用人信息，但不释放 IP）
+                del_ids = [x["id"] for x in allm if x["ip_address"] in (f"10.91.{o}.2", f"10.91.{o}.3")]
+                r = c.post("/api/ipam/user-mappings/batch", json={"action": "delete", "ids": del_ids}, headers=ah)
+                self.assertEqual(r.status_code, 200, r.text)
+                self.assertEqual(r.json()["affected"], 2)
+                self.assertEqual(
+                    c.get("/api/ipam/user-mappings", params={"network": net, "q": f"10.91.{o}.2"}, headers=ah).json()["total"], 0)
+                ips5 = c.get("/api/ipam/ips", params={"subnet_id": sid}, headers=ah).json()["items"]
+                by_ip4 = {x["ip_address"]: x for x in ips5}
+                self.assertEqual(by_ip4[f"10.91.{o}.2"]["owner"], "")
+                self.assertEqual(by_ip4[f"10.91.{o}.2"]["org"], "")
+                self.assertEqual(by_ip4[f"10.91.{o}.2"]["status"], "allocated")
+
                 # 表头缺少 IP 列时给出明确提示
                 bad = "姓名,联系电话\n张三,13800000000\n"
                 r = c.post("/api/ipam/user-mappings/import", json={"csv": bad}, headers=ah)

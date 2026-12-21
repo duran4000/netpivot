@@ -241,6 +241,35 @@ def delete_user_mapping(mapping_id: int, user: dict[str, Any] = Depends(get_curr
     return {"ok": True}
 
 
+@router.post("/user-mappings/batch")
+def batch_user_mappings(payload: dict[str, Any] = Body(...), user: dict[str, Any] = Depends(get_current_user)):
+    action = str(payload.get("action") or "").strip().lower()
+    ids: list[int] = []
+    for raw in payload.get("ids") or []:
+        try:
+            val = int(raw)
+        except (TypeError, ValueError):
+            continue
+        if val not in ids:
+            ids.append(val)
+    if not ids:
+        raise HTTPException(400, "请选择至少一条对应关系记录")
+    try:
+        if action == "delete":
+            affected = ip_user.batch_delete_mappings(ids)
+            act_name, detail = "批量删除 IP-使用者对应", f"{affected} 条"
+        elif action == "update":
+            fields = payload.get("fields") if isinstance(payload.get("fields"), dict) else {}
+            affected = ip_user.batch_update_mappings(ids, fields, operator=_operator(user))
+            act_name, detail = "批量修改 IP-使用者对应", f"{affected} 条，字段：" + ",".join(fields.keys())
+        else:
+            raise ValueError("不支持的操作类型")
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    audit.log(act_name, f"{len(ids)} 条", detail, user)
+    return {"ok": True, "affected": affected}
+
+
 @router.post("/user-mappings/import")
 def import_user_mappings(payload: dict[str, Any] = Body(...), user: dict[str, Any] = Depends(get_current_user)):
     try:

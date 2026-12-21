@@ -233,14 +233,23 @@
           </el-input>
           <el-button @click="loadMappings(1)">查询</el-button>
           <div class="flex1"></div>
+          <el-button v-if="isAdmin" size="small" plain :disabled="!mappingSelected.length" @click="openBatchMappingOrg">
+            批量修改所属单位 ({{ mappingSelected.length }})
+          </el-button>
+          <el-button v-if="isAdmin" size="small" type="danger" plain :disabled="!mappingSelected.length" @click="batchRemoveMappings">
+            批量删除
+          </el-button>
           <el-button plain @click="exportMappingsCsv">导出 CSV</el-button>
           <el-button v-if="isAdmin" :icon="Upload" @click="openMappingImport">导入对应关系</el-button>
           <el-button v-if="isAdmin" type="primary" :icon="Plus" @click="openMappingDialog()">新增对应</el-button>
         </div>
         <div class="muted" style="margin-bottom: 10px">
           导入 IP 与使用者的对应关系（IP、MAC、使用人姓名、使用人单位）后，在「终端追踪」中可直接按 IP、MAC、使用人姓名或单位定位终端接入位置并显示使用人信息。
+          由「IP 台账导入 / 分配」产生的使用人信息会自动同步到本表；在此编辑、批量修改所属单位或删除，也会同步更新 IP 台账中的使用人信息（删除不会释放 IP）。
         </div>
-        <el-table v-if="mappings.length" :data="mappings" size="small" v-loading="mappingLoading">
+        <el-table v-if="mappings.length" :data="mappings" size="small" v-loading="mappingLoading"
+                  @selection-change="(rows) => (mappingSelected = rows)">
+          <el-table-column type="selection" width="42" />
           <el-table-column label="网络" width="110">
             <template #default="{ row }">{{ row.network_name || '全部网络' }}</template>
           </el-table-column>
@@ -409,7 +418,7 @@
           <el-input v-model="importDialog.csv" type="textarea" :rows="9" class="mono"
                     placeholder="IP地址,MAC地址,设备名称,使用人,所属部门,联系电话&#10;10.0.0.10,00-e0-fc-00-00-10,host-a,张三,信息部,13800000000" />
           <div class="hint">
-            自动识别表头（支持中英文列名与任意列顺序，如 IP地址 / MAC地址 / 设备名称 / 使用人 / 所属部门 / 联系电话，多余列自动忽略）与分隔符（逗号或 Excel 制表符），无需表头时按固定顺序 ip,mac,hostname,owner,org,purpose,note。不在已配置网段内的 IP 仍会导入并作为提醒（不归属网段）；MAC 地址格式不正确会自动置空并继续导入。已分配/保留/已被快照观测占用的 IP 会跳过并在结果中提示。
+            自动识别表头（支持中英文列名与任意列顺序，如 IP地址 / MAC地址 / 设备名称 / 使用人 / 所属部门 / 联系电话，多余列自动忽略）与分隔符（逗号或 Excel 制表符），无需表头时按固定顺序 ip,mac,hostname,owner,org,purpose,note。重复导入同一文件不会重复新增：已存在的 IP 会更新非空字段并计入「更新」；不在已配置网段内的 IP 仍会导入并作为提醒（不归属网段）；MAC 地址格式不正确会自动置空并继续导入；已被保留的 IP 会跳过并提醒。导入的使用人信息会同步到「IP-使用者对应」表。
           </div>
           <div class="hint">
             仅需导入 IP-使用者对应关系（无需选择网段、不影响 IP 分配状态）？
@@ -418,7 +427,7 @@
         </el-form-item>
       </el-form>
       <el-alert v-if="importDialog.result" :type="importDialog.result.failed ? 'warning' : 'success'" :closable="false" show-icon
-        :title="`导入完成：成功 ${importDialog.result.imported} 条，失败 ${importDialog.result.failed} 条${importDialog.result.warning_count ? `，提醒 ${importDialog.result.warning_count} 条` : ''}`"
+        :title="importSummaryText(importDialog.result)"
         :description="(importDialog.result.errors || []).slice(0, 5).join('；')" style="margin-bottom: 8px" />
       <el-alert v-if="importDialog.result?.warnings?.length" type="info" :closable="false" show-icon
         :title="`提醒 ${importDialog.result.warning_count} 条（不影响导入）`"
@@ -432,7 +441,7 @@
     <!-- 导入 IP-使用者对应关系 -->
     <el-dialog v-model="mappingImportDialog.visible" title="导入 IP-使用者对应关系（CSV）" width="680px">
       <div class="muted" style="margin-bottom: 8px">
-        自动识别表头与分隔符（逗号 / Excel 制表符）：表头支持中英文 <span class="mono">IP、MAC、使用人、所属部门/单位、联系电话、网络、备注</span>（如 IP地址 / MAC地址 / 设备名称 / 使用人 / 所属部门 等任意列顺序均可识别，未知列如「是否开机」自动忽略；也支持无表头固定列顺序 <span class="mono">ip,mac,owner,org,phone,network,note</span>）。同一网络下同一 IP 再次导入会更新非空字段。选择文件时自动识别 UTF-8 / GBK（Excel 默认 ANSI 编码）避免乱码。
+        自动识别表头与分隔符（逗号 / Excel 制表符）：表头支持中英文 <span class="mono">IP、MAC、使用人、所属部门/单位、联系电话、网络、备注</span>（如 IP地址 / MAC地址 / 设备名称 / 使用人 / 所属部门 等任意列顺序均可识别，未知列如「是否开机」自动忽略；也支持无表头固定列顺序 <span class="mono">ip,mac,owner,org,phone,network,note</span>）。重复导入同一文件不会重复新增：同一网络下同一 IP 再次导入会更新非空字段（计入「更新」），并同步到 IP 台账中的使用人信息。选择文件时自动识别 UTF-8 / GBK（Excel 默认 ANSI 编码）避免乱码。
       </div>
       <el-form label-width="90px">
         <el-form-item label="默认网络">
@@ -480,6 +489,22 @@
       <template #footer>
         <el-button @click="mappingDialog.visible = false">取消</el-button>
         <el-button type="primary" :loading="mappingDialog.saving" @click="saveMapping">保存</el-button>
+      </template>
+    </el-dialog>
+
+    <!-- 批量修改对应关系所属单位 -->
+    <el-dialog v-model="mappingBatchDialog.visible" title="批量修改所属单位" width="460px">
+      <div class="muted" style="margin-bottom: 10px">
+        已选择 {{ mappingSelected.length }} 条对应关系，将统一修改其「所属单位 / 部门」，并同步更新 IP 台账中的单位信息。
+      </div>
+      <el-form label-width="90px">
+        <el-form-item label="所属单位">
+          <el-input v-model="mappingBatchDialog.org" placeholder="请输入单位 / 部门名称" maxlength="200" />
+        </el-form-item>
+      </el-form>
+      <template #footer>
+        <el-button @click="mappingBatchDialog.visible = false">取消</el-button>
+        <el-button type="primary" :loading="mappingBatchDialog.saving" @click="submitBatchMappingOrg">应用</el-button>
       </template>
     </el-dialog>
 
@@ -598,6 +623,17 @@ const mappingPageSize = 20
 const mappingFilter = reactive({ network: '', q: '' })
 const mappingImportDialog = reactive({ visible: false, saving: false, network: '', csv: '', result: null })
 const mappingDialog = reactive({ visible: false, saving: false, form: {} })
+const mappingSelected = ref([])
+const mappingBatchDialog = reactive({ visible: false, saving: false, org: '' })
+
+function importSummaryText(r) {
+  if (!r) return ''
+  const parts = [`新增 ${r.imported ?? 0} 条`, `更新 ${r.updated ?? 0} 条`]
+  if (r.skipped) parts.push(`跳过 ${r.skipped} 条`)
+  parts.push(`失败 ${r.failed ?? 0} 条`)
+  if (r.warning_count) parts.push(`提醒 ${r.warning_count} 条`)
+  return `导入完成：${parts.join('，')}`
+}
 
 const filteredSubnetOptions = computed(() => subnets.value.filter((s) => !filter.network || s.network_name === filter.network))
 const filteredConflicts = computed(() => {
@@ -1050,6 +1086,7 @@ async function loadMappings(page) {
     })}`)
     mappings.value = res.items || []
     mappingTotal.value = res.total || 0
+    mappingSelected.value = []
   } catch (e) {
     ElMessage.error(e.message)
   } finally {
@@ -1095,7 +1132,8 @@ async function doMappingImport() {
     })
     const r = mappingImportDialog.result
     ElMessage.success(`导入完成：新增 ${r.created}，更新 ${r.updated}，失败 ${r.failed}`)
-    await loadMappings(1)
+    mappingPage.value = 1
+    await reloadAll()
   } catch (e) {
     ElMessage.error(e.message)
   } finally {
@@ -1124,7 +1162,7 @@ async function saveMapping() {
     else await post('/api/ipam/user-mappings', f)
     ElMessage.success('已保存')
     mappingDialog.visible = false
-    await loadMappings()
+    await reloadAll()
   } catch (e) {
     ElMessage.error(e.message)
   } finally {
@@ -1133,10 +1171,62 @@ async function saveMapping() {
 }
 async function removeMapping(row) {
   try {
-    await ElMessageBox.confirm(`确定删除 ${row.ip_address} 的使用者对应关系（${row.owner || row.org || '-'}）吗？`, '删除确认', { type: 'warning' })
+    await ElMessageBox.confirm(
+      `确定删除 ${row.ip_address} 的使用者对应关系（${row.owner || row.org || '-'}）吗？删除后将同时清空 IP 台账中的使用人/单位信息（不会释放 IP）。`,
+      '删除确认', { type: 'warning' },
+    )
     await del(`/api/ipam/user-mappings/${row.id}`)
     ElMessage.success('已删除')
-    await loadMappings()
+    await reloadAll()
+  } catch (e) {
+    if (e !== 'cancel' && e !== 'close') ElMessage.error(e.message || String(e))
+  }
+}
+function openBatchMappingOrg() {
+  if (!mappingSelected.value.length) {
+    ElMessage.warning('请先勾选需要修改的对应关系')
+    return
+  }
+  mappingBatchDialog.org = ''
+  mappingBatchDialog.visible = true
+}
+async function submitBatchMappingOrg() {
+  if (!mappingBatchDialog.org.trim()) {
+    ElMessage.warning('请输入所属单位 / 部门名称')
+    return
+  }
+  mappingBatchDialog.saving = true
+  try {
+    const res = await post('/api/ipam/user-mappings/batch', {
+      action: 'update',
+      ids: mappingSelected.value.map((m) => m.id),
+      fields: { org: mappingBatchDialog.org.trim() },
+    })
+    ElMessage.success(`已修改 ${res.affected ?? 0} 条对应关系的所属单位`)
+    mappingBatchDialog.visible = false
+    await reloadAll()
+  } catch (e) {
+    ElMessage.error(e.message)
+  } finally {
+    mappingBatchDialog.saving = false
+  }
+}
+async function batchRemoveMappings() {
+  if (!mappingSelected.value.length) {
+    ElMessage.warning('请先勾选需要删除的对应关系')
+    return
+  }
+  try {
+    await ElMessageBox.confirm(
+      `确定删除选中的 ${mappingSelected.value.length} 条对应关系吗？删除后将同时清空 IP 台账中对应 IP 的使用人/单位/电话信息（不会释放 IP）。`,
+      '批量删除确认', { type: 'warning' },
+    )
+    const res = await post('/api/ipam/user-mappings/batch', {
+      action: 'delete',
+      ids: mappingSelected.value.map((m) => m.id),
+    })
+    ElMessage.success(`已删除 ${res.affected ?? 0} 条对应关系`)
+    await reloadAll()
   } catch (e) {
     if (e !== 'cancel' && e !== 'close') ElMessage.error(e.message || String(e))
   }
