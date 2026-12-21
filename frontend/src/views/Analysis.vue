@@ -234,7 +234,7 @@
                 <el-button type="primary" :loading="audit.loading" @click="loadAudit">
                   {{ audit.result ? '重新执行体检' : '执行拓扑体检' }}
                 </el-button>
-                <span class="hint" style="margin-top: 0">检测环路、关键节点、冗余链路与孤立设备（单链路仅作统计，不作为告警）</span>
+                <span class="hint" style="margin-top: 0">检测环路、关键节点、冗余链路与孤立设备</span>
               </div>
             </div>
             <template v-if="audit.result">
@@ -246,9 +246,9 @@
               </div>
               <div class="result-title">
                 发现项（{{ audit.result.findings.length }}）
-                <span v-if="audit.selected" class="result-sub">已选中：{{ audit.selected.title }}，下方展示端口连接图，右侧拓扑同步高亮</span>
+                <span v-if="audit.selected" class="result-sub">已选中：{{ audit.selected.title }}，右侧展示环路端口拓扑</span>
               </div>
-              <el-table v-if="audit.result.findings.length" :data="audit.result.findings" size="small" max-height="440"
+              <el-table v-if="audit.result.findings.length" :data="audit.result.findings" size="small" max-height="520"
                         highlight-current-row @current-change="(row) => (audit.selected = row)">
                 <el-table-column label="级别" width="76">
                   <template #default="{ row }">
@@ -261,21 +261,23 @@
                 <el-table-column prop="detail" label="详情" min-width="220" show-overflow-tooltip />
               </el-table>
               <el-empty v-else description="体检通过，未发现环路、孤立设备等问题" :image-size="56" />
-              <div v-if="audit.selected?.links?.length && auditCycleGraph" class="audit-diagram-card">
-                <div class="audit-diagram-head">
-                  <span>{{ audit.selected.title }} · 端口连接图（{{ audit.selected.links.length }} 条链路）</span>
-                  <span class="audit-diagram-tip">滚轮缩放 · 拖拽平移</span>
-                </div>
-                <div class="audit-diagram-body">
-                  <PortTopologyX6 :key="auditDiagramKey" :graph="auditCycleGraph" direction="LR" />
-                </div>
-              </div>
             </template>
           </div>
-          <div class="graph-panel card" v-loading="loadingGraph">
-            <div class="graph-hint">点击左侧发现项可在拓扑中高亮相关节点</div>
-            <TopologyGraph v-if="graph && tab === 'audit'" :graph="graph" :highlights="currentHighlights" :focus="currentFocus" :layout="graphLayout" />
-            <el-empty v-else-if="!graph" description="请选择网络" />
+          <div class="graph-panel card audit-graph-panel" v-loading="loadingGraph">
+            <div class="audit-graph-head">
+              <div class="audit-graph-title">
+                <span>环路端口拓扑</span>
+                <span v-if="audit.selected" class="result-sub">{{ audit.selected.title }}（{{ (audit.selected.links || []).length }} 条链路）</span>
+                <span v-else class="result-sub">在左侧选择一条环路告警查看</span>
+              </div>
+              <el-button v-if="audit.selected" size="small" plain :icon="ArrowLeft" @click="audit.selected = null">
+                返回上一级
+              </el-button>
+            </div>
+            <div class="audit-graph-body">
+              <PortTopologyX6 v-if="auditCycleGraph" :key="auditDiagramKey" :graph="auditCycleGraph" direction="LR" />
+              <el-empty v-else :description="audit.selected ? '该发现项不包含链路端口信息' : '请点击左侧环路告警，查看端口连接图'" :image-size="64" />
+            </div>
           </div>
         </div>
       </el-tab-pane>
@@ -352,7 +354,7 @@
 import { computed, onMounted, reactive, ref, watch } from 'vue'
 import { useRoute } from 'vue-router'
 import { ElMessage } from 'element-plus'
-import { Refresh, Position, Sort } from '@element-plus/icons-vue'
+import { Refresh, Position, Sort, ArrowLeft } from '@element-plus/icons-vue'
 import TopologyGraph from '../components/TopologyGraph.vue'
 import PortTopologyX6 from '../components/PortTopologyX6.vue'
 import { get, qs } from '../api'
@@ -381,7 +383,6 @@ const auditStats = computed(() => {
   const s = audit.result?.summary || {}
   return [
     { key: 'cycles', label: '环路', value: s.cycles || 0, warn: true },
-    { key: 'bridges', label: '单链路（仅统计）', value: s.bridges || 0, warn: false },
     { key: 'articulations', label: '关键节点', value: s.articulations || 0, warn: false },
     { key: 'redundantPairs', label: '冗余链路组', value: s.redundantPairs || 0, warn: false },
     { key: 'isolated', label: '孤立设备', value: s.isolated || 0, warn: true },
@@ -793,39 +794,47 @@ onMounted(async () => {
   padding: 2px 7px;
   pointer-events: none;
 }
-.audit-diagram-card {
-  margin-top: 10px;
-  border: 1px solid #e5e7eb;
-  border-radius: 8px;
-  background: #fbfcfe;
-  padding: 8px;
+.audit-graph-panel {
+  display: flex;
+  flex-direction: column;
+  padding: 0;
 }
-.audit-diagram-head {
+.audit-graph-head {
   display: flex;
   align-items: center;
   justify-content: space-between;
+  gap: 10px;
+  padding: 8px 12px;
+  border-bottom: 1px solid #eef2f7;
+  flex-shrink: 0;
+}
+.audit-graph-title {
+  display: flex;
+  align-items: center;
   gap: 8px;
-  font-size: 12px;
+  min-width: 0;
+  font-size: 13px;
   font-weight: 600;
   color: #1f2937;
-  margin-bottom: 6px;
 }
-.audit-diagram-tip {
-  font-size: 11px;
+.audit-graph-title .result-sub {
   font-weight: 400;
-  color: #6b7280;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
-.audit-diagram-body {
-  height: 320px;
-  border: 1px solid #eef2f7;
-  border-radius: 6px;
+.audit-graph-body {
+  position: relative;
+  flex: 1;
+  min-height: 0;
   overflow: hidden;
 }
-.audit-diagram-body :deep(.np-x6-wrap) {
+.audit-graph-body :deep(.np-x6-wrap) {
   min-height: 0;
   height: 100%;
+  border-radius: 0 0 8px 8px;
 }
-.audit-diagram-body :deep(.np-x6-minimap) {
+.audit-graph-body :deep(.np-x6-minimap) {
   display: none;
 }
 .graph-panel > :deep(.cy-container) {
