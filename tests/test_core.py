@@ -1082,8 +1082,18 @@ class OpsFeatureTests(unittest.TestCase):
 
     @staticmethod
     def _admin(c):
+        # 复用进程内缓存的管理员会话，避免大量用例反复登录触发登录限流
+        cached = getattr(OpsFeatureTests, "_admin_token", "")
+        if cached:
+            chk = c.get("/api/auth/me", headers={"Authorization": f"Bearer {cached}"})
+            if chk.status_code == 200:
+                return {"Authorization": f"Bearer {cached}"}
         r = c.post("/api/auth/login", json={"username": "admin", "password": "netpivot"})
-        return {"Authorization": f"Bearer {r.json()['token']}"}
+        data = r.json()
+        if "token" not in data:
+            raise AssertionError(f"管理员登录失败: {r.status_code} {r.text}")
+        OpsFeatureTests._admin_token = data["token"]
+        return {"Authorization": f"Bearer {data['token']}"}
 
     @staticmethod
     def _register_device(net: str, ip: str, hostname: str, role: str = "access"):
@@ -2922,6 +2932,109 @@ class DeviceIdentityTests(unittest.TestCase):
                 if n:
                     db.execute("DELETE FROM network_devices WHERE network_id = ?", (n["id"],))
                     db.execute("DELETE FROM networks WHERE id = ?", (n["id"],))
+
+
+class BatchDeviceTests(unittest.TestCase):
+    """按 IP 列表 / 地址段批量新增设备，以及批量设置凭证。"""
+
+    def test_ip_spec_parser(self):
+        from netpivot.services.ip_batch import parse_ip_spec
+
+        ips, errs = parse_ip_spec("192.168.1.1,192.168.1.4, 192.168.1.200")
+        self.assertEqual(ips, ["192.168.1.1", "192.168.1.4", "192.168.1.200"])
+        self.assertEqual(errs, [])
+        ips, errs = parse_ip_spec("192.168.1.3-6")
+        self.assertEqual(ips, ["192.168.1.3", "192.168.1.4", "192.168.1.5", "192.168.1.6"])
+        ips, errs = parse_ip_spec("192.168.1.3-192.168.1.5, 192.168.1.4")
+        self.assertEqual(ips, ["192.168.1.3", "192.168.1.4", "192.168.1.5"])
+        ips, errs = parse_ip_spec("192.168.1.3/28")
+        self.assertEqual(len(ips), 14)
+        self.assertEqual(ips[0], "192.168.1.1")
+        self.assertEqual(ips[-1], "192.168.1.14")
+        ips, errs = parse_ip_spec("192.168.1.0/30")
+        self.assertEqual(ips, ["192.168.1.1", "192.168.1.2"])
+        ips, errs = parse_ip_spec("192.168.1.9-3, bad-ip, 999.1.1.1")
+        self.assertEqual(ips, [])
+        self.assertEqual(len(errs), 3)
+        ips, errs = parse_ip_spec("10.0.0.1，10.0.0.2\n10.0.0.3")
+        self.assertEqual(ips, ["10.0.0.1", "10.0.0.2", "10.0.0.3"])
+        ips, errs = parse_ip_spec("10.0.0.0/22", max_ips=100)
+        self.assertEqual(ips, [])
+        self.assertTrue(errs)
+
+    def test_batch_add_devices_and_credential(self):
+        import uuid
+        from fastapi.testclient import TestClient
+        from netpivot import db
+        from netpivot.app import app
+
+        test_ips = ["10.98.1.1", "10.98.1.2", "10.98.1.4",
+                    "10.98.1.200", "10.98.1.201", "10.98.1.202"]
+        with TestClient(app) as c:
+            ah = OpsFeatureTests._admin(c)
+            net = f"UTBA_{uuid.uuid4().hex[:6]}"
+            nid = cid = None
+            try:
+                nid = c.post("/api/networks", json={"name": net}, headers=ah).json()["id"]
+                cred = c.post("/api/credentials", json={
+                    "name": f"cred_{uuid.uuid4().hex[:5]}", "protocol": "ssh",
+                    "username": "u", "password": "NetPivot@2026!",
+                }, headers=ah)
+                self.assertEqual(cred.status_code, 200, cred.text)
+                cid = cred.json()["id"]
+                res = c.post("/api/devices/batch-add", json={
+                    "ips_text": "10.98.1.1,10.98.1.4\n10.98.1.200-202, 10.98.1.4, 10.98.1.999",
+                    "vendor": "huawei", "device_type": "access", "credential_id": cid,
+                    "network_ids": [nid], "description": "批量测试",
+                }, headers=ah)
+                self.assertEqual(res.status_code, 200, res.text)
+                data = res.json()
+                self.assertEqual(data["created"], 5)
+                self.assertEqual(len(data["errors"]), 1)
+                rows = db.query(
+                    """SELECT d.* FROM devices d JOIN network_devices nd ON nd.device_id = d.id
+                       WHERE nd.network_id = ? ORDER BY d.ip""", (nid,))
+                self.assertEqual({r["ip"] for r in rows},
+                                 {"10.98.1.1", "10.98.1.4", "10.98.1.200", "10.98.1.201", "10.98.1.202"})
+                self.assertTrue(all(r["device_uid"].startswith("NP-") for r in rows))
+                self.assertTrue(all(r["credential_id"] == cid for r in rows))
+                self.assertTrue(all(r["description"] == "批量测试" for r in rows))
+                # 已存在 IP 自动跳过
+                res2 = c.post("/api/devices/batch-add", json={
+                    "ips_text": "10.98.1.1-2", "network_ids": [nid],
+                }, headers=ah).json()
+                self.assertEqual(res2["created"], 1)
+                self.assertEqual(res2["existing"], ["10.98.1.1"])
+                # 批量设置凭证：NULL 回退 default
+                ids = [r["id"] for r in rows]
+                ph = ",".join("?" * len(ids))
+                b1 = c.post("/api/devices/batch", json={"action": "credential", "ids": ids, "value": None}, headers=ah)
+                self.assertEqual(b1.status_code, 200, b1.text)
+                cleared = db.query(f"SELECT credential_id FROM devices WHERE id IN ({ph})", ids)
+                self.assertTrue(all(r["credential_id"] is None for r in cleared))
+                b2 = c.post("/api/devices/batch", json={"action": "credential", "ids": ids, "value": cid}, headers=ah)
+                self.assertEqual(b2.status_code, 200)
+                self.assertTrue(all(r["credential_id"] == cid for r in db.query(
+                    f"SELECT credential_id FROM devices WHERE id IN ({ph})", ids)))
+                self.assertEqual(c.post("/api/devices/batch", json={
+                    "action": "credential", "ids": ids, "value": 999999}, headers=ah).status_code, 400)
+                # 非法输入
+                self.assertEqual(c.post("/api/devices/batch-add", json={"ips_text": "not-an-ip"}, headers=ah).status_code, 400)
+                self.assertEqual(c.post("/api/devices/batch-add", json={
+                    "ips_text": "10.98.1.250", "credential_id": 999999}, headers=ah).status_code, 400)
+                self.assertEqual(c.post("/api/devices/batch-add", json={
+                    "ips_text": "10.98.1.250", "network_ids": [999999]}, headers=ah).status_code, 400)
+            finally:
+                for ip in test_ips:
+                    d = db.query_one("SELECT id FROM devices WHERE ip = ?", (ip,))
+                    if d:
+                        db.execute("DELETE FROM network_devices WHERE device_id = ?", (d["id"],))
+                        db.execute("DELETE FROM devices WHERE id = ?", (d["id"],))
+                if nid:
+                    db.execute("DELETE FROM network_devices WHERE network_id = ?", (nid,))
+                    db.execute("DELETE FROM networks WHERE id = ?", (nid,))
+                if cid:
+                    db.execute("DELETE FROM credentials WHERE id = ?", (cid,))
 
 
 @unittest.skipUnless(REAL_SNAPSHOTS is not None and REAL_SNAPSHOTS.exists(),

@@ -353,9 +353,89 @@ def batch_devices(payload: dict[str, Any] = Body(...)):
             conn.execute(f"UPDATE devices SET is_locked=? WHERE id IN ({ph})",
                          [1 if payload.get("value") else 0] + ids)
         elif action == "credential":
+            val = payload.get("value")
+            if val in ("", None):
+                val = None
+            else:
+                try:
+                    val = int(val)
+                except (TypeError, ValueError) as exc:
+                    raise HTTPException(400, "无效的登录凭证") from exc
+                if not db.query_one("SELECT id FROM credentials WHERE id = ?", (val,)):
+                    raise HTTPException(400, "指定的登录凭证不存在")
             conn.execute(f"UPDATE devices SET credential_id=? WHERE id IN ({ph})",
-                         [payload.get("value") or None] + ids)
+                         [val] + ids)
     return {"ok": True}
+
+
+@router.post("/devices/batch-add")
+def batch_add_devices(payload: dict[str, Any] = Body(...)):
+    """按 IP 列表 / 末段范围 / 完整范围 / CIDR 批量新增设备（已存在 IP 自动跳过）。"""
+    from ..services.ip_batch import parse_ip_spec
+
+    spec = payload.get("ips_text") or payload.get("ips") or ""
+    try:
+        ips, errors = parse_ip_spec(str(spec), max_ips=int(payload.get("max_ips") or 1024))
+    except (ValueError, TypeError) as exc:
+        raise HTTPException(400, str(exc)) from exc
+    if not ips:
+        raise HTTPException(400, "未解析到有效的 IPv4 地址，请检查输入格式（例如 192.168.1.1,192.168.1.3-6,192.168.1.0/28）")
+    network_ids: list[int] = []
+    for raw in payload.get("network_ids") or []:
+        try:
+            nid = int(raw)
+        except (TypeError, ValueError):
+            continue
+        if nid not in network_ids:
+            network_ids.append(nid)
+    if network_ids:
+        existing_nets = {
+            r["id"] for r in db.query(
+                f"SELECT id FROM networks WHERE id IN ({','.join('?' * len(network_ids))})", network_ids)
+        }
+        if len(existing_nets) != len(network_ids):
+            raise HTTPException(400, "所选网络不存在")
+    vendor = V.normalize_vendor(payload.get("vendor") or "huawei")
+    dtype = payload.get("device_type") or "access"
+    if dtype not in V.DEVICE_TYPES:
+        raise HTTPException(400, "无效的设备角色")
+    cred_id = payload.get("credential_id")
+    if cred_id in ("", 0, None):
+        cred_id = None
+    else:
+        try:
+            cred_id = int(cred_id)
+        except (TypeError, ValueError) as exc:
+            raise HTTPException(400, "无效的登录凭证") from exc
+        if not db.query_one("SELECT id FROM credentials WHERE id = ?", (cred_id,)):
+            raise HTTPException(400, "指定的登录凭证不存在")
+    description = str(payload.get("description") or "")[:500]
+    locked = 1 if payload.get("is_locked") else 0
+    existing_ips = {r["ip"] for r in db.query("SELECT ip FROM devices")}
+    created: list[dict[str, Any]] = []
+    skipped: list[str] = []
+    with db.session() as conn:
+        for ip in ips:
+            if ip in existing_ips:
+                skipped.append(ip)
+                continue
+            uid = db.new_device_uid()
+            cur = conn.execute(
+                """INSERT INTO devices(name, ip, device_uid, vendor, credential_id, description, is_locked, device_type)
+                   VALUES (?,?,?,?,?,?,?,?)""",
+                (ip, ip, uid, vendor, cred_id, description, locked, dtype),
+            )
+            did = cur.lastrowid
+            for nid in network_ids:
+                conn.execute("INSERT OR IGNORE INTO network_devices(network_id, device_id) VALUES (?,?)", (nid, did))
+            created.append({"id": did, "ip": ip, "device_uid": uid})
+            existing_ips.add(ip)
+    audit.log("批量新增设备", f"解析到 {len(ips)} 个 IP",
+              f"新增 {len(created)}，已存在跳过 {len(skipped)}，无效 {len(errors)}")
+    return {
+        "created": len(created), "existing": skipped, "errors": errors,
+        "ips": ips, "items": created,
+    }
 
 
 # ================= 设备重复检测与合并（基于硬件指纹） =================
