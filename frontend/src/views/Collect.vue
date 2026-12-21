@@ -79,7 +79,11 @@
             <el-tag size="small" :type="logStatusType(row.status)">{{ logStatusLabel(row.status) }}</el-tag>
           </template>
         </el-table-column>
-        <el-table-column prop="details" label="详情" min-width="260" show-overflow-tooltip />
+        <el-table-column label="详情" min-width="260">
+          <template #default="{ row }">
+            <span class="log-detail-cell">{{ row.details || '-' }}</span>
+          </template>
+        </el-table-column>
         <el-table-column label="操作" width="70" fixed="right">
           <template #default="{ row }">
             <el-button link type="primary" size="small" @click="openLogDetail(row)">查看</el-button>
@@ -524,6 +528,13 @@ onMounted(loadAll)
 </script>
 
 <style scoped>
+.log-detail-cell {
+  display: block;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
 .collect-detail-box {
   margin: 0;
   max-height: 56vh;
