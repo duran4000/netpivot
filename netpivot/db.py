@@ -29,6 +29,7 @@ CREATE TABLE IF NOT EXISTS networks (
 CREATE TABLE IF NOT EXISTS devices (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     name TEXT DEFAULT '',
+    alias TEXT DEFAULT '',
     ip TEXT UNIQUE NOT NULL,
     device_uid TEXT DEFAULT '',
     vendor TEXT DEFAULT 'huawei',
@@ -232,6 +233,26 @@ CREATE INDEX IF NOT EXISTS idx_ip_subnets_network ON ip_subnets(network_name);
 CREATE INDEX IF NOT EXISTS idx_ip_addresses_subnet ON ip_addresses(subnet_id);
 CREATE INDEX IF NOT EXISTS idx_ip_addresses_network ON ip_addresses(network_name);
 CREATE INDEX IF NOT EXISTS idx_ip_history_ip ON ip_history(ip_address_id);
+
+-- IP 与使用者对应关系表：用于终端追踪时按 IP/MAC/姓名/单位定位使用者
+CREATE TABLE IF NOT EXISTS ip_user_mappings (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    network_name TEXT DEFAULT '',
+    ip_address TEXT NOT NULL,
+    mac_address TEXT DEFAULT '',
+    owner TEXT DEFAULT '',
+    org TEXT DEFAULT '',
+    phone TEXT DEFAULT '',
+    note TEXT DEFAULT '',
+    source TEXT DEFAULT 'manual',
+    updated_by TEXT DEFAULT '',
+    created_at TEXT DEFAULT (datetime('now', 'localtime')),
+    updated_at TEXT DEFAULT (datetime('now', 'localtime')),
+    UNIQUE (network_name, ip_address)
+);
+
+CREATE INDEX IF NOT EXISTS idx_ip_user_ip ON ip_user_mappings(ip_address);
+CREATE INDEX IF NOT EXISTS idx_ip_user_owner ON ip_user_mappings(owner);
 
 -- ===== 快照解析数据（按网络隔离） =====
 CREATE TABLE IF NOT EXISTS device_assets (
@@ -722,6 +743,7 @@ def init_db() -> None:
             ("devices", "device_type", "ALTER TABLE devices ADD COLUMN device_type TEXT DEFAULT 'access'"),
             ("devices", "is_locked", "ALTER TABLE devices ADD COLUMN is_locked INTEGER DEFAULT 0"),
             ("devices", "device_uid", "ALTER TABLE devices ADD COLUMN device_uid TEXT DEFAULT ''"),
+            ("devices", "alias", "ALTER TABLE devices ADD COLUMN alias TEXT DEFAULT ''"),
             ("backup_tasks", "command_profile", "ALTER TABLE backup_tasks ADD COLUMN command_profile TEXT DEFAULT 'full_config'"),
             ("backup_tasks", "device_ips", "ALTER TABLE backup_tasks ADD COLUMN device_ips TEXT DEFAULT ''"),
             ("users", "name", "ALTER TABLE users ADD COLUMN name TEXT DEFAULT ''"),

@@ -35,7 +35,7 @@
           <el-select v-model="deviceFilter.network_id" placeholder="全部网络" clearable style="width: 160px" @change="loadDevices">
             <el-option v-for="n in networks" :key="n.id" :label="n.name" :value="n.id" />
           </el-select>
-          <el-input v-model="deviceFilter.q" placeholder="搜索名称 / IP / 厂商" clearable style="width: 210px" @keyup.enter="loadDevices" @clear="loadDevices">
+          <el-input v-model="deviceFilter.q" placeholder="搜索别名 / 名称 / IP / 厂商" clearable style="width: 210px" @keyup.enter="loadDevices" @clear="loadDevices">
             <template #prefix><el-icon><Search /></el-icon></template>
           </el-input>
           <el-button @click="loadDevices">查询</el-button>
@@ -54,6 +54,12 @@
         </div>
         <el-table v-if="devices.length" :data="devices" size="small" v-loading="loading" @selection-change="(rows) => (selectedDevices = rows)">
           <el-table-column type="selection" width="42" />
+          <el-table-column label="别名（友好名称）" width="160" show-overflow-tooltip>
+            <template #default="{ row }">
+              <span v-if="row.alias" class="alias-text">{{ row.alias }}</span>
+              <span v-else class="muted">-</span>
+            </template>
+          </el-table-column>
           <el-table-column prop="name" label="名称" min-width="150" show-overflow-tooltip />
           <el-table-column prop="ip" label="IP 地址" width="130" />
           <el-table-column label="设备标识（唯一）" width="160">
@@ -184,6 +190,7 @@
           <el-input :model-value="deviceDialog.form.device_uid" readonly class="mono" title="设备唯一标识（不可修改），点击可复制" @focus="copyUid(deviceDialog.form.device_uid)" />
         </el-form-item>
         <el-form-item label="设备名称"><el-input v-model="deviceDialog.form.name" placeholder="设备名称（留空使用 IP；采集解析后自动替换为 sysname）" /></el-form-item>
+        <el-form-item label="设备别名"><el-input v-model="deviceDialog.form.alias" maxlength="100" placeholder="友好的中文名称，例如 一楼机房核心交换机（可空；展示时优先使用）" /></el-form-item>
         <el-form-item label="IP 地址"><el-input v-model="deviceDialog.form.ip" placeholder="192.168.1.1" /></el-form-item>
         <el-form-item label="厂商">
           <el-select v-model="deviceDialog.form.vendor" filterable allow-create default-first-option style="width: 100%">
@@ -240,13 +247,13 @@
     <!-- CSV 导入导出 -->
     <el-dialog v-model="csvDlg.visible" title="导入设备 CSV" width="640px">
       <div class="muted" style="margin-bottom: 8px">
-        表头支持：<span class="mono">device_uid,ip,name,vendor,device_type,description,network,is_locked</span>（ip 必填，其余可选；优先按 device_uid、其次按 IP 匹配已有设备，因此 IP 或名称变化仍更新同一设备；network 不存在时自动创建并关联）。
+        表头支持：<span class="mono">device_uid,ip,name,alias,vendor,device_type,description,network,is_locked</span>（ip 必填，其余可选；alias 为设备别名/友好中文名称；优先按 device_uid、其次按 IP 匹配已有设备，因此 IP 或名称变化仍更新同一设备；network 不存在时自动创建并关联）。
       </div>
       <div class="toolbar-row" style="margin-bottom: 8px">
         <input type="file" accept=".csv,text/csv" @change="onCsvFile" />
         <span class="muted">或直接粘贴 CSV 内容到下方</span>
       </div>
-      <el-input v-model="csvDlg.text" type="textarea" :rows="10" class="mono" placeholder="ip,name,vendor,device_type,description,network&#10;10.0.0.1,SW-1,huawei,access,接入交换机,OA" />
+      <el-input v-model="csvDlg.text" type="textarea" :rows="10" class="mono" placeholder="ip,name,alias,vendor,device_type,description,network&#10;10.0.0.1,SW-1,一楼接入交换机,huawei,access,接入交换机,OA" />
       <div v-if="csvDlg.result" class="muted" style="margin-top: 8px">
         导入完成：新增 {{ csvDlg.result.created }}，更新 {{ csvDlg.result.updated }}，关联网络 {{ csvDlg.result.linked }}，新建网络 {{ csvDlg.result.networks_created }}<span v-if="csvDlg.result.errors?.length">，错误 {{ csvDlg.result.errors.length }} 行（如第 {{ csvDlg.result.errors[0].line }} 行：{{ csvDlg.result.errors[0].error }}）</span>
       </div>
@@ -738,7 +745,7 @@ function openDeviceDialog(row) {
     deviceDialog.form = { ...row, is_locked: !!row.is_locked, network_ids: [...(row.network_ids || [])] }
   } else {
     deviceDialog.form = {
-      name: '', ip: '', device_uid: '', vendor: 'huawei', device_type: 'access', credential_id: null,
+      name: '', alias: '', ip: '', device_uid: '', vendor: 'huawei', device_type: 'access', credential_id: null,
       network_ids: networks.value[0] ? [networks.value[0].id] : [], is_locked: false, description: '',
     }
   }
@@ -836,6 +843,7 @@ onMounted(loadAll)
   letter-spacing: 0.2px;
 }
 .uid-text:hover { text-decoration: underline; }
+.alias-text { font-weight: 600; color: #0f766e; }
 .dup-card { border: 1px solid #e5e7eb; border-radius: 8px; padding: 10px 12px; margin-bottom: 10px; }
 .dup-head { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; font-size: 13px; }
 .dup-fp { margin: 8px 0; font-size: 13px; }

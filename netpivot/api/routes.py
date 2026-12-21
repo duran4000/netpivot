@@ -284,8 +284,8 @@ def list_devices(network_id: int | None = None, q: str = ""):
         where.append("nd.network_id = ?")
         params.append(network_id)
     if q:
-        where.append("(d.name LIKE ? OR d.ip LIKE ? OR d.vendor LIKE ? OR d.description LIKE ? OR d.device_uid LIKE ?)")
-        params.extend([f"%{q}%"] * 5)
+        where.append("(d.name LIKE ? OR d.alias LIKE ? OR d.ip LIKE ? OR d.vendor LIKE ? OR d.description LIKE ? OR d.device_uid LIKE ?)")
+        params.extend([f"%{q}%"] * 6)
     if where:
         sql += " WHERE " + " AND ".join(where)
     sql += " ORDER BY d.ip"
@@ -308,9 +308,10 @@ def create_device(payload: dict[str, Any] = Body(...)):
     uid = db.new_device_uid()
     try:
         did = db.execute(
-            """INSERT INTO devices(name, ip, device_uid, vendor, credential_id, description, is_locked, device_type)
-               VALUES (?,?,?,?,?,?,?,?)""",
-            (payload.get("name") or ip, ip, uid, payload.get("vendor") or "huawei",
+            """INSERT INTO devices(name, alias, ip, device_uid, vendor, credential_id, description, is_locked, device_type)
+               VALUES (?,?,?,?,?,?,?,?,?)""",
+            (payload.get("name") or ip, str(payload.get("alias") or "").strip()[:100], ip, uid,
+             payload.get("vendor") or "huawei",
              payload.get("credential_id") or None, payload.get("description", ""),
              1 if payload.get("is_locked") else 0, payload.get("device_type") or "access"),
         )
@@ -342,9 +343,10 @@ def update_device(did: int, payload: dict[str, Any] = Body(...)):
         raise HTTPException(400, f"IP {ip} 已被设备「{conflict.get('name') or conflict['id']}」占用")
     # 修改 IP / 名称不会改变设备标识（device_uid 创建后保持不可变）
     db.execute(
-        """UPDATE devices SET name=?, ip=?, vendor=?, credential_id=?, description=?, is_locked=?, device_type=?
-           WHERE id=?""",
-        (payload.get("name") or ip, ip, payload.get("vendor") or "huawei",
+        """UPDATE devices SET name=?, alias=?, ip=?, vendor=?, credential_id=?, description=?, is_locked=?,
+           device_type=? WHERE id=?""",
+        (payload.get("name") or ip, str(payload.get("alias") or "").strip()[:100], ip,
+         payload.get("vendor") or "huawei",
          payload.get("credential_id") or None, payload.get("description", ""),
          1 if payload.get("is_locked") else 0, payload.get("device_type") or "access", did),
     )

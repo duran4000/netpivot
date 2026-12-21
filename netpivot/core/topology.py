@@ -290,6 +290,21 @@ def build_graph(network: str) -> dict[str, Any]:
         if e["target"] in nodes:
             nodes[e["target"]]["degree"] += 1
 
+    # 设备别名优先展示（友好的中文名称）；拓扑内部匹配已按真实名称/IP 完成，此处仅替换展示标签
+    alias_map: dict[str, str] = {}
+    try:
+        for r in db.query("SELECT ip, alias FROM devices WHERE COALESCE(alias, '') <> ''"):
+            if r.get("ip") and (r.get("alias") or "").strip():
+                alias_map[r["ip"]] = r["alias"].strip()
+    except Exception:  # noqa: BLE001
+        alias_map = {}
+    for n in nodes.values():
+        al = alias_map.get(n.get("ip") or "")
+        if al and n.get("managed"):
+            n["alias"] = al
+            n["name"] = n["label"]
+            n["label"] = al
+
     node_list = sorted(nodes.values(), key=lambda n: (not n["managed"], n["label"].lower()))
     return {
         "network": network,

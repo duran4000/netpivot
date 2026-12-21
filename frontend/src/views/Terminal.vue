@@ -3,7 +3,7 @@
     <div class="page-header">
       <div>
         <h2 class="page-title">终端追踪</h2>
-        <div class="page-subtitle">输入 IP 或 MAC，结合 ARP / MAC 地址表 / LLDP 定位终端实际接入的末端设备端口，并在拓扑图上高亮接入路径</div>
+        <div class="page-subtitle">输入 IP、MAC、使用人姓名或单位，结合 IP-使用者对应关系、ARP / MAC 地址表 / LLDP 定位终端实际接入的末端设备端口，并在拓扑图上高亮接入路径</div>
       </div>
     </div>
 
@@ -12,7 +12,7 @@
         <el-select v-model="network" placeholder="全部网络" clearable style="width: 160px">
           <el-option v-for="n in networks" :key="n.network" :label="n.network" :value="n.network" />
         </el-select>
-        <el-input v-model="query" placeholder="输入 IP 或 MAC，例如 192.168.1.10 / 00e0-fc09-bcf9" style="flex: 1; min-width: 280px" clearable @keyup.enter="search(true)">
+        <el-input v-model="query" placeholder="输入 IP / MAC / 使用人姓名 / 单位，例如 192.168.1.10 / 00e0-fc09-bcf9 / 张三" style="flex: 1; min-width: 280px" clearable @keyup.enter="search(true)">
           <template #prefix><el-icon><Search /></el-icon></template>
         </el-input>
         <el-button type="primary" :loading="loading" @click="search(true)">追踪定位</el-button>
@@ -47,6 +47,16 @@
           <el-table-column label="终端 MAC" width="130">
             <template #default="{ row }"><span class="mono">{{ fmtMac(row.target_mac) || '-' }}</span></template>
           </el-table-column>
+          <el-table-column label="使用人 / 单位" min-width="150" show-overflow-tooltip>
+            <template #default="{ row }">
+              <template v-if="row.owner || row.org">
+                <span>{{ row.owner || '-' }}</span>
+                <span v-if="row.org" class="muted"> / {{ row.org }}</span>
+                <el-tag v-if="row.user_source === 'mapping'" size="small" type="success" effect="plain" style="margin-left: 4px">映射</el-tag>
+              </template>
+              <span v-else class="muted">-</span>
+            </template>
+          </el-table-column>
           <el-table-column prop="switch_name" label="接入设备" min-width="160" show-overflow-tooltip />
           <el-table-column prop="switch_ip" label="设备 IP" width="122" />
           <el-table-column label="端口" width="150" show-overflow-tooltip>
@@ -61,7 +71,8 @@
           <el-table-column prop="vlan" label="VLAN" width="70" />
           <el-table-column label="定位判定" width="132">
             <template #default="{ row }">
-              <el-tag v-if="row.type === 'L2_Access' && row.edge_kind === 'unmanaged'" size="small" type="warning" effect="plain">对端未纳管设备</el-tag>
+              <el-tag v-if="row.type === 'Mapping_Only'" size="small" type="info" effect="plain">仅使用者登记</el-tag>
+              <el-tag v-else-if="row.type === 'L2_Access' && row.edge_kind === 'unmanaged'" size="small" type="warning" effect="plain">对端未纳管设备</el-tag>
               <el-tag v-else-if="row.type === 'L2_Access' && row.is_edge" size="small" type="success">末端接入端口</el-tag>
               <el-tag v-else-if="row.type === 'L2_Access'" size="small" type="warning">上联 / 互联端口</el-tag>
               <el-tag v-else size="small" type="warning">三层网关</el-tag>
@@ -77,14 +88,14 @@
 
         <div v-else-if="!loading" class="empty-result">
           <el-empty :description="`未找到与「${lastQuery}」匹配的终端信息`" :image-size="72">
-            <div class="muted" style="margin-bottom: 10px">请确认目标 IP/MAC 正确，且对应网络的快照已解析入库</div>
+            <div class="muted" style="margin-bottom: 10px">请确认目标 IP/MAC/使用人正确；如按使用者检索，请先在 IP 地址管理导入 IP-使用者对应关系表；并确认对应网络的快照已解析入库</div>
             <el-button v-if="isAdmin" type="primary" plain @click="$router.push('/snapshots')">前往快照管理</el-button>
           </el-empty>
         </div>
       </div>
 
       <!-- 拓扑定位 -->
-      <div v-if="results.length" class="card card-pad topo-card">
+      <div v-if="results.length && selected && selected.type !== 'Mapping_Only'" class="card card-pad topo-card">
         <div class="card-head topo-head">
           <div class="card-title">
             <el-icon><Share /></el-icon>
@@ -103,6 +114,15 @@
               <span class="sum-label">终端</span>
               <span class="sum-value mono">{{ selected.target_ip || fmtMac(selected.target_mac) || '-' }}</span>
               <span v-if="selected.target_ip && selected.target_mac" class="muted mono">{{ fmtMac(selected.target_mac) }}</span>
+            </div>
+            <div class="sum-item" v-if="selected.owner || selected.org || selected.user_phone">
+              <span class="sum-label">使用人</span>
+              <span class="sum-value">{{ [selected.owner, selected.org].filter(Boolean).join(' / ') || '-' }}</span>
+              <span v-if="selected.user_phone" class="muted">{{ selected.user_phone }}</span>
+              <el-tag v-if="selected.user_source" size="small" type="success" effect="plain">
+                {{ selected.user_source === 'mapping' ? '对应关系表' : 'IPAM 台账' }}
+              </el-tag>
+              <span v-if="selected.mapping_mac" class="muted mono">MAC {{ selected.mapping_mac }}</span>
             </div>
             <div class="sum-item">
               <span class="sum-label">接入设备</span>
@@ -158,10 +178,10 @@
     <div v-else class="card card-pad">
       <div class="idle-tips">
         <div class="tip-item"><b>1</b> 选择网络（也可留空搜索全部网络）</div>
-        <div class="tip-item"><b>2</b> 输入终端 IP 或 MAC 地址后回车</div>
-        <div class="tip-item"><b>3</b> 自动判断末端接入端口，并在拓扑图上高亮接入路径</div>
+        <div class="tip-item"><b>2</b> 输入终端 IP、MAC、使用人姓名或单位后回车</div>
+        <div class="tip-item"><b>3</b> 自动判断末端接入端口并显示使用人信息，在拓扑图上高亮接入路径</div>
         <div class="muted" style="margin-top: 8px">
-          示例：<span class="mono">192.0.2.10</span> 或 <span class="mono">00e0-fc09-bcf9</span>；也可从左侧边栏顶部快速搜索，或在拓扑节点详情中一键跳转。
+          示例：<span class="mono">192.0.2.10</span>、<span class="mono">00e0-fc09-bcf9</span> 或 <span class="mono">张三</span>；也可从左侧边栏顶部快速搜索，或在拓扑节点详情中一键跳转。
           当 MAC 同时出现在多个端口时，系统会依据 LLDP 邻居是否为纳管设备与聚合口，区分“末端接入端口 / 对端未纳管设备 / 上联互联端口”。
         </div>
       </div>
@@ -218,6 +238,7 @@ function fmtMac(v) {
 }
 function judgementLabel(row) {
   if (!row) return ''
+  if (row.type === 'Mapping_Only') return '仅使用者登记'
   if (row.type === 'L3_Gateway') return '三层网关'
   if (row.edge_kind === 'unmanaged') return '对端未纳管设备'
   if (row.is_edge) return '末端接入端口'
@@ -258,7 +279,7 @@ function selectResult(row) {
 async function search(updateUrl = false) {
   const q = query.value.trim()
   if (!q) {
-    ElMessage.warning('请输入 IP 或 MAC 地址')
+    ElMessage.warning('请输入 IP、MAC、使用人姓名或单位')
     return
   }
   loading.value = true

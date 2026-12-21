@@ -8,7 +8,7 @@ from typing import Any
 
 from .. import db
 from .normalizer import (
-    in_subnet, look_like_interface, normalize_device_name, normalize_interface, normalize_mac,
+    format_mac, in_subnet, look_like_interface, normalize_device_name, normalize_interface, normalize_mac,
 )
 from . import topology as topo
 
@@ -89,7 +89,12 @@ def find_terminal(query: str, network: str | None = None) -> list[dict[str, Any]
     if not q:
         return []
     is_ip = bool(re.match(r"^\d{1,3}(?:\.\d{1,3}){3}$", q))
-    qmac = "" if is_ip else normalize_mac(q)
+    qmac = ""
+    if not is_ip:
+        mac_compact = re.sub(r"[:\-.\s]", "", q)
+        if re.fullmatch(r"[0-9a-fA-F]{12}", mac_compact):
+            qmac = mac_compact.lower()
+    user_search = not is_ip and not qmac
     if network:
         arp_rows = db.query("SELECT * FROM arp_table WHERE network_name = ?", (network,))
         mac_rows = db.query("SELECT * FROM mac_table WHERE network_name = ?", (network,))
@@ -102,6 +107,68 @@ def find_terminal(query: str, network: str | None = None) -> list[dict[str, Any]
         assets = {r["device_ip"]: r for r in db.query("SELECT * FROM device_assets")}
         lldp_rows = db.query("SELECT * FROM lldp_neighbors")
         iface_rows = db.query("SELECT * FROM interface_table")
+
+    # 设备别名：展示名称优先使用用户填写的中文别名
+    alias_map: dict[str, str] = {}
+    try:
+        for r in db.query("SELECT ip, alias FROM devices WHERE COALESCE(alias, '') <> ''"):
+            if r.get("ip") and (r.get("alias") or "").strip():
+                alias_map[r["ip"]] = r["alias"].strip()
+    except Exception:  # noqa: BLE001
+        alias_map = {}
+
+    def _disp(ip: str, fallback: str) -> str:
+        return alias_map.get(ip or "") or fallback
+
+    # IP-使用者对应关系与 IPAM 台账：用于按姓名/单位检索以及为定位结果补充使用人信息
+    try:
+        user_mappings = db.query("SELECT * FROM ip_user_mappings")
+    except Exception:  # noqa: BLE001
+        user_mappings = []
+    try:
+        ledger_rows = db.query("SELECT * FROM ip_addresses")
+    except Exception:  # noqa: BLE001
+        ledger_rows = []
+
+    target_ips: set[str] = set()
+    target_macs: set[str] = set()
+    if is_ip:
+        target_ips.add(q)
+    elif qmac:
+        target_macs.add(qmac)
+    else:
+        kw = q.lower()
+
+        def _in_scope(net_val: str) -> bool:
+            return (not network) or (not net_val) or net_val == network
+
+        for m in user_mappings:
+            if not _in_scope(m.get("network_name") or ""):
+                continue
+            hay = " ".join(str(m.get(k) or "") for k in
+                           ("ip_address", "mac_address", "owner", "org", "phone", "note")).lower()
+            if kw in hay:
+                if (m.get("ip_address") or "").strip():
+                    target_ips.add(m["ip_address"].strip())
+                mac_m = normalize_mac(m.get("mac_address") or "")
+                if mac_m:
+                    target_macs.add(mac_m)
+        for lr in ledger_rows:
+            if network and (lr.get("network_name") or "") != network:
+                continue
+            hay = " ".join(str(lr.get(k) or "") for k in
+                           ("ip_address", "mac_address", "owner", "org", "phone", "hostname", "note")).lower()
+            if kw in hay:
+                if (lr.get("ip_address") or "").strip():
+                    target_ips.add(lr["ip_address"].strip())
+                mac_l = normalize_mac(lr.get("mac_address") or "")
+                if mac_l:
+                    target_macs.add(mac_l)
+        # 限制追踪目标数量，避免宽泛关键字导致查询过慢
+        target_ips = set(sorted(target_ips)[:50])
+        target_macs = set(sorted(target_macs)[:50])
+        if not target_ips and not target_macs:
+            return []
 
     # 纳管设备主机名索引：判断 LLDP 对端是否为已纳管设备
     host_index: dict[str, set[str]] = defaultdict(set)
@@ -259,9 +326,12 @@ def find_terminal(query: str, network: str | None = None) -> list[dict[str, Any]
 
     matched_arp = []
     for r in arp_rows:
-        if is_ip and r["ip_address"] == q:
+        if is_ip and r["ip_address"] in target_ips:
             matched_arp.append(r)
         elif qmac and normalize_mac(r["mac_address"]) == qmac:
+            matched_arp.append(r)
+        elif user_search and (r["ip_address"] in target_ips
+                              or normalize_mac(r["mac_address"] or "") in target_macs):
             matched_arp.append(r)
 
     results: list[dict[str, Any]] = []
@@ -332,17 +402,18 @@ def find_terminal(query: str, network: str | None = None) -> list[dict[str, Any]
             vlan = "/".join(vlans[:3]) + ("…" if len(vlans) > 3 else "")
         else:
             vlan = av
+        nb_display = _disp((neighbor or {}).get("managed_ip") or "", (neighbor or {}).get("device") or "")
         extra_parts: list[str] = []
         if edge_kind == "unmanaged" and neighbor:
             extra_parts.append(
-                f"端口对端为未纳管设备 {neighbor.get('device')}"
+                f"端口对端为未纳管设备 {nb_display}"
                 + (f" {neighbor.get('interface')}" if neighbor.get("interface") else "")
                 + "，终端可能位于该设备之后"
             )
         elif is_uplink:
             if nb_managed and neighbor:
                 extra_parts.append(
-                    f"与纳管设备 {neighbor.get('device')}（{neighbor.get('managed_ip') or neighbor.get('ip') or '-'}）互联，判断为上联/互联端口"
+                    f"与纳管设备 {nb_display}（{neighbor.get('managed_ip') or neighbor.get('ip') or '-'}）互联，判断为上联/互联端口"
                 )
             else:
                 extra_parts.append("存在 LLDP 邻居或为聚合口，判断为上联/互联端口")
@@ -354,7 +425,7 @@ def find_terminal(query: str, network: str | None = None) -> list[dict[str, Any]
             extra_parts.append("模式: " + str(info["mode"]))
         add_result({
             "network": net, "target_ip": target_ip, "target_mac": target_mac,
-            "switch_ip": sw_ip, "switch_name": sw_asset.get("hostname") or sw_ip,
+            "switch_ip": sw_ip, "switch_name": _disp(sw_ip, sw_asset.get("hostname") or sw_ip),
             "interface": iface, "vlan": vlan, "last_seen": sw_asset.get("updated_at", ""),
             "type": "L2_Access",
             "edge_kind": edge_kind,
@@ -363,7 +434,7 @@ def find_terminal(query: str, network: str | None = None) -> list[dict[str, Any]
             "is_edge": is_edge, "is_uplink": is_uplink,
             "gateway_port_match": bool(gw_ip and sw_ip == gw_ip and arp_iface and canon == _canon_port(arp_iface)),
             "mac_types": sorted(hit["types"]),
-            "neighbor_device": (neighbor or {}).get("device", ""),
+            "neighbor_device": nb_display,
             "neighbor_interface": (neighbor or {}).get("interface", ""),
             "neighbor_ip": (neighbor or {}).get("ip", ""),
             "neighbor_managed": nb_managed,
@@ -380,7 +451,7 @@ def find_terminal(query: str, network: str | None = None) -> list[dict[str, Any]
         ip = arp["ip_address"]
         gw_ip = arp["device_ip"]
         gw_asset = assets.get(gw_ip, {})
-        gw_name = gw_asset.get("hostname") or gw_ip
+        gw_name = _disp(gw_ip, gw_asset.get("hostname") or gw_ip)
         gw_net = gw_asset.get("network_name", network or "")
         arp_iface = _arp_interface(arp)
         hits = mac_hits(mac)
@@ -402,12 +473,15 @@ def find_terminal(query: str, network: str | None = None) -> list[dict[str, Any]
                 "port_desc": "", "port_status": "", "port_speed": "", "port_mode": "",
                 "extra": f"ARP 类型: {arp.get('type','')}",
             })
-    # 仅按 MAC 查询且 ARP 无命中：直接用 MAC 表查
-    if qmac and not matched_arp:
-        for h in mac_hits(qmac):
-            add_l2(h, "", q, "", "", "", network or "")
+    # 按 MAC 查询（或按使用者检索得到 MAC）且 ARP 无命中：直接用 MAC 表查
+    if not matched_arp and target_macs:
+        for tmac in sorted(target_macs):
+            for h in mac_hits(tmac):
+                add_l2(h, "", q if qmac else tmac, "", "", "", network or "")
 
     def _rank(r: dict[str, Any]) -> tuple:
+        if r["type"] == "Mapping_Only":
+            return (3, 0, 1, 1, 1, r.get("network", ""), r.get("target_ip", ""), r.get("interface", ""))
         if r["type"] == "L3_Gateway":
             return (2, 0, 1, 1, 1, r.get("network", ""), r.get("switch_name", ""), r.get("interface", ""))
         kind = r.get("edge_kind") or ("uplink" if r.get("is_uplink") else "access")
@@ -425,6 +499,80 @@ def find_terminal(query: str, network: str | None = None) -> list[dict[str, Any]
         dynamic = 0 if any(str(t).lower() == "dynamic" for t in (r.get("mac_types") or [])) else 1
         return (edge_flag, depth_key, not_gw, kind_rank, gw_match, dynamic,
                 r.get("network", ""), r.get("switch_name", ""), r.get("interface", ""))
+
+    def _lookup_user(net_k: str, ip: str, mac: str) -> dict[str, str]:
+        ip = (ip or "").strip()
+        mac_n = normalize_mac(mac or "")
+        map_row = None
+        if ip:
+            for key_net in (net_k, ""):
+                map_row = next((m for m in user_mappings
+                                if (m.get("network_name") or "") == key_net
+                                and (m.get("ip_address") or "") == ip), None)
+                if map_row:
+                    break
+        if not map_row and mac_n:
+            map_row = next((m for m in user_mappings
+                            if normalize_mac(m.get("mac_address") or "") == mac_n
+                            and ((not net_k) or (m.get("network_name") or "") in (net_k, ""))), None)
+        led_row = None
+        if ip:
+            led_row = next((l for l in ledger_rows
+                            if (l.get("ip_address") or "") == ip
+                            and (not net_k or (l.get("network_name") or "") == net_k)), None)
+            if not led_row:
+                led_row = next((l for l in ledger_rows if (l.get("ip_address") or "") == ip), None)
+        map_mac = (map_row or {}).get("mac_address") or ""
+        owner = (map_row or {}).get("owner") or (led_row or {}).get("owner") or ""
+        org = (map_row or {}).get("org") or (led_row or {}).get("org") or ""
+        phone = (map_row or {}).get("phone") or (led_row or {}).get("phone") or ""
+        source = ""
+        if owner or org or phone:
+            if map_row and any((map_row.get(k) or "") for k in ("owner", "org", "phone")):
+                source = "mapping"
+            else:
+                source = "ipam"
+        return {
+            "owner": owner, "org": org, "user_phone": phone, "user_source": source,
+            "mapping_mac": format_mac(map_mac) if map_mac else "",
+            "user_note": (map_row or {}).get("note") or (led_row or {}).get("note") or "",
+        }
+
+    # 仅有使用者登记（对应关系表 / IPAM 台账）、未在 ARP/MAC 表中定位到接入端口时，补充展示使用者信息
+    located_ips = {r.get("target_ip") for r in results if r.get("target_ip")}
+    for ip in sorted(target_ips):
+        if ip in located_ips:
+            continue
+        map_row = None
+        for key_net in ((network or ""), ""):
+            map_row = next((m for m in user_mappings
+                            if (m.get("ip_address") or "") == ip
+                            and (m.get("network_name") or "") == key_net), None)
+            if map_row:
+                break
+        led_row = next((l for l in ledger_rows
+                        if (l.get("ip_address") or "") == ip
+                        and (not network or (l.get("network_name") or "") == network)), None)
+        if not map_row and not led_row:
+            continue
+        net_val = (map_row or {}).get("network_name") or (led_row or {}).get("network_name") or (network or "")
+        mac_raw = (map_row or {}).get("mac_address") or (led_row or {}).get("mac_address") or ""
+        results.append({
+            "network": net_val, "target_ip": ip,
+            "target_mac": format_mac(mac_raw) if mac_raw else "",
+            "switch_ip": "", "switch_name": "-", "interface": "", "vlan": "", "last_seen": "",
+            "type": "Mapping_Only", "edge_kind": "mapping",
+            "hop_distance": None, "topology_depth": None,
+            "is_edge": False, "is_uplink": False, "gateway_port_match": False,
+            "mac_types": [],
+            "neighbor_device": "", "neighbor_interface": "", "neighbor_ip": "", "neighbor_managed": False,
+            "gateway_ip": "", "gateway_name": "",
+            "port_desc": "", "port_status": "", "port_speed": "", "port_mode": "",
+            "extra": "仅有使用者登记，未在 ARP / MAC 表中定位到接入端口",
+        })
+
+    for r in results:
+        r.update(_lookup_user(r.get("network") or "", r.get("target_ip") or "", r.get("target_mac") or ""))
 
     results.sort(key=_rank)
     return results

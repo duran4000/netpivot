@@ -216,6 +216,64 @@
                          layout="prev, pager, next" small background />
         </div>
       </el-tab-pane>
+
+      <!-- IP-使用者对应关系 -->
+      <el-tab-pane name="users">
+        <template #label>
+          IP-使用者对应
+          <span v-if="mappingTotal" class="tab-count">{{ mappingTotal }}</span>
+        </template>
+        <div class="toolbar-row" style="margin-bottom: 10px">
+          <el-select v-model="mappingFilter.network" placeholder="全部网络" clearable style="width: 140px" @change="loadMappings(1)">
+            <el-option v-for="n in networks" :key="n" :label="n" :value="n" />
+          </el-select>
+          <el-input v-model="mappingFilter.q" placeholder="搜索 IP / MAC / 使用人 / 单位" clearable style="flex: 1; min-width: 220px"
+                    @keyup.enter="loadMappings(1)" @clear="loadMappings(1)">
+            <template #prefix><el-icon><Search /></el-icon></template>
+          </el-input>
+          <el-button @click="loadMappings(1)">查询</el-button>
+          <div class="flex1"></div>
+          <el-button plain @click="exportMappingsCsv">导出 CSV</el-button>
+          <el-button v-if="isAdmin" :icon="Upload" @click="openMappingImport">导入对应关系</el-button>
+          <el-button v-if="isAdmin" type="primary" :icon="Plus" @click="openMappingDialog()">新增对应</el-button>
+        </div>
+        <div class="muted" style="margin-bottom: 10px">
+          导入 IP 与使用者的对应关系（IP、MAC、使用人姓名、使用人单位）后，在「终端追踪」中可直接按 IP、MAC、使用人姓名或单位定位终端接入位置并显示使用人信息。
+        </div>
+        <el-table v-if="mappings.length" :data="mappings" size="small" v-loading="mappingLoading">
+          <el-table-column label="网络" width="110">
+            <template #default="{ row }">{{ row.network_name || '全部网络' }}</template>
+          </el-table-column>
+          <el-table-column label="IP 地址" width="140">
+            <template #default="{ row }"><span class="mono">{{ row.ip_address }}</span></template>
+          </el-table-column>
+          <el-table-column label="MAC" width="140">
+            <template #default="{ row }"><span class="mono">{{ row.mac_display || '-' }}</span></template>
+          </el-table-column>
+          <el-table-column prop="owner" label="使用人" min-width="100" show-overflow-tooltip />
+          <el-table-column prop="org" label="单位" min-width="140" show-overflow-tooltip />
+          <el-table-column prop="phone" label="联系电话" width="120" show-overflow-tooltip />
+          <el-table-column prop="note" label="备注" min-width="140" show-overflow-tooltip />
+          <el-table-column label="来源" width="90">
+            <template #default="{ row }">
+              <el-tag size="small" :type="row.source === 'import' ? 'success' : 'info'" effect="plain">{{ row.source_label }}</el-tag>
+            </template>
+          </el-table-column>
+          <el-table-column label="操作" width="170" fixed="right">
+            <template #default="{ row }">
+              <el-button link size="small" type="primary" @click="traceMapping(row)">终端定位</el-button>
+              <el-button v-if="isAdmin" link size="small" type="primary" @click="openMappingDialog(row)">编辑</el-button>
+              <el-button v-if="isAdmin" link size="small" type="danger" @click="removeMapping(row)">删除</el-button>
+            </template>
+          </el-table-column>
+        </el-table>
+        <el-empty v-else-if="!mappingLoading" description="暂无 IP-使用者对应关系，可点击「导入对应关系」批量导入 CSV" :image-size="64" />
+        <div v-if="mappingTotal > mappingPageSize" class="pager-row">
+          <span class="muted">共 {{ mappingTotal }} 条</span>
+          <el-pagination v-model:current-page="mappingPage" :page-size="mappingPageSize" :total="mappingTotal"
+                         layout="prev, pager, next" small background @current-change="loadMappings()" />
+        </div>
+      </el-tab-pane>
     </el-tabs>
 
     <!-- 网段新增/编辑 -->
@@ -362,6 +420,56 @@
       </template>
     </el-dialog>
 
+    <!-- 导入 IP-使用者对应关系 -->
+    <el-dialog v-model="mappingImportDialog.visible" title="导入 IP-使用者对应关系（CSV）" width="680px">
+      <div class="muted" style="margin-bottom: 8px">
+        表头支持中英文：<span class="mono">IP、MAC、使用人、单位、联系电话、网络、备注</span>（如 IP地址 / MAC地址 / 使用人姓名 / 使用人单位 等也可识别，自动忽略多余列；也支持无表头固定列顺序 <span class="mono">ip,mac,owner,org,phone,network,note</span>）。同一网络下同一 IP 再次导入会更新非空字段。
+      </div>
+      <el-form label-width="90px">
+        <el-form-item label="默认网络">
+          <el-select v-model="mappingImportDialog.network" placeholder="留空表示不限网络（全局对应）" clearable filterable allow-create style="width: 100%">
+            <el-option v-for="n in networks" :key="n" :label="n" :value="n" />
+          </el-select>
+          <div class="hint">CSV 中「网络」列优先；未填写时使用此处所选网络，留空则为全局对应关系（适用于任意网络）。</div>
+        </el-form-item>
+        <el-form-item label="选择文件">
+          <input type="file" accept=".csv,.txt,text/csv" @change="onMappingImportFile" />
+        </el-form-item>
+        <el-form-item label="CSV 内容">
+          <el-input v-model="mappingImportDialog.csv" type="textarea" :rows="9" class="mono"
+                    placeholder="IP地址,MAC地址,使用人姓名,使用人单位&#10;192.168.1.10,00e0-fc09-bcf9,张三,信息部&#10;192.168.1.11,00e0-fc09-bcfa,李四,财务部" />
+        </el-form-item>
+      </el-form>
+      <el-alert v-if="mappingImportDialog.result" :type="mappingImportDialog.result.failed ? 'warning' : 'success'" :closable="false" show-icon
+        :title="`导入完成：共 ${mappingImportDialog.result.total} 行，新增 ${mappingImportDialog.result.created}，更新 ${mappingImportDialog.result.updated}，失败 ${mappingImportDialog.result.failed}`"
+        :description="(mappingImportDialog.result.errors || []).slice(0, 5).join('；')" style="margin-bottom: 8px" />
+      <template #footer>
+        <el-button @click="mappingImportDialog.visible = false">关闭</el-button>
+        <el-button type="primary" :loading="mappingImportDialog.saving" @click="doMappingImport">开始导入</el-button>
+      </template>
+    </el-dialog>
+
+    <!-- 编辑 IP-使用者对应 -->
+    <el-dialog v-model="mappingDialog.visible" :title="mappingDialog.form.id ? '编辑 IP-使用者对应' : '新增 IP-使用者对应'" width="520px">
+      <el-form label-width="90px">
+        <el-form-item label="网络">
+          <el-select v-model="mappingDialog.form.network_name" placeholder="留空表示不限网络（全局）" clearable filterable allow-create style="width: 100%">
+            <el-option v-for="n in networks" :key="n" :label="n" :value="n" />
+          </el-select>
+        </el-form-item>
+        <el-form-item label="IP 地址"><el-input v-model="mappingDialog.form.ip_address" class="mono" placeholder="例如 192.168.1.10" /></el-form-item>
+        <el-form-item label="MAC 地址"><el-input v-model="mappingDialog.form.mac_address" class="mono" placeholder="例如 00e0-fc09-bcf9（可空）" /></el-form-item>
+        <el-form-item label="使用人"><el-input v-model="mappingDialog.form.owner" placeholder="使用人姓名" /></el-form-item>
+        <el-form-item label="单位"><el-input v-model="mappingDialog.form.org" placeholder="使用人单位 / 部门" /></el-form-item>
+        <el-form-item label="联系电话"><el-input v-model="mappingDialog.form.phone" /></el-form-item>
+        <el-form-item label="备注"><el-input v-model="mappingDialog.form.note" type="textarea" :rows="2" /></el-form-item>
+      </el-form>
+      <template #footer>
+        <el-button @click="mappingDialog.visible = false">取消</el-button>
+        <el-button type="primary" :loading="mappingDialog.saving" @click="saveMapping">保存</el-button>
+      </template>
+    </el-dialog>
+
     <!-- 详情抽屉 -->
     <el-drawer v-model="detail.visible" title="IP 详情" size="520px" destroy-on-close>
       <div v-if="detail.data" class="detail-body">
@@ -469,6 +577,14 @@ const reserveDialog = reactive({ visible: false, saving: false, form: {} })
 const editDialog = reactive({ visible: false, saving: false, original_mac: '', form: {} })
 const importDialog = reactive({ visible: false, saving: false, subnet_id: null, csv: '', result: null })
 const detail = reactive({ visible: false, data: null, terminal: null })
+const mappings = ref([])
+const mappingLoading = ref(false)
+const mappingTotal = ref(0)
+const mappingPage = ref(1)
+const mappingPageSize = 20
+const mappingFilter = reactive({ network: '', q: '' })
+const mappingImportDialog = reactive({ visible: false, saving: false, network: '', csv: '', result: null })
+const mappingDialog = reactive({ visible: false, saving: false, form: {} })
 
 const filteredSubnetOptions = computed(() => subnets.value.filter((s) => !filter.network || s.network_name === filter.network))
 const filteredConflicts = computed(() => {
@@ -562,6 +678,7 @@ function onFilterChange() {
 }
 function onTabChange(name) {
   if (name === 'conflicts') loadConflicts()
+  if (name === 'users') loadMappings(1)
 }
 function viewSubnet(s) {
   filter.network = s.network_name
@@ -634,6 +751,7 @@ async function reloadAll() {
     await loadNetworks()
     await Promise.all([loadSummary(), loadSubnets(), loadGrid()])
     if (tab.value === 'conflicts') await loadConflicts()
+    if (tab.value === 'users') await loadMappings()
     refreshOverview().catch(() => {})
   } finally {
     loading.value = false
@@ -902,6 +1020,122 @@ async function exportCsv() {
     a.click()
     URL.revokeObjectURL(a.href)
     ElMessage.success('已导出 CSV')
+  } catch (e) {
+    ElMessage.error(e.message)
+  }
+}
+
+// ================= IP-使用者对应关系 =================
+async function loadMappings(page) {
+  if (page) mappingPage.value = page
+  mappingLoading.value = true
+  try {
+    const res = await get(`/api/ipam/user-mappings${qs({
+      network: mappingFilter.network || undefined, q: mappingFilter.q.trim() || undefined,
+      page: mappingPage.value, page_size: mappingPageSize,
+    })}`)
+    mappings.value = res.items || []
+    mappingTotal.value = res.total || 0
+  } catch (e) {
+    ElMessage.error(e.message)
+  } finally {
+    mappingLoading.value = false
+  }
+}
+function openMappingImport() {
+  mappingImportDialog.network = mappingFilter.network || ''
+  mappingImportDialog.csv = ''
+  mappingImportDialog.result = null
+  mappingImportDialog.visible = true
+}
+function onMappingImportFile(ev) {
+  const file = ev.target.files?.[0]
+  if (!file) return
+  const reader = new FileReader()
+  reader.onload = () => {
+    mappingImportDialog.csv = String(reader.result || '')
+  }
+  reader.readAsText(file, 'utf-8')
+}
+async function doMappingImport() {
+  if (!mappingImportDialog.csv.trim()) {
+    ElMessage.warning('请粘贴 CSV 内容或选择文件')
+    return
+  }
+  mappingImportDialog.saving = true
+  try {
+    mappingImportDialog.result = await post('/api/ipam/user-mappings/import', {
+      csv: mappingImportDialog.csv, network: mappingImportDialog.network || undefined,
+    })
+    const r = mappingImportDialog.result
+    ElMessage.success(`导入完成：新增 ${r.created}，更新 ${r.updated}，失败 ${r.failed}`)
+    await loadMappings(1)
+  } catch (e) {
+    ElMessage.error(e.message)
+  } finally {
+    mappingImportDialog.saving = false
+  }
+}
+function openMappingDialog(row) {
+  mappingDialog.form = row
+    ? {
+      id: row.id, network_name: row.network_name || '', ip_address: row.ip_address,
+      mac_address: row.mac_display || '', owner: row.owner || '', org: row.org || '',
+      phone: row.phone || '', note: row.note || '',
+    }
+    : { network_name: mappingFilter.network || '', ip_address: '', mac_address: '', owner: '', org: '', phone: '', note: '' }
+  mappingDialog.visible = true
+}
+async function saveMapping() {
+  const f = mappingDialog.form
+  if (!String(f.ip_address || '').trim()) {
+    ElMessage.warning('请填写 IP 地址')
+    return
+  }
+  mappingDialog.saving = true
+  try {
+    if (f.id) await put(`/api/ipam/user-mappings/${f.id}`, f)
+    else await post('/api/ipam/user-mappings', f)
+    ElMessage.success('已保存')
+    mappingDialog.visible = false
+    await loadMappings()
+  } catch (e) {
+    ElMessage.error(e.message)
+  } finally {
+    mappingDialog.saving = false
+  }
+}
+async function removeMapping(row) {
+  try {
+    await ElMessageBox.confirm(`确定删除 ${row.ip_address} 的使用者对应关系（${row.owner || row.org || '-'}）吗？`, '删除确认', { type: 'warning' })
+    await del(`/api/ipam/user-mappings/${row.id}`)
+    ElMessage.success('已删除')
+    await loadMappings()
+  } catch (e) {
+    if (e !== 'cancel' && e !== 'close') ElMessage.error(e.message || String(e))
+  }
+}
+function traceMapping(row) {
+  router.push({
+    path: '/terminal',
+    query: { q: row.ip_address, ...(row.network_name ? { network: row.network_name } : {}) },
+  })
+}
+async function exportMappingsCsv() {
+  try {
+    const url = `/api/ipam/user-mappings/export${qs({
+      network: mappingFilter.network || undefined, q: mappingFilter.q.trim() || undefined,
+    })}`
+    const token = localStorage.getItem('netpivot.token') || ''
+    const res = await fetch(url, { headers: { Authorization: `Bearer ${token}` } })
+    if (!res.ok) throw new Error(`导出失败 (${res.status})`)
+    const blob = await res.blob()
+    const a = document.createElement('a')
+    a.href = URL.createObjectURL(blob)
+    a.download = `netpivot-ip-users-${new Date().toISOString().slice(0, 10)}.csv`
+    a.click()
+    URL.revokeObjectURL(a.href)
+    ElMessage.success('已导出对应关系 CSV')
   } catch (e) {
     ElMessage.error(e.message)
   }

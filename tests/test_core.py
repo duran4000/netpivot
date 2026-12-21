@@ -3300,6 +3300,189 @@ class CollectionLoggingTests(unittest.TestCase):
             shutil.rmtree(tmp, ignore_errors=True)
 
 
+class UserMappingAndAliasTests(unittest.TestCase):
+    """IP-使用者对应关系导入/终端定位 与 设备别名（友好中文名称）。"""
+
+    def test_ip_user_mapping_import_terminal_locate_and_device_alias(self):
+        import uuid
+        from fastapi.testclient import TestClient
+        from netpivot import db
+        from netpivot.core import topology
+        from netpivot.app import app
+
+        s = uuid.uuid4().hex[:6]
+        net = f"UTMAP_{s}"
+        o2 = uuid.uuid4().int % 200 + 10
+        gw_ip = f"10.93.{o2}.1"
+        sw_ip = f"10.93.{o2}.2"
+        target_ip = f"10.93.{o2}.50"
+        other_ip = f"10.93.{o2}.51"
+        mac = "00e0-fc93-0050"
+        dids: list[int] = []
+        nid: int | None = None
+
+        with TestClient(app) as c:
+            ah = OpsFeatureTests._admin(c)
+            try:
+                nid = c.post("/api/networks", json={"name": net}, headers=ah).json()["id"]
+                # 设备别名：新建、按别名搜索、修改
+                r = c.post("/api/devices", json={
+                    "name": "SW-REAL-1", "alias": "一楼接入交换机", "ip": sw_ip,
+                    "vendor": "huawei", "device_type": "access", "network_ids": [nid],
+                }, headers=ah)
+                self.assertEqual(r.status_code, 200, r.text)
+                sw_did = r.json()["id"]
+                dids.append(sw_did)
+                r = c.post("/api/devices", json={
+                    "name": "GW-REAL-1", "alias": "核心机房网关", "ip": gw_ip,
+                    "vendor": "huawei", "device_type": "core", "network_ids": [nid],
+                }, headers=ah)
+                self.assertEqual(r.status_code, 200, r.text)
+                gw_did = r.json()["id"]
+                dids.append(gw_did)
+                found = c.get(f"/api/devices?q={'一楼接入'}", headers=ah).json()
+                self.assertTrue(any(d["id"] == sw_did and d["alias"] == "一楼接入交换机" for d in found))
+                r = c.put(f"/api/devices/{sw_did}", json={
+                    "name": "SW-REAL-1", "alias": "二楼接入交换机", "ip": sw_ip,
+                    "vendor": "huawei", "device_type": "access", "network_ids": [nid],
+                }, headers=ah)
+                self.assertEqual(r.status_code, 200, r.text)
+
+                # 设备 CSV 导出包含别名
+                exp = c.get(f"/api/assets/devices/export?network={net}", headers=ah)
+                self.assertEqual(exp.status_code, 200, exp.text[:200])
+                self.assertIn("alias", exp.text.splitlines()[0])
+                self.assertIn("二楼接入交换机", exp.text)
+
+                # 构造快照解析数据：网关 -> 接入交换机 -> 终端
+                with db.session() as conn:
+                    for table in ("device_assets", "lldp_neighbors", "arp_table", "mac_table", "interface_table"):
+                        conn.execute(f"DELETE FROM {table} WHERE network_name = ?", (net,))
+                    conn.execute("""INSERT INTO device_assets(network_name, device_ip, hostname, vendor, model)
+                                    VALUES (?,?,'GW-REAL-1','Huawei','S5720')""", (net, gw_ip))
+                    conn.execute("""INSERT INTO device_assets(network_name, device_ip, hostname, vendor, model)
+                                    VALUES (?,?,'SW-REAL-1','Huawei','S5735')""", (net, sw_ip))
+                    conn.execute("""INSERT INTO lldp_neighbors(network_name, device_ip, local_interface,
+                                    remote_device_name, remote_interface, remote_ip)
+                                    VALUES (?,?,'GigabitEthernet0/0/1','SW-REAL-1','GigabitEthernet0/0/24',?)""",
+                                 (net, gw_ip, sw_ip))
+                    conn.execute("""INSERT INTO lldp_neighbors(network_name, device_ip, local_interface,
+                                    remote_device_name, remote_interface, remote_ip)
+                                    VALUES (?,?,'GigabitEthernet0/0/24','GW-REAL-1','GigabitEthernet0/0/1',?)""",
+                                 (net, sw_ip, gw_ip))
+                    conn.execute("""INSERT INTO arp_table(network_name, device_ip, ip_address, mac_address,
+                                    interface, type, vlan) VALUES (?,?,?,?,'GE0/0/2','Dynamic','10')""",
+                                 (net, gw_ip, target_ip, mac))
+                    conn.execute("""INSERT INTO mac_table(network_name, device_ip, mac_address, vlan, interface, type)
+                                    VALUES (?,?,?,'10','GigabitEthernet0/0/10','dynamic')""",
+                                 (net, sw_ip, mac))
+
+                # 拓扑节点标签优先使用设备别名
+                g = topology.build_graph(net)
+                by_ip = {n["ip"]: n for n in g["nodes"]}
+                self.assertEqual(by_ip[sw_ip]["label"], "二楼接入交换机")
+                self.assertEqual(by_ip[gw_ip]["label"], "核心机房网关")
+
+                # 导入 IP-使用者对应关系（中文表头 + 非法行）
+                csv_text = (
+                    "IP地址,MAC地址,使用人姓名,使用人单位,联系电话\n"
+                    f"{target_ip},{mac},张三,信息部,13800000000\n"
+                    f"{other_ip},,李四,财务部,\n"
+                    "not-an-ip,,王五,人事部,\n"
+                )
+                r = c.post("/api/ipam/user-mappings/import", json={"csv": csv_text, "network": net}, headers=ah)
+                self.assertEqual(r.status_code, 200, r.text)
+                res = r.json()
+                self.assertEqual(res["created"], 2)
+                self.assertEqual(res["failed"], 1)
+                self.assertGreaterEqual(len(res["errors"]), 1)
+
+                # 再次导入同一 IP：更新非空字段
+                r = c.post("/api/ipam/user-mappings/import", json={
+                    "csv": f"ip,owner,org\n{target_ip},张三丰,信息部\n", "network": net,
+                }, headers=ah)
+                self.assertEqual(r.status_code, 200, r.text)
+                self.assertEqual(r.json()["created"], 0)
+                self.assertEqual(r.json()["updated"], 1)
+
+                listed = c.get("/api/ipam/user-mappings?network=" + net + "&q=" + "张三丰", headers=ah).json()
+                self.assertEqual(listed["total"], 1)
+                self.assertEqual(listed["items"][0]["owner"], "张三丰")
+                self.assertEqual(listed["items"][0]["org"], "信息部")
+
+                exp_map = c.get("/api/ipam/user-mappings/export?network=" + net, headers=ah)
+                self.assertEqual(exp_map.status_code, 200)
+                self.assertIn("张三丰", exp_map.text)
+                self.assertIn("使用人", exp_map.text.splitlines()[0])
+
+                # 终端追踪：按 IP 定位，补充使用人与设备别名
+                r = c.get("/api/analysis/terminal", params={"q": target_ip, "network": net}, headers=ah)
+                self.assertEqual(r.status_code, 200, r.text)
+                rows = r.json()["results"]
+                self.assertTrue(rows)
+                top = rows[0]
+                self.assertEqual(top["type"], "L2_Access")
+                self.assertTrue(top["is_edge"])
+                self.assertEqual(top["owner"], "张三丰")
+                self.assertEqual(top["org"], "信息部")
+                self.assertEqual(top["user_phone"], "13800000000")
+                self.assertEqual(top["user_source"], "mapping")
+                self.assertEqual(top["switch_name"], "二楼接入交换机")
+
+                # 按使用人姓名追踪到同一 IP
+                r = c.get("/api/analysis/terminal", params={"q": "张三丰", "network": net}, headers=ah)
+                self.assertEqual(r.status_code, 200, r.text)
+                rows = r.json()["results"]
+                self.assertTrue(rows)
+                self.assertEqual(rows[0]["target_ip"], target_ip)
+                self.assertEqual(rows[0]["owner"], "张三丰")
+                self.assertEqual(rows[0]["switch_ip"], sw_ip)
+
+                # 按单位检索
+                r = c.get("/api/analysis/terminal", params={"q": "财务部", "network": net}, headers=ah)
+                self.assertEqual(r.status_code, 200, r.text)
+                rows = r.json()["results"]
+                self.assertEqual(len(rows), 1)
+                self.assertEqual(rows[0]["type"], "Mapping_Only")
+                self.assertEqual(rows[0]["target_ip"], other_ip)
+                self.assertEqual(rows[0]["owner"], "李四")
+
+                # 手动新增/编辑/删除对应关系
+                r = c.post("/api/ipam/user-mappings", json={
+                    "network_name": net, "ip_address": f"10.93.{o2}.60", "owner": "赵六", "org": "运维部",
+                }, headers=ah)
+                self.assertEqual(r.status_code, 200, r.text)
+                mid = r.json()["id"]
+                r = c.put(f"/api/ipam/user-mappings/{mid}", json={
+                    "network_name": net, "ip_address": f"10.93.{o2}.60", "owner": "赵六六", "org": "运维部",
+                }, headers=ah)
+                self.assertEqual(r.status_code, 200, r.text)
+                self.assertEqual(r.json()["owner"], "赵六六")
+                self.assertEqual(c.delete(f"/api/ipam/user-mappings/{mid}", headers=ah).status_code, 200)
+
+                # 维护员只读权限：可查询、不可写入
+                u = c.post("/api/auth/users", json={
+                    "username": f"ut_map_{s}", "role": "maintainer", "enabled": True,
+                }, headers=ah).json()
+                mh = login_ready_user(c, u["user"]["username"], u["generated_password"])
+                self.assertEqual(c.get("/api/ipam/user-mappings", headers=mh).status_code, 200)
+                self.assertEqual(c.post("/api/ipam/user-mappings/import", json={"csv": "ip,owner\n1.1.1.1,测试\n"}, headers=mh).status_code, 403)
+                for usr in c.get("/api/auth/users", headers=ah).json():
+                    if usr["username"].startswith("ut_map_"):
+                        c.delete(f"/api/auth/users/{usr['id']}", headers=ah)
+            finally:
+                with db.session() as conn:
+                    for table in ("device_assets", "lldp_neighbors", "arp_table", "mac_table", "interface_table"):
+                        conn.execute(f"DELETE FROM {table} WHERE network_name = ?", (net,))
+                    conn.execute("DELETE FROM ip_user_mappings WHERE network_name = ?", (net,))
+                    for did in dids:
+                        conn.execute("DELETE FROM network_devices WHERE device_id = ?", (did,))
+                        conn.execute("DELETE FROM devices WHERE id = ?", (did,))
+                    if nid:
+                        conn.execute("DELETE FROM network_devices WHERE network_id = ?", (nid,))
+                        conn.execute("DELETE FROM networks WHERE id = ?", (nid,))
+
+
 @unittest.skipUnless(REAL_SNAPSHOTS is not None and REAL_SNAPSHOTS.exists(),
                      "未设置 NETPIVOT_REAL_SNAPSHOTS 或目录不存在，跳过真实快照解析测试")
 class RealSnapshotTests(unittest.TestCase):

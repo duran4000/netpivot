@@ -16,6 +16,7 @@ _CSV_HEADER_MAP = {
     "device_uid": "device_uid", "uid": "device_uid", "设备标识": "device_uid", "设备唯一标识": "device_uid",
     "ip": "ip", "ip地址": "ip", "address": "ip",
     "name": "name", "名称": "name", "主机名": "name", "hostname": "name",
+    "alias": "alias", "别名": "alias", "中文名": "alias", "中文名称": "alias", "友好名称": "alias",
     "vendor": "vendor", "厂商": "vendor",
     "device_type": "device_type", "类型": "device_type", "设备类型": "device_type",
     "description": "description", "描述": "description", "备注": "description",
@@ -25,7 +26,7 @@ _CSV_HEADER_MAP = {
 
 
 def export_devices_csv(network: str = "") -> str:
-    sql = """SELECT n.name AS network, d.name, d.ip, d.device_uid, d.vendor, d.device_type, d.description, d.is_locked
+    sql = """SELECT n.name AS network, d.name, d.alias, d.ip, d.device_uid, d.vendor, d.device_type, d.description, d.is_locked
              FROM devices d
              LEFT JOIN network_devices nd ON nd.device_id = d.id
              LEFT JOIN networks n ON n.id = nd.network_id"""
@@ -37,9 +38,10 @@ def export_devices_csv(network: str = "") -> str:
     rows = db.query(sql, params)
     buf = io.StringIO()
     writer = csv.writer(buf, lineterminator="\n")
-    writer.writerow(["network", "device_uid", "name", "ip", "vendor", "device_type", "description", "is_locked"])
+    writer.writerow(["network", "device_uid", "name", "alias", "ip", "vendor", "device_type", "description", "is_locked"])
     for r in rows:
-        writer.writerow([r.get("network") or "", r.get("device_uid") or "", r.get("name") or "", r.get("ip") or "",
+        writer.writerow([r.get("network") or "", r.get("device_uid") or "", r.get("name") or "", r.get("alias") or "",
+                         r.get("ip") or "",
                          r.get("vendor") or "", r.get("device_type") or "", r.get("description") or "",
                          1 if r.get("is_locked") else 0])
     return "\ufeff" + buf.getvalue()
@@ -111,6 +113,9 @@ def import_devices_csv(text: str, default_network: str = "") -> dict[str, Any]:
                 if data.get("name"):
                     updates.append("name = ?")
                     vals.append(data["name"])
+                if "alias" in data:
+                    updates.append("alias = ?")
+                    vals.append(data["alias"][:100])
                 if data.get("vendor"):
                     updates.append("vendor = ?")
                     vals.append(vendor)
@@ -129,10 +134,10 @@ def import_devices_csv(text: str, default_network: str = "") -> dict[str, Any]:
             else:
                 uid = csv_uid or db.new_device_uid()
                 cur = conn.execute(
-                    """INSERT INTO devices(name, ip, device_uid, vendor, credential_id, description, is_locked, device_type)
-                       VALUES (?,?,?,?,NULL,?,?,?)""",
-                    (data.get("name") or ip, ip, uid, vendor, data.get("description") or "",
-                     parse_locked(data.get("is_locked")), dtype),
+                    """INSERT INTO devices(name, alias, ip, device_uid, vendor, credential_id, description, is_locked, device_type)
+                       VALUES (?,?,?,?,?,NULL,?,?,?)""",
+                    (data.get("name") or ip, (data.get("alias") or "")[:100], ip, uid, vendor,
+                     data.get("description") or "", parse_locked(data.get("is_locked")), dtype),
                 )
                 did = cur.lastrowid
                 stats["created"] += 1

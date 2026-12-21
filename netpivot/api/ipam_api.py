@@ -8,7 +8,7 @@ from fastapi.responses import Response
 
 from .auth_api import get_current_user
 from .. import db
-from ..services import audit, ipam
+from ..services import audit, ip_user, ipam
 
 router = APIRouter(prefix="/api/ipam")
 
@@ -198,3 +198,68 @@ def unbind_mac(ip_id: int, user: dict[str, Any] = Depends(get_current_user)):
         return res
     except ValueError as exc:
         raise HTTPException(400, str(exc)) from exc
+
+
+# ================= IP-使用者对应关系表 =================
+@router.get("/user-mappings")
+def list_user_mappings(network: str = Query(default=""), q: str = Query(default=""),
+                       page: int = Query(default=1), page_size: int = Query(default=50),
+                       user: dict[str, Any] = Depends(get_current_user)):
+    return ip_user.list_mappings(network=network, q=q, page=page, page_size=page_size)
+
+
+@router.post("/user-mappings")
+def save_user_mapping(payload: dict[str, Any] = Body(...), user: dict[str, Any] = Depends(get_current_user)):
+    try:
+        res = ip_user.save_mapping(payload, operator=_operator(user))
+        audit.log("保存 IP-使用者对应", res.get("ip_address", ""),
+                  f"使用人 {res.get('owner', '')}，单位 {res.get('org', '')}", user)
+        return res
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+
+
+@router.put("/user-mappings/{mapping_id}")
+def update_user_mapping(mapping_id: int, payload: dict[str, Any] = Body(...),
+                        user: dict[str, Any] = Depends(get_current_user)):
+    try:
+        res = ip_user.save_mapping(payload, operator=_operator(user), mapping_id=mapping_id)
+        audit.log("修改 IP-使用者对应", res.get("ip_address", f"#{mapping_id}"),
+                  f"使用人 {res.get('owner', '')}，单位 {res.get('org', '')}", user)
+        return res
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+
+
+@router.delete("/user-mappings/{mapping_id}")
+def delete_user_mapping(mapping_id: int, user: dict[str, Any] = Depends(get_current_user)):
+    try:
+        ip_user.delete_mapping(mapping_id)
+    except ValueError as exc:
+        raise HTTPException(404, str(exc)) from exc
+    audit.log("删除 IP-使用者对应", f"#{mapping_id}", "", user)
+    return {"ok": True}
+
+
+@router.post("/user-mappings/import")
+def import_user_mappings(payload: dict[str, Any] = Body(...), user: dict[str, Any] = Depends(get_current_user)):
+    try:
+        res = ip_user.import_csv(
+            str(payload.get("csv") or ""),
+            default_network=str(payload.get("network") or "").strip(),
+            operator=_operator(user),
+        )
+        audit.log("导入 IP-使用者对应关系", f"共 {res.get('total', 0)} 行",
+                  f"新增 {res.get('created', 0)}，更新 {res.get('updated', 0)}，失败 {res.get('failed', 0)}", user)
+        return res
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+
+
+@router.get("/user-mappings/export")
+def export_user_mappings(network: str = Query(default=""), q: str = Query(default="")):
+    text = ip_user.export_csv(network=network, q=q)
+    from datetime import date
+    filename = f"netpivot-ip-users-{date.today().isoformat()}.csv"
+    return Response(content=text.encode("utf-8"), media_type="text/csv; charset=utf-8",
+                    headers={"Content-Disposition": f'attachment; filename="{filename}"'})
