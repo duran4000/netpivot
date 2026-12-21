@@ -81,6 +81,19 @@ def conflicts(network: str = Query(default=""), user: dict[str, Any] = Depends(g
     return {"items": items, "total": len(items)}
 
 
+@router.post("/conflicts/resolve")
+def resolve_conflict(payload: dict[str, Any] = Body(...), user: dict[str, Any] = Depends(get_current_user)):
+    """按用户选择处理冲突：采纳快照/登记 MAC、保留/解除重复 MAC 绑定等。"""
+    try:
+        res = ipam.resolve_conflict(int(payload.get("ip_id") or 0), str(payload.get("action") or ""),
+                                    operator=_operator(user))
+        audit.log("处理 IP 冲突", res.get("ip_address", f"#{payload.get('ip_id')}"),
+                  f"{payload.get('action')}：{res.get('message', '')}", user)
+        return res
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+
+
 # ================= IP 台账 =================
 @router.get("/grid")
 def ip_grid(network: str = Query(default=""), subnet_id: int | None = Query(default=None),

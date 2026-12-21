@@ -213,6 +213,7 @@ CREATE TABLE IF NOT EXISTS ip_addresses (
     assigned_at TEXT DEFAULT '',
     released_at TEXT DEFAULT '',
     updated_by TEXT DEFAULT '',
+    conflict_ack TEXT DEFAULT '',
     created_at TEXT DEFAULT (datetime('now', 'localtime')),
     updated_at TEXT DEFAULT (datetime('now', 'localtime')),
     UNIQUE (network_name, ip_address)
@@ -753,6 +754,7 @@ def init_db() -> None:
             ("users", "must_change_password", "ALTER TABLE users ADD COLUMN must_change_password INTEGER DEFAULT 0"),
             ("users", "totp_secret", "ALTER TABLE users ADD COLUMN totp_secret TEXT DEFAULT ''"),
             ("users", "totp_enabled", "ALTER TABLE users ADD COLUMN totp_enabled INTEGER DEFAULT 0"),
+            ("ip_addresses", "conflict_ack", "ALTER TABLE ip_addresses ADD COLUMN conflict_ack TEXT DEFAULT ''"),
             ("manual_links", "link_type", "ALTER TABLE manual_links ADD COLUMN link_type TEXT DEFAULT 'transit'"),
             ("interface_table", "in_util", "ALTER TABLE interface_table ADD COLUMN in_util REAL DEFAULT 0"),
             ("interface_table", "out_util", "ALTER TABLE interface_table ADD COLUMN out_util REAL DEFAULT 0"),

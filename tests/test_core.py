@@ -1078,6 +1078,31 @@ class IpamTests(unittest.TestCase):
                 self.assertEqual(gtiles["10.88.0.3"], "allocated")
                 self.assertEqual(gtiles["10.88.0.2"], "observed")
                 self.assertEqual(gtiles["10.88.0.1"], "gateway")
+                # 冲突处理：保留登记 MAC（忽略本次快照观测差异，冲突消失）
+                row5 = c.get(f"/api/ipam/ips?subnet_id={sid}&q=10.88.0.5", headers=ah).json()["items"][0]
+                r = c.post("/api/ipam/conflicts/resolve", json={"ip_id": row5["id"], "action": "keep_ledger_mac"}, headers=ah)
+                self.assertEqual(r.status_code, 200, r.text)
+                conflicts = c.get(f"/api/ipam/conflicts?network={net}", headers=ah).json()["items"]
+                self.assertFalse(any(x["type"] == "mac_mismatch" and x["ip_address"] == "10.88.0.5" for x in conflicts))
+                self.assertEqual(db.query_one("SELECT mac_address FROM ip_addresses WHERE id = ?", (row5["id"],))["mac_address"], "00e0fc000005")
+                # 冲突处理：采纳快照观测 MAC（覆盖登记 MAC）
+                r = c.post("/api/ipam/conflicts/resolve", json={"ip_id": row5["id"], "action": "adopt_snapshot_mac"}, headers=ah)
+                self.assertEqual(r.status_code, 200, r.text)
+                self.assertEqual(db.query_one("SELECT mac_address FROM ip_addresses WHERE id = ?", (row5["id"],))["mac_address"], "00e0fc999999")
+                conflicts = c.get(f"/api/ipam/conflicts?network={net}", headers=ah).json()["items"]
+                self.assertFalse(any(x["type"] == "mac_mismatch" and x["ip_address"] == "10.88.0.5" for x in conflicts))
+                # 冲突处理：同一 MAC 绑定多个 IP 时选择保留哪个 IP 的绑定
+                self.assertEqual(c.post("/api/ipam/ips/allocate", json={"network_name": net, "ip_address": "10.88.0.6", "owner": "重复MAC"}, headers=ah).status_code, 200)
+                db.execute("UPDATE ip_addresses SET mac_address = '00e0fc999999' WHERE network_name = ? AND ip_address = '10.88.0.6'", (net,))
+                conflicts = c.get(f"/api/ipam/conflicts?network={net}", headers=ah).json()["items"]
+                self.assertTrue(any(x["type"] == "duplicate_mac" and x["ip_address"] == "10.88.0.6" for x in conflicts))
+                row6 = c.get(f"/api/ipam/ips?subnet_id={sid}&q=10.88.0.6", headers=ah).json()["items"][0]
+                r = c.post("/api/ipam/conflicts/resolve", json={"ip_id": row6["id"], "action": "keep_only_this_mac"}, headers=ah)
+                self.assertEqual(r.status_code, 200, r.text)
+                conflicts = c.get(f"/api/ipam/conflicts?network={net}", headers=ah).json()["items"]
+                self.assertFalse(any(x["type"] == "duplicate_mac" for x in conflicts))
+                self.assertEqual(db.query_one("SELECT mac_address FROM ip_addresses WHERE id = ?", (row5["id"],))["mac_address"], "")
+                self.assertEqual(db.query_one("SELECT mac_address FROM ip_addresses WHERE id = ?", (row6["id"],))["mac_address"], "00e0fc999999")
                 # 导出 CSV
                 exp = c.get(f"/api/ipam/export?network={net}", headers=ah)
                 self.assertEqual(exp.status_code, 200)

@@ -201,6 +201,10 @@
           </el-radio-group>
           <span class="muted">对账基于已解析快照中的 ARP / 设备资产 / LLDP 数据；在「系统设置」或「快照管理」重新解析后会自动更新</span>
         </div>
+        <div class="muted" style="margin-bottom: 10px">
+          MAC 与快照不一致时，可选择「采纳快照 MAC」覆盖登记值，或「保留登记 MAC」忽略本次观测差异（快照观测值变化后会重新提示）；
+          同一 MAC 绑定多个 IP 时，可「保留此 IP 绑定」并解除其他 IP 的绑定，或「解除此 IP 绑定」。
+        </div>
         <el-table v-if="filteredConflicts.length" :data="pagedConflicts" size="small" v-loading="conflictLoading">
           <el-table-column label="级别" width="76">
             <template #default="{ row }">
@@ -212,12 +216,26 @@
           <el-table-column label="IP 地址" width="136">
             <template #default="{ row }"><span class="mono">{{ row.ip_address }}</span></template>
           </el-table-column>
-          <el-table-column prop="message" label="说明" min-width="280" show-overflow-tooltip />
-          <el-table-column label="操作" width="150" fixed="right">
+          <el-table-column prop="message" label="说明" min-width="260" show-overflow-tooltip />
+          <el-table-column label="操作" width="260" fixed="right">
             <template #default="{ row }">
               <el-button v-if="row.row_id" link size="small" @click="openDetail(row.row_id)">详情</el-button>
-              <el-button v-if="isAdmin && (row.type === 'unregistered' || row.type === 'observed_on_free')" link size="small" type="primary"
-                         @click="openAllocateByConflict(row)">登记归属</el-button>
+              <template v-if="isAdmin">
+                <template v-if="row.type === 'mac_mismatch'">
+                  <el-button link size="small" type="primary"
+                             @click="resolveConflict(row, 'adopt_snapshot_mac', `确定采纳快照观测 MAC ${fmtMac(row.observed_mac)}，覆盖登记 MAC ${fmtMac(row.mac_address)} 吗？`)">采纳快照 MAC</el-button>
+                  <el-button link size="small"
+                             @click="resolveConflict(row, 'keep_ledger_mac', `确定保留登记 MAC ${fmtMac(row.mac_address)}，忽略本次快照观测 ${fmtMac(row.observed_mac)} 吗？后续观测值变化时会重新提示。`)">保留登记 MAC</el-button>
+                </template>
+                <template v-else-if="row.type === 'duplicate_mac'">
+                  <el-button link size="small" type="primary"
+                             @click="resolveConflict(row, 'keep_only_this_mac', `确定只保留 ${row.ip_address} 与该 MAC（${fmtMac(row.mac_address)}）的绑定，并解除其他 IP 的 MAC 绑定吗？`)">保留此 IP 绑定</el-button>
+                  <el-button link size="small"
+                             @click="resolveConflict(row, 'unbind_this_mac', `确定解除 ${row.ip_address} 的 MAC 绑定（${fmtMac(row.mac_address)}）吗？`)">解除此 IP 绑定</el-button>
+                </template>
+                <el-button v-else-if="row.type === 'unregistered' || row.type === 'observed_on_free'" link size="small" type="primary"
+                           @click="openAllocateByConflict(row)">登记归属</el-button>
+              </template>
             </template>
           </el-table-column>
         </el-table>
@@ -897,6 +915,27 @@ async function loadConflicts() {
     ElMessage.error(e.message)
   } finally {
     conflictLoading.value = false
+  }
+}
+function fmtMac(mac) {
+  const s = String(mac || '').replace(/[^0-9a-f]/gi, '').toLowerCase()
+  if (s.length !== 12) return mac || '-'
+  return `${s.slice(0, 4)}-${s.slice(4, 8)}-${s.slice(8, 12)}`
+}
+async function resolveConflict(row, action, confirmText) {
+  if (confirmText) {
+    try {
+      await ElMessageBox.confirm(confirmText, '冲突处理', { type: 'warning' })
+    } catch {
+      return
+    }
+  }
+  try {
+    const res = await post('/api/ipam/conflicts/resolve', { ip_id: row.row_id, action })
+    ElMessage.success(res.message || '已处理')
+    await reloadAll()
+  } catch (e) {
+    ElMessage.error(e.message)
   }
 }
 async function reloadAll() {

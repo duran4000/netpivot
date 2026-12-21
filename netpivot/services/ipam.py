@@ -5,6 +5,7 @@ import csv
 import datetime
 import io
 import ipaddress
+import json
 import re
 from typing import Any
 
@@ -566,7 +567,10 @@ def compute_conflicts(network: str | None = None) -> list[dict[str, Any]]:
             if info and info["gateway"] == ip and status == STATUS_ALLOCATED:
                 add("gateway_in_use", r, "网关地址被登记为已分配", subnet_id)
             if r.get("mac_address") and r.get("observed_mac") and r["mac_address"] != r["observed_mac"]:
-                add("mac_mismatch", r, f"登记 MAC {format_mac(r['mac_address'])} 与快照观测 {format_mac(r['observed_mac'])} 不一致", subnet_id)
+                ack = _parse_ack(r.get("conflict_ack"))
+                sig = f"{normalize_mac(r['mac_address'])}|{normalize_mac(r['observed_mac'])}"
+                if ack.get("mac_mismatch") != sig:
+                    add("mac_mismatch", r, f"登记 MAC {format_mac(r['mac_address'])} 与快照观测 {format_mac(r['observed_mac'])} 不一致", subnet_id)
             if r.get("mac_address"):
                 mac_groups.setdefault((r["network_name"], r["mac_address"]), []).append(r)
             has_subnets = any(i["row"]["network_name"] == r["network_name"] for i in infos)
@@ -583,6 +587,93 @@ def compute_conflicts(network: str | None = None) -> list[dict[str, Any]]:
             for r in group:
                 add("duplicate_mac", r, f"MAC {format_mac(mac)} 绑定了多个 IP：{', '.join(ips)}", r.get("subnet_id"))
     return conflicts
+
+
+def _parse_ack(raw: Any) -> dict[str, str]:
+    if not raw:
+        return {}
+    try:
+        data = json.loads(raw)
+        return data if isinstance(data, dict) else {}
+    except (TypeError, ValueError):
+        return {}
+
+
+def resolve_conflict(ip_id: int, action: str, operator: str = "") -> dict[str, Any]:
+    """处理台账冲突：可按用户选择采纳快照观测值或保留登记值、保留/解除重复 MAC 绑定。"""
+    row = _get_row(ip_id)
+    network, ip = row["network_name"], row["ip_address"]
+    reg_mac = normalize_mac(row.get("mac_address") or "")
+    obs_mac = normalize_mac(row.get("observed_mac") or "")
+    now = _now()
+
+    if action == "adopt_snapshot_mac":
+        if not obs_mac:
+            raise ValueError("该 IP 当前没有快照观测 MAC，无法采纳")
+        if obs_mac == reg_mac:
+            raise ValueError("登记 MAC 与快照观测 MAC 已一致")
+        _check_mac_conflict(network, obs_mac, exclude_ip=ip)
+        with db.session() as conn:
+            conn.execute("UPDATE ip_addresses SET mac_address=?, conflict_ack='', updated_by=?, updated_at=? WHERE id=?",
+                         (obs_mac, operator, now, ip_id))
+            _log(conn, ip_id, network, ip, "bind",
+                 f"冲突处理：采纳快照观测 MAC {format_mac(obs_mac)}（原登记 {format_mac(reg_mac) or '-'}）", operator)
+            sync_mapping_from_ledger(
+                conn, network, ip, mac_address=obs_mac, owner=row.get("owner") or "", org=row.get("org") or "",
+                phone=row.get("phone") or "", note=row.get("note") or "", operator=operator, now=now,
+            )
+        return {"ok": True, "ip_address": ip, "message": f"已采纳快照观测 MAC {format_mac(obs_mac)}"}
+
+    if action == "keep_ledger_mac":
+        if not reg_mac or not obs_mac:
+            raise ValueError("缺少登记 MAC 或快照观测 MAC，无需处理")
+        ack = _parse_ack(row.get("conflict_ack"))
+        ack["mac_mismatch"] = f"{reg_mac}|{obs_mac}"
+        with db.session() as conn:
+            conn.execute("UPDATE ip_addresses SET conflict_ack=?, updated_by=?, updated_at=? WHERE id=?",
+                         (json.dumps(ack, ensure_ascii=False), operator, now, ip_id))
+            _log(conn, ip_id, network, ip, "ack",
+                 f"冲突处理：保留登记 MAC {format_mac(reg_mac)}，忽略快照观测 {format_mac(obs_mac)}（观测值变化后会重新提示）",
+                 operator)
+        return {"ok": True, "ip_address": ip, "message": f"已保留登记 MAC {format_mac(reg_mac)}，忽略本次快照观测差异"}
+
+    if action == "keep_only_this_mac":
+        if not reg_mac:
+            raise ValueError("该 IP 未登记 MAC")
+        others = db.query("SELECT * FROM ip_addresses WHERE network_name = ? AND mac_address = ? AND id <> ?",
+                          (network, reg_mac, ip_id))
+        with db.session() as conn:
+            for o in others:
+                conn.execute("UPDATE ip_addresses SET mac_address='', conflict_ack='', updated_by=?, updated_at=? WHERE id=?",
+                             (operator, now, o["id"]))
+                _log(conn, o["id"], network, o["ip_address"], "unbind",
+                     f"冲突处理：MAC {format_mac(reg_mac)} 保留给 {ip}，本 IP 解除绑定", operator)
+                sync_mapping_from_ledger(
+                    conn, network, o["ip_address"], mac_address="",
+                    owner=o.get("owner") or "", org=o.get("org") or "", phone=o.get("phone") or "",
+                    note=o.get("note") or "", operator=operator, now=now,
+                )
+            if others:
+                _log(conn, ip_id, network, ip, "update",
+                     f"冲突处理：保留本 IP 与 MAC {format_mac(reg_mac)} 的绑定，解除其他 {len(others)} 个 IP 的绑定", operator)
+        return {"ok": True, "ip_address": ip,
+                "message": f"已保留 {ip} 的 MAC 绑定" + (f"，解除其他 {len(others)} 个 IP 的绑定" if others else "")}
+
+    if action == "unbind_this_mac":
+        if not reg_mac:
+            raise ValueError("该 IP 未登记 MAC")
+        with db.session() as conn:
+            conn.execute("UPDATE ip_addresses SET mac_address='', conflict_ack='', updated_by=?, updated_at=? WHERE id=?",
+                         (operator, now, ip_id))
+            _log(conn, ip_id, network, ip, "unbind",
+                 f"冲突处理：解除本 IP 的 MAC 绑定（原 MAC {format_mac(reg_mac)}）", operator)
+            sync_mapping_from_ledger(
+                conn, network, ip, mac_address="", owner=row.get("owner") or "", org=row.get("org") or "",
+                phone=row.get("phone") or "", note=row.get("note") or "", operator=operator, now=now,
+            )
+        return {"ok": True, "ip_address": ip, "message": f"已解除 {ip} 的 MAC 绑定"}
+
+    raise ValueError("不支持的冲突处理动作")
 
 
 def summary() -> dict[str, Any]:
@@ -948,7 +1039,7 @@ def _bind_row(row: dict[str, Any], mac_address: str, operator: str, detail: str 
     _check_mac_conflict(row["network_name"], mac, exclude_ip=row["ip_address"])
     now = _now()
     with db.session() as conn:
-        conn.execute("UPDATE ip_addresses SET mac_address=?, updated_by=?, updated_at=? WHERE id=?",
+        conn.execute("UPDATE ip_addresses SET mac_address=?, conflict_ack='', updated_by=?, updated_at=? WHERE id=?",
                      (mac, operator, now, row["id"]))
         _log(conn, row["id"], row["network_name"], row["ip_address"], "bind",
              detail or f"绑定 MAC {format_mac(mac)}", operator)
@@ -972,7 +1063,7 @@ def unbind_mac(ip_id: int, operator: str = "") -> dict[str, Any]:
     old_mac = row["mac_address"]
     now = _now()
     with db.session() as conn:
-        conn.execute("UPDATE ip_addresses SET mac_address='', updated_by=?, updated_at=? WHERE id=?",
+        conn.execute("UPDATE ip_addresses SET mac_address='', conflict_ack='', updated_by=?, updated_at=? WHERE id=?",
                      (operator, now, ip_id))
         _log(conn, ip_id, row["network_name"], row["ip_address"], "unbind",
              f"解绑 MAC {format_mac(old_mac)}", operator)
@@ -1010,6 +1101,7 @@ def update_ip(ip_id: int, payload: dict[str, Any], operator: str = "") -> dict[s
             _check_mac_conflict(row["network_name"], mac, exclude_ip=row["ip_address"])
         if mac != (row.get("mac_address") or ""):
             updates["mac_address"] = mac
+            updates["conflict_ack"] = ""
             changes.append(f"MAC：{format_mac(row['mac_address']) if row.get('mac_address') else '-'} → {format_mac(mac) if mac else '-'}")
     if not updates:
         info, _ = _find_covering(row["network_name"], row["ip_address"])
