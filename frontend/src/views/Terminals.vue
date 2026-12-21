@@ -42,19 +42,19 @@
             <span>{{ row.hostname || '-' }}</span>
           </template>
         </el-table-column>
-        <el-table-column label="责任人" min-width="110" show-overflow-tooltip>
+        <el-table-column label="责任人" width="84" show-overflow-tooltip>
           <template #default="{ row }">
             <span v-if="row.owner">{{ row.owner }}</span>
             <span v-else class="muted">-</span>
           </template>
         </el-table-column>
-        <el-table-column label="厂商" min-width="130" show-overflow-tooltip>
+        <el-table-column label="厂商" width="96" show-overflow-tooltip>
           <template #default="{ row }">
             <span v-if="row.vendor">{{ row.vendor }}</span>
             <span v-else class="muted">-</span>
           </template>
         </el-table-column>
-        <el-table-column label="类型" min-width="120" show-overflow-tooltip>
+        <el-table-column label="类型" width="100" show-overflow-tooltip>
           <template #default="{ row }">
             <span>{{ row.kind || '-' }}</span>
           </template>
