@@ -262,6 +262,12 @@ def batch_user_mappings(payload: dict[str, Any] = Body(...), user: dict[str, Any
             continue
         if val not in ids:
             ids.append(val)
+    if not ids and payload.get("all_filtered"):
+        # 全选全部匹配：按当前网络与关键字筛选结果解析全部 id
+        ids = ip_user.mapping_ids(
+            str(payload.get("network") or "").strip(),
+            str(payload.get("q") or "").strip(),
+        )
     if not ids:
         raise HTTPException(400, "请选择至少一条对应关系记录")
     try:

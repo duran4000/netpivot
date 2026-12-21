@@ -148,6 +148,18 @@ def list_mappings(network: str = "", q: str = "", page: int = 1, page_size: int 
     return {"items": items, "total": total, "page": page, "page_size": page_size}
 
 
+def mapping_ids(network: str = "", q: str = "") -> list[int]:
+    """返回当前筛选条件下的全部对应关系 id（用于“全选全部匹配”批量操作）。"""
+    rows = db.query("SELECT * FROM ip_user_mappings")
+    net = (network or "").strip()
+    if net:
+        rows = [r for r in rows if (r.get("network_name") or "") in (net, "")]
+    keyword = (q or "").strip().lower()
+    if keyword:
+        rows = [r for r in rows if _match_keyword(r, keyword)]
+    return [int(r["id"]) for r in rows if r.get("id") is not None]
+
+
 def save_mapping(payload: dict[str, Any], operator: str = "", mapping_id: int | None = None) -> dict[str, Any]:
     network = _clean(payload.get("network_name"))[:100]
     ip = _validate_ip(payload.get("ip_address") or "")

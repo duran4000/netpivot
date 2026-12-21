@@ -3536,6 +3536,58 @@ class UserMappingAndAliasTests(unittest.TestCase):
                         conn.execute("DELETE FROM network_devices WHERE network_id = ?", (net_id,))
                         conn.execute("DELETE FROM networks WHERE id = ?", (net_id,))
 
+    def test_batch_operations_support_all_filtered_selection(self):
+        """批量修改/删除支持 all_filtered（全选当前筛选条件下的全部匹配记录，不受分页限制）。"""
+        import uuid
+        from fastapi.testclient import TestClient
+        from netpivot import db
+        from netpivot.app import app
+
+        s = uuid.uuid4().hex[:6]
+        net = f"UTBATCH_{s}"
+        o = uuid.uuid4().int % 200 + 10
+        net_id = None
+        with TestClient(app) as c:
+            ah = OpsFeatureTests._admin(c)
+            try:
+                net_id = c.post("/api/networks", json={"name": net}, headers=ah).json()["id"]
+                csv_text = (
+                    "IP地址\t使用人\t所属部门\n"
+                    f"10.90.{o}.2\t甲\t信息部\n"
+                    f"10.90.{o}.3\t乙\t财务部\n"
+                    f"10.90.{o}.4\t丙\t信息部\n"
+                )
+                r = c.post("/api/ipam/user-mappings/import", json={"csv": csv_text, "network": net}, headers=ah)
+                self.assertEqual(r.status_code, 200, r.text)
+                self.assertEqual(r.json()["created"], 3)
+                # 全选全部匹配 + 关键字筛选：只更新匹配的记录
+                r = c.post("/api/ipam/user-mappings/batch", json={
+                    "action": "update", "all_filtered": True, "network": net, "q": "信息部",
+                    "fields": {"org": "新单位X"},
+                }, headers=ah)
+                self.assertEqual(r.status_code, 200, r.text)
+                self.assertEqual(r.json()["affected"], 2)
+                items = c.get("/api/ipam/user-mappings", params={"network": net, "page_size": 100}, headers=ah).json()["items"]
+                by_ip = {x["ip_address"]: x for x in items}
+                self.assertEqual(by_ip[f"10.90.{o}.2"]["org"], "新单位X")
+                self.assertEqual(by_ip[f"10.90.{o}.4"]["org"], "新单位X")
+                self.assertEqual(by_ip[f"10.90.{o}.3"]["org"], "财务部")
+                # 全选全部匹配 + 删除
+                r = c.post("/api/ipam/user-mappings/batch", json={
+                    "action": "delete", "all_filtered": True, "network": net, "q": "新单位X",
+                }, headers=ah)
+                self.assertEqual(r.status_code, 200, r.text)
+                self.assertEqual(r.json()["affected"], 2)
+                left = c.get("/api/ipam/user-mappings", params={"network": net}, headers=ah).json()
+                self.assertEqual(left["total"], 1)
+                self.assertEqual(left["items"][0]["ip_address"], f"10.90.{o}.3")
+            finally:
+                with db.session() as conn:
+                    conn.execute("DELETE FROM ip_user_mappings WHERE network_name = ?", (net,))
+                    if net_id:
+                        conn.execute("DELETE FROM network_devices WHERE network_id = ?", (net_id,))
+                        conn.execute("DELETE FROM networks WHERE id = ?", (net_id,))
+
     def test_ip_user_mapping_import_terminal_locate_and_device_alias(self):
         import uuid
         from fastapi.testclient import TestClient

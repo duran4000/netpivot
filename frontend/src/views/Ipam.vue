@@ -233,10 +233,13 @@
           </el-input>
           <el-button @click="loadMappings(1)">查询</el-button>
           <div class="flex1"></div>
-          <el-button v-if="isAdmin" size="small" plain :disabled="!mappingSelected.length" @click="openBatchMappingOrg">
-            批量修改所属单位 ({{ mappingSelected.length }})
+          <el-button v-if="isAdmin" size="small" plain :disabled="!mappingTotal" @click="selectAllMatchingMappings">
+            全选全部匹配 ({{ mappingTotal }})
           </el-button>
-          <el-button v-if="isAdmin" size="small" type="danger" plain :disabled="!mappingSelected.length" @click="batchRemoveMappings">
+          <el-button v-if="isAdmin" size="small" plain :disabled="!mappingSelectedCount" @click="openBatchMappingOrg">
+            批量修改所属单位 ({{ mappingSelectedCount }})
+          </el-button>
+          <el-button v-if="isAdmin" size="small" type="danger" plain :disabled="!mappingSelectedCount" @click="batchRemoveMappings">
             批量删除
           </el-button>
           <el-button v-if="isAdmin" plain @click="syncMappingsFromLedger">从 IP 台账同步</el-button>
@@ -248,8 +251,12 @@
           导入 IP 与使用者的对应关系（IP、MAC、使用人姓名、使用人单位）后，在「终端追踪」中可直接按 IP、MAC、使用人姓名或单位定位终端接入位置并显示使用人信息。
           由「IP 台账导入 / 分配」产生的使用人信息会自动同步到本表；在此编辑、批量修改所属单位或删除，也会同步更新 IP 台账中的使用人信息（删除不会释放 IP）。
         </div>
+        <div v-if="allMatchingSelected" class="muted" style="margin-bottom: 8px; color: #2563eb">
+          已全选当前筛选条件下的全部 {{ mappingTotal }} 条匹配记录（不受分页限制）
+          <el-button link type="primary" size="small" @click="clearAllMatchingSelection">取消全选</el-button>
+        </div>
         <el-table v-if="mappings.length" :data="mappings" size="small" v-loading="mappingLoading"
-                  @selection-change="(rows) => (mappingSelected = rows)">
+                  @selection-change="onMappingSelectionChange">
           <el-table-column type="selection" width="42" />
           <el-table-column label="网络" width="110">
             <template #default="{ row }">{{ row.network_name || '全部网络' }}</template>
@@ -496,7 +503,7 @@
     <!-- 批量修改对应关系所属单位 -->
     <el-dialog v-model="mappingBatchDialog.visible" title="批量修改所属单位" width="460px">
       <div class="muted" style="margin-bottom: 10px">
-        已选择 {{ mappingSelected.length }} 条对应关系，将统一修改其「所属单位 / 部门」，并同步更新 IP 台账中的单位信息。
+        已选择 {{ mappingSelectedCount }} 条对应关系，将统一修改其「所属单位 / 部门」，并同步更新 IP 台账中的单位信息。
       </div>
       <el-form label-width="90px">
         <el-form-item label="所属单位">
@@ -625,6 +632,8 @@ const mappingFilter = reactive({ network: '', q: '' })
 const mappingImportDialog = reactive({ visible: false, saving: false, network: '', csv: '', result: null })
 const mappingDialog = reactive({ visible: false, saving: false, form: {} })
 const mappingSelected = ref([])
+const allMatchingSelected = ref(false)
+const mappingSelectedCount = computed(() => (allMatchingSelected.value ? mappingTotal.value : mappingSelected.value.length))
 const mappingBatchDialog = reactive({ visible: false, saving: false, org: '' })
 
 function importSummaryText(r) {
@@ -1088,6 +1097,7 @@ async function loadMappings(page) {
     mappings.value = res.items || []
     mappingTotal.value = res.total || 0
     mappingSelected.value = []
+    allMatchingSelected.value = false
   } catch (e) {
     ElMessage.error(e.message)
   } finally {
@@ -1195,9 +1205,36 @@ async function syncMappingsFromLedger() {
     ElMessage.error(e.message)
   }
 }
+function onMappingSelectionChange(rows) {
+  mappingSelected.value = rows
+  if (rows.length) allMatchingSelected.value = false
+}
+function selectAllMatchingMappings() {
+  if (!mappingTotal.value) {
+    ElMessage.warning('当前筛选条件下没有可选择的对应关系')
+    return
+  }
+  mappingSelected.value = []
+  allMatchingSelected.value = true
+  ElMessage.success(`已全选当前筛选条件下的全部 ${mappingTotal.value} 条匹配记录`)
+}
+function clearAllMatchingSelection() {
+  allMatchingSelected.value = false
+  mappingSelected.value = []
+}
+function batchSelectionPayload() {
+  if (allMatchingSelected.value) {
+    return {
+      all_filtered: true,
+      network: mappingFilter.network || '',
+      q: mappingFilter.q.trim() || '',
+    }
+  }
+  return { ids: mappingSelected.value.map((m) => m.id) }
+}
 function openBatchMappingOrg() {
-  if (!mappingSelected.value.length) {
-    ElMessage.warning('请先勾选需要修改的对应关系')
+  if (!mappingSelectedCount.value) {
+    ElMessage.warning('请先勾选需要修改的对应关系，或点击「全选全部匹配」')
     return
   }
   mappingBatchDialog.org = ''
@@ -1212,7 +1249,7 @@ async function submitBatchMappingOrg() {
   try {
     const res = await post('/api/ipam/user-mappings/batch', {
       action: 'update',
-      ids: mappingSelected.value.map((m) => m.id),
+      ...batchSelectionPayload(),
       fields: { org: mappingBatchDialog.org.trim() },
     })
     ElMessage.success(`已修改 ${res.affected ?? 0} 条对应关系的所属单位`)
@@ -1225,18 +1262,18 @@ async function submitBatchMappingOrg() {
   }
 }
 async function batchRemoveMappings() {
-  if (!mappingSelected.value.length) {
-    ElMessage.warning('请先勾选需要删除的对应关系')
+  if (!mappingSelectedCount.value) {
+    ElMessage.warning('请先勾选需要删除的对应关系，或点击「全选全部匹配」')
     return
   }
   try {
     await ElMessageBox.confirm(
-      `确定删除选中的 ${mappingSelected.value.length} 条对应关系吗？删除后将同时清空 IP 台账中对应 IP 的使用人/单位/电话信息（不会释放 IP）。`,
+      `确定删除选中的 ${mappingSelectedCount.value} 条对应关系吗？删除后将同时清空 IP 台账中对应 IP 的使用人/单位/电话信息（不会释放 IP）。`,
       '批量删除确认', { type: 'warning' },
     )
     const res = await post('/api/ipam/user-mappings/batch', {
       action: 'delete',
-      ids: mappingSelected.value.map((m) => m.id),
+      ...batchSelectionPayload(),
     })
     ElMessage.success(`已删除 ${res.affected ?? 0} 条对应关系`)
     await reloadAll()
