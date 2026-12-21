@@ -204,7 +204,7 @@ import CommandPalette from './components/CommandPalette.vue'
 const ROLE_NAMES = { admin: '管理员', maintainer: '维护人员', requester: '网络申请人员' }
 // 导航顺序 & 分组：按业务流程从“看”到“做”再到“管”
 const MENU_ORDER = [
-  '/dashboard', '/topology', '/topology-ports', '/topology-tools', '/ports', '/terminal', '/terminals', '/diagnose', '/ipam', '/analysis', '/observability', '/alerts', '/changes', '/inventory',
+  '/dashboard', '/topology', '/ports', '/terminal', '/terminals', '/diagnose', '/ipam', '/analysis', '/observability', '/alerts', '/changes', '/inventory',
   '/config', '/snapshots', '/collect', '/devices', '/exec',
   '/requests', '/tickets', '/users', '/onboarding', '/audit', '/system', '/settings',
 ]

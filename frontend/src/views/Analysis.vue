@@ -3,7 +3,7 @@
     <div class="page-header">
       <div>
         <h2 class="page-title">网络分析</h2>
-        <div class="page-subtitle">基于快照数据执行路径追踪、VLAN 分布、STP 阻塞检测与拓扑体检</div>
+        <div class="page-subtitle">基于快照数据执行路径追踪、VLAN 分布与二层图层、STP 阻塞检测、拓扑体检与故障影响评估</div>
       </div>
       <div class="toolbar-row">
         <el-select v-model="network" placeholder="选择网络" filterable style="width: 200px" @change="onNetworkChange">
@@ -101,14 +101,14 @@
 
       <el-tab-pane label="VLAN 分布" name="vlan">
         <div class="analysis-body">
-          <div class="left-panel">
+          <div class="left-panel wider">
             <div class="form-block">
               <div class="field-label">VLAN ID</div>
               <div class="toolbar-row">
                 <el-input-number v-model="vlanInput.id" :min="1" :max="4094" style="width: 160px" />
                 <el-button type="primary" :loading="vlan.loading" @click="doVlan">生成分布</el-button>
               </div>
-              <div class="hint">解析接口配置中的 access / trunk / hybrid VLAN（含范围），匹配设备与接口。</div>
+              <div class="hint">解析接口配置中的 access / trunk / hybrid VLAN（含范围），匹配设备与接口；同时汇总该 VLAN 的二层图层覆盖（承载端口、相关链路与接入 MAC 数）。</div>
             </div>
             <div v-if="vlan.result" class="result-block">
               <div class="result-title">VLAN {{ vlan.result.vlan }}：{{ vlan.result.devices.length }} 台设备，{{ vlan.result.links.length }} 个接口</div>
@@ -119,10 +119,65 @@
                 <el-table-column prop="vlan" label="VLAN 配置" min-width="110" show-overflow-tooltip />
               </el-table>
               <el-empty v-else :description="`未找到使用 VLAN ${vlan.result.vlan} 的接口`" :image-size="56" />
+              <template v-if="vlan.layer">
+                <div class="result-title" style="margin-top: 12px">二层图层覆盖（VLAN {{ vlan.layer.vlan }}）</div>
+                <div class="audit-summary vlan-stats">
+                  <div class="audit-stat">
+                    <div class="audit-num">{{ vlan.layer.device_count }}</div>
+                    <div class="audit-name">覆盖设备</div>
+                  </div>
+                  <div class="audit-stat">
+                    <div class="audit-num">{{ vlan.layer.port_count }}</div>
+                    <div class="audit-name">承载端口</div>
+                  </div>
+                  <div class="audit-stat">
+                    <div class="audit-num">{{ vlan.layer.edge_count }}</div>
+                    <div class="audit-name">相关链路</div>
+                  </div>
+                  <div class="audit-stat">
+                    <div class="audit-num">{{ vlan.layer.terminal_count }}</div>
+                    <div class="audit-name">接入 MAC</div>
+                  </div>
+                </div>
+                <el-table v-if="vlan.layer.devices.length" :data="vlan.layer.devices" size="small" max-height="220" style="margin-bottom: 10px">
+                  <el-table-column label="设备" min-width="150" show-overflow-tooltip>
+                    <template #default="{ row }">
+                      <div>{{ row.hostname }}</div>
+                      <div class="mono muted" style="font-size: 11px">{{ row.ip }}</div>
+                    </template>
+                  </el-table-column>
+                  <el-table-column label="承载端口" min-width="250">
+                    <template #default="{ row }">
+                      <div v-for="p in row.ports" :key="p.name" class="port-line">
+                        <span class="mono">{{ p.name }}</span>
+                        <el-tag size="small" effect="plain" :type="p.status === 'up' ? 'success' : 'info'">{{ p.status || '-' }}</el-tag>
+                        <span class="muted">{{ p.mode || '-' }} · VLAN {{ p.vlan || '-' }}<template v-if="p.mac_count"> · MAC {{ p.mac_count }}</template></span>
+                      </div>
+                    </template>
+                  </el-table-column>
+                </el-table>
+                <span v-else class="muted">该 VLAN 暂无承载端口</span>
+                <div class="result-title" style="margin-top: 10px">相关链路（{{ vlan.layer.edge_count }}）</div>
+                <el-table v-if="vlan.layer.edges.length" :data="vlan.layer.edges" size="small" max-height="200">
+                  <el-table-column label="源设备" min-width="120" show-overflow-tooltip>
+                    <template #default="{ row }">{{ row.sourceIp || row.source }}</template>
+                  </el-table-column>
+                  <el-table-column label="源端口" min-width="110" show-overflow-tooltip>
+                    <template #default="{ row }"><span class="mono">{{ row.sourcePort || '-' }}</span></template>
+                  </el-table-column>
+                  <el-table-column label="目标端口" min-width="110" show-overflow-tooltip>
+                    <template #default="{ row }"><span class="mono">{{ row.targetPort || '-' }}</span></template>
+                  </el-table-column>
+                  <el-table-column label="目标设备" min-width="120" show-overflow-tooltip>
+                    <template #default="{ row }">{{ row.targetIp || row.target }}</template>
+                  </el-table-column>
+                </el-table>
+                <span v-else class="muted">暂无链路数据</span>
+              </template>
             </div>
             <div v-else-if="!vlan.loading" class="idle-hint">
-              <div class="idle-title">VLAN 分布说明</div>
-              <div class="hint" style="margin-top: 4px">输入 VLAN ID 后生成分布，右侧拓扑会高亮该 VLAN 涉及的所有设备。</div>
+              <div class="idle-title">VLAN 分布与图层说明</div>
+              <div class="hint" style="margin-top: 4px">输入 VLAN ID 后生成接口分布与二层图层覆盖（承载端口、相关链路、接入 MAC 数），右侧拓扑会高亮该 VLAN 涉及的所有设备。</div>
             </div>
           </div>
           <div class="graph-panel card" v-loading="loadingGraph">
@@ -216,16 +271,19 @@
         </div>
       </el-tab-pane>
 
-      <el-tab-pane label="故障影响" name="impact">
+      <el-tab-pane label="故障影响评估" name="impact">
         <div class="analysis-body">
           <div class="left-panel">
             <div class="form-block">
-              <div class="field-label">故障影响模拟（What-if）</div>
+              <div class="field-label">故障影响排行与批量评估（What-if）</div>
               <div class="toolbar-row">
                 <el-button type="primary" :loading="impact.loading" @click="loadImpactRanking">刷新关键节点排行</el-button>
                 <span class="hint" style="margin-top: 0">评估节点失效后断开的设备范围</span>
               </div>
-              <div class="hint">点击排行中的设备即可模拟其宕机影响，右侧拓扑红色高亮受影响节点、橙色标记故障节点。</div>
+              <div class="hint">
+                点击排行中的设备即可模拟其宕机影响，右侧拓扑红色高亮受影响节点、橙色标记故障节点。
+                需要在拓扑上直接点选节点/链路做单点模拟时，请前往「网络拓扑 → 设备拓扑」。
+              </div>
             </div>
             <div v-if="impact.simulation" class="result-block">
               <div class="result-title">
@@ -266,8 +324,8 @@
               </div>
             </div>
             <div v-else-if="!impact.loading" class="idle-hint">
-              <div class="idle-title">故障影响模拟说明</div>
-              <div class="hint" style="margin-top: 4px">点击「刷新关键节点排行」查看最不能宕机的设备（按失效后影响设备数排序），并模拟任意节点失效的断网范围。</div>
+              <div class="idle-title">故障影响评估说明</div>
+              <div class="hint" style="margin-top: 4px">点击「刷新关键节点排行」查看最不能宕机的设备（按失效后影响设备数排序），并模拟任意节点失效的断网范围；单点就地模拟见「网络拓扑 → 设备拓扑」。</div>
             </div>
           </div>
           <div class="graph-panel card" v-loading="loadingGraph">
@@ -302,7 +360,7 @@ const graphRef = ref(null)
 
 const trace = reactive({ src: '', dst: '', loading: false, focus: true, showReverse: true, result: null, message: '' })
 const vlanInput = reactive({ id: 1 })
-const vlan = reactive({ loading: false, result: null })
+const vlan = reactive({ loading: false, result: null, layer: null })
 const stp = reactive({ loading: false, loaded: false, items: [] })
 const audit = reactive({ loading: false, result: null, selected: null })
 const impact = reactive({ loading: false, ranking: [], simulation: null })
@@ -459,6 +517,7 @@ async function loadNetwork() {
   trace.result = null
   trace.message = ''
   vlan.result = null
+  vlan.layer = null
   stp.loaded = false
   stp.items = []
   audit.result = null
@@ -510,9 +569,15 @@ async function doVlan() {
   if (!network.value) return
   vlan.loading = true
   vlan.result = null
+  vlan.layer = null
   try {
-    vlan.result = await get(`/api/analysis/${encodeURIComponent(network.value)}/vlan${qs({ vlan_id: vlanInput.id })}`)
-    if (!vlan.result.links.length) ElMessage.info(`未找到使用 VLAN ${vlanInput.id} 的接口`)
+    const [res, layer] = await Promise.all([
+      get(`/api/analysis/${encodeURIComponent(network.value)}/vlan${qs({ vlan_id: vlanInput.id })}`),
+      get(`/api/topology/${encodeURIComponent(network.value)}/layers/vlan${qs({ vlan_id: vlanInput.id })}`).catch(() => null),
+    ])
+    vlan.result = res
+    vlan.layer = layer
+    if (!res.links.length && !(layer && layer.port_count)) ElMessage.info(`未找到使用 VLAN ${vlanInput.id} 的接口`)
   } catch (e) {
     ElMessage.error(e.message)
   } finally {
@@ -569,11 +634,18 @@ async function simulateImpactNode(row) {
   }
 }
 
+const VALID_TABS = ['trace', 'vlan', 'stp', 'audit', 'impact']
 watch(tab, (val) => {
   if (val === 'stp' && !stp.loaded) loadStp()
   if (val === 'audit' && !audit.result) loadAudit()
   if (val === 'impact' && !impact.ranking.length) loadImpactRanking()
 })
+watch(
+  () => route.query.tab,
+  (val) => {
+    if (typeof val === 'string' && VALID_TABS.includes(val) && val !== tab.value) tab.value = val
+  },
+)
 
 watch(
   () => appState.currentNetwork,
@@ -599,6 +671,8 @@ onMounted(async () => {
     setCurrentNetwork(qNet)
   }
   if (!network.value) network.value = appState.networks[0]?.network || ''
+  const qTab = typeof route.query.tab === 'string' ? route.query.tab : ''
+  if (VALID_TABS.includes(qTab)) tab.value = qTab
   loadNetwork()
 })
 </script>
@@ -786,6 +860,16 @@ onMounted(async () => {
   grid-template-columns: repeat(3, 1fr);
   gap: 8px;
   margin-bottom: 12px;
+}
+.audit-summary.vlan-stats {
+  grid-template-columns: repeat(4, 1fr);
+}
+.port-line {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  line-height: 1.9;
 }
 .audit-stat {
   border: 1px solid #e5e7eb;

@@ -21,7 +21,7 @@
           <el-button @click="goSnapshots">前往快照管理</el-button>
         </template>
         <template v-else-if="task.status === 'success' && task.type === 'parse'">
-          <el-button type="primary" :icon="Share" @click="goAfterParse('/topology')">查看拓扑视图</el-button>
+          <el-button type="primary" :icon="Share" @click="goAfterParse('/topology')">查看网络拓扑</el-button>
           <el-button v-if="isAdmin" @click="goAfterParse('/dashboard')">返回总览</el-button>
         </template>
         <template v-else-if="task.status === 'failed'">

@@ -10,7 +10,7 @@
         <el-button :icon="FirstAidKit" @click="$router.push('/diagnose')">排障向导</el-button>
         <el-button :icon="FullScreen" @click="$router.push('/noc')">大屏模式</el-button>
         <el-button v-if="isAdmin" :icon="Download" @click="$router.push('/collect')">采集中心</el-button>
-        <el-button type="primary" :icon="Share" @click="goTopology()">打开拓扑视图</el-button>
+        <el-button type="primary" :icon="Share" @click="goTopology()">打开网络拓扑</el-button>
       </div>
     </div>
 

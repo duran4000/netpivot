@@ -1,6 +1,6 @@
 <template>
-  <div ref="fsRoot" class="page topology-page" :class="{ 'fs-mode': fsMode }">
-    <div class="page-header">
+  <div ref="fsRoot" class="page topology-page" :class="{ 'fs-mode': fsMode, 'embedded-topo': embedded }">
+    <div v-if="!embedded" class="page-header">
       <div>
         <h2 class="page-title">端口拓扑</h2>
         <div class="page-subtitle">基于 AntV X6 的端口级拓扑：设备面板展示真实端口与状态，链路由 LLDP 记录精确连接到端口，支持拖拽调整与布局保存</div>
@@ -306,6 +306,8 @@ import { get, post, put, del, qs, shortPort, ROLE_COLORS, ROLE_LABELS } from '..
 import { appState, refreshOverview, setCurrentNetwork } from '../store'
 import type { DeviceSpec, LinkSpec, PositionMap, TopoEdge, TopoGraph, WallData } from '../x6/portTopology'
 
+const props = defineProps<{ embedded?: boolean }>()
+const embedded = computed(() => Boolean(props.embedded))
 const route = useRoute()
 const router = useRouter()
 const networks = computed(() => appState.networks || [])
@@ -880,7 +882,7 @@ async function submitConnect() {
 function onNetworkChange(val: string) {
   connectMode.value = false
   setCurrentNetwork(val)
-  if (val) router.replace({ path: '/topology-ports', query: { network: val } })
+  if (val) router.replace({ path: '/topology', query: { network: val, tab: 'ports' } })
   loadData()
 }
 
@@ -978,6 +980,8 @@ onMounted(async () => {
   await loadData()
 })
 
+defineExpose({ refresh: loadAll, loadAll })
+
 onBeforeUnmount(() => {
   window.removeEventListener('keydown', onGlobalKeydown)
   window.removeEventListener('mousemove', onDragMove)
@@ -991,6 +995,14 @@ onBeforeUnmount(() => {
 .topology-page {
   display: flex;
   flex-direction: column;
+  overflow: hidden;
+}
+/* 并入「网络拓扑」页签后作为子视图渲染：去掉自身页面留白并撑满容器 */
+.topology-page.embedded-topo {
+  flex: 1;
+  min-height: 0;
+  height: auto;
+  padding: 0;
   overflow: hidden;
 }
 /* 页面全屏模式：固定覆盖整个视口，隐藏页面标题，最大化拓扑画布（即使浏览器不支持原生全屏也可用） */

@@ -8,9 +8,10 @@ const routes = [
   { path: '/', redirect: '/dashboard' },
   { path: '/login', name: 'login', component: () => import('./views/Login.vue'), meta: { public: true } },
   { path: '/dashboard', name: 'dashboard', component: () => import('./views/Dashboard.vue'), meta: { title: '总览', icon: 'DataBoard', group: '监控与排障', roles: MAINTAINER } },
-  { path: '/topology', name: 'topology', component: () => import('./views/Topology.vue'), meta: { title: '拓扑视图', icon: 'Share', group: '监控与排障', roles: MAINTAINER, usesNetwork: true } },
-  { path: '/topology-ports', name: 'topology-ports', component: () => import('./views/TopologyPorts.vue'), meta: { title: '端口拓扑', icon: 'Connection', group: '监控与排障', roles: MAINTAINER, usesNetwork: true } },
-  { path: '/topology-tools', name: 'topology-tools', component: () => import('./views/TopologyTools.vue'), meta: { title: '拓扑图层', icon: 'DataLine', group: '监控与排障', roles: MAINTAINER, usesNetwork: true } },
+  { path: '/topology', name: 'topology', component: () => import('./views/Topology.vue'), meta: { title: '网络拓扑', icon: 'Share', group: '监控与排障', roles: MAINTAINER, usesNetwork: true } },
+  // 旧路由兼容：端口拓扑并入「网络拓扑」的端口拓扑页签；拓扑图层拆入「网络分析 → VLAN 分布」与「网络拓扑 → 拓扑对比」
+  { path: '/topology-ports', redirect: (to) => ({ path: '/topology', query: { ...to.query, tab: 'ports' } }) },
+  { path: '/topology-tools', redirect: (to) => ({ path: '/analysis', query: { ...to.query, tab: 'vlan' } }) },
   { path: '/ports', name: 'ports', component: () => import('./views/Ports.vue'), meta: { title: '端口面板', icon: 'Grid', group: '监控与排障', roles: MAINTAINER, usesNetwork: true } },
   { path: '/terminal', name: 'terminal', component: () => import('./views/Terminal.vue'), meta: { title: '终端追踪', icon: 'Position', group: '监控与排障', roles: MAINTAINER } },
   { path: '/terminals', name: 'terminals', component: () => import('./views/Terminals.vue'), meta: { title: '终端画像', icon: 'UserFilled', group: '监控与排障', roles: MAINTAINER } },
