@@ -246,7 +246,7 @@
               </div>
               <div class="result-title">
                 发现项（{{ audit.result.findings.length }}）
-                <span v-if="audit.selected" class="result-sub">已选中：{{ audit.selected.title }}，右侧拓扑同步高亮</span>
+                <span v-if="audit.selected" class="result-sub">已选中：{{ audit.selected.title }}，下方展示端口连接图，右侧拓扑同步高亮</span>
               </div>
               <el-table v-if="audit.result.findings.length" :data="audit.result.findings" size="small" max-height="440"
                         highlight-current-row @current-change="(row) => (audit.selected = row)">
@@ -261,20 +261,19 @@
                 <el-table-column prop="detail" label="详情" min-width="220" show-overflow-tooltip />
               </el-table>
               <el-empty v-else description="体检通过，未发现环路、孤立设备等问题" :image-size="56" />
+              <div v-if="audit.selected?.links?.length && auditCycleGraph" class="audit-diagram-card">
+                <div class="audit-diagram-head">
+                  <span>{{ audit.selected.title }} · 端口连接图（{{ audit.selected.links.length }} 条链路）</span>
+                  <span class="audit-diagram-tip">滚轮缩放 · 拖拽平移</span>
+                </div>
+                <div class="audit-diagram-body">
+                  <PortTopologyX6 :key="auditDiagramKey" :graph="auditCycleGraph" direction="LR" />
+                </div>
+              </div>
             </template>
           </div>
           <div class="graph-panel card" v-loading="loadingGraph">
             <div class="graph-hint">点击左侧发现项可在拓扑中高亮相关节点</div>
-            <div v-if="tab === 'audit' && audit.selected?.links?.length" class="audit-links-overlay">
-              <div class="audit-links-title">{{ audit.selected.title }} · 涉及链路（{{ audit.selected.links.length }}）</div>
-              <div v-for="(l, i) in audit.selected.links" :key="i" class="audit-link-row">
-                <span class="audit-link-node">{{ l.src }}</span>
-                <span class="audit-link-port">{{ l.srcPort || '端口未知' }}</span>
-                <span class="audit-link-sep">⇄</span>
-                <span class="audit-link-node">{{ l.dst }}</span>
-                <span class="audit-link-port">{{ l.dstPort || '端口未知' }}</span>
-              </div>
-            </div>
             <TopologyGraph v-if="graph && tab === 'audit'" :graph="graph" :highlights="currentHighlights" :focus="currentFocus" :layout="graphLayout" />
             <el-empty v-else-if="!graph" description="请选择网络" />
           </div>
@@ -355,6 +354,7 @@ import { useRoute } from 'vue-router'
 import { ElMessage } from 'element-plus'
 import { Refresh, Position, Sort } from '@element-plus/icons-vue'
 import TopologyGraph from '../components/TopologyGraph.vue'
+import PortTopologyX6 from '../components/PortTopologyX6.vue'
 import { get, qs } from '../api'
 import { appState, refreshOverview, setCurrentNetwork } from '../store'
 
@@ -387,6 +387,49 @@ const auditStats = computed(() => {
     { key: 'isolated', label: '孤立设备', value: s.isolated || 0, warn: true },
     { key: 'unmanaged', label: '未纳管节点', value: s.unmanaged || 0, warn: false },
   ]
+})
+
+// 选中环路告警时，用端口拓扑组件把环路画成设备-端口连接图
+const auditCycleGraph = computed(() => {
+  const sel = audit.selected
+  if (!sel || sel.type !== 'loop' || !(sel.links || []).length) return null
+  const baseNodes = graph.value?.nodes || []
+  const byLabel = new Map()
+  for (const n of baseNodes) {
+    if (n.label) byLabel.set(String(n.label).toLowerCase(), n)
+    if (n.ip) byLabel.set(String(n.ip).toLowerCase(), n)
+  }
+  const nodes = []
+  const idByKey = new Map()
+  const edges = []
+  let ei = 0
+  const ensureNode = (label) => {
+    const key = String(label || '').toLowerCase()
+    if (idByKey.has(key)) return idByKey.get(key)
+    const base = byLabel.get(key) || {}
+    const id = `loop_n${nodes.length + 1}`
+    idByKey.set(key, id)
+    nodes.push({
+      id, label: label || base.label || id, ip: base.ip || '', role: base.role || 'unknown',
+      vendor: base.vendor || '', model: base.model || '', managed: true,
+    })
+    return id
+  }
+  for (const l of sel.links) {
+    const source = ensureNode(l.src)
+    const target = ensureNode(l.dst)
+    edges.push({
+      id: `loop_e${++ei}`, source, target,
+      sourcePort: l.srcPort || '', targetPort: l.dstPort || '',
+      mutual: true, aggregated: false, parallelIndex: 1, parallelCount: 1,
+    })
+  }
+  return { nodes, edges }
+})
+const auditDiagramKey = computed(() => {
+  const sel = audit.selected
+  if (!sel) return ''
+  return (sel.links || []).map((l) => `${l.src}:${l.srcPort}|${l.dst}:${l.dstPort}`).join(';')
 })
 
 function swapTrace() {
@@ -750,47 +793,40 @@ onMounted(async () => {
   padding: 2px 7px;
   pointer-events: none;
 }
-.audit-links-overlay {
-  position: absolute;
-  top: 10px;
-  left: 10px;
-  z-index: 3;
-  max-width: 58%;
-  max-height: 62%;
-  overflow: auto;
-  padding: 6px 8px;
-  background: rgba(255, 255, 255, 0.94);
-  border: 1px solid #fed7aa;
+.audit-diagram-card {
+  margin-top: 10px;
+  border: 1px solid #e5e7eb;
   border-radius: 8px;
-  box-shadow: 0 2px 8px rgba(15, 23, 42, 0.08);
-  font-size: 11px;
-  line-height: 1.7;
+  background: #fbfcfe;
+  padding: 8px;
 }
-.audit-links-title {
-  font-weight: 600;
-  color: #9a3412;
-  margin-bottom: 3px;
-}
-.audit-link-row {
+.audit-diagram-head {
   display: flex;
   align-items: center;
-  gap: 4px;
-  white-space: nowrap;
-}
-.audit-link-node {
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 12px;
+  font-weight: 600;
   color: #1f2937;
-  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  margin-bottom: 6px;
 }
-.audit-link-port {
-  color: #c2410c;
-  background: #fff7ed;
-  border: 1px solid #fdba74;
-  border-radius: 4px;
-  padding: 0 4px;
-  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+.audit-diagram-tip {
+  font-size: 11px;
+  font-weight: 400;
+  color: #6b7280;
 }
-.audit-link-sep {
-  color: #9ca3af;
+.audit-diagram-body {
+  height: 320px;
+  border: 1px solid #eef2f7;
+  border-radius: 6px;
+  overflow: hidden;
+}
+.audit-diagram-body :deep(.np-x6-wrap) {
+  min-height: 0;
+  height: 100%;
+}
+.audit-diagram-body :deep(.np-x6-minimap) {
+  display: none;
 }
 .graph-panel > :deep(.cy-container) {
   height: 100%;
