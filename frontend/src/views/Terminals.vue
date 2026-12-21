@@ -37,16 +37,26 @@
         <el-table-column label="IP" width="135">
           <template #default="{ row }"><span class="mono">{{ row.ip || '-' }}</span></template>
         </el-table-column>
-        <el-table-column label="主机名 / 责任人" min-width="170" show-overflow-tooltip>
+        <el-table-column label="主机名" min-width="150" show-overflow-tooltip>
           <template #default="{ row }">
             <span>{{ row.hostname || '-' }}</span>
-            <span v-if="row.owner" class="muted"> · {{ row.owner }}</span>
           </template>
         </el-table-column>
-        <el-table-column label="厂商 / 类型" width="150">
+        <el-table-column label="责任人" min-width="110" show-overflow-tooltip>
           <template #default="{ row }">
-            <div>{{ row.vendor || '-' }}</div>
-            <div class="muted" style="font-size: 12px">{{ row.kind }}</div>
+            <span v-if="row.owner">{{ row.owner }}</span>
+            <span v-else class="muted">-</span>
+          </template>
+        </el-table-column>
+        <el-table-column label="厂商" min-width="130" show-overflow-tooltip>
+          <template #default="{ row }">
+            <span v-if="row.vendor">{{ row.vendor }}</span>
+            <span v-else class="muted">-</span>
+          </template>
+        </el-table-column>
+        <el-table-column label="类型" min-width="120" show-overflow-tooltip>
+          <template #default="{ row }">
+            <span>{{ row.kind || '-' }}</span>
           </template>
         </el-table-column>
         <el-table-column label="接入位置" min-width="220" show-overflow-tooltip>
