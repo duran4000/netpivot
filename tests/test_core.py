@@ -1909,6 +1909,28 @@ class SecurityGuardTests(unittest.TestCase):
             ev = c.get("/api/audit?action=安全事件", headers=auth).json()
             self.assertGreaterEqual(ev["total"], 1)
 
+    def test_security_settings_roundtrip(self):
+        from fastapi.testclient import TestClient
+        from netpivot import db
+        from netpivot.app import app
+
+        with TestClient(app) as c:
+            token = self._login(c)["token"]
+            auth = {"Authorization": f"Bearer {token}"}
+            r = c.put("/api/settings/security", headers=auth, json={
+                "sec_public_mode": True, "sec_rate_limit_enabled": True, "sec_rate_per_min": 300,
+                "sec_login_rate_per_min": 30, "sec_ip_allowlist": "10.0.0.0/8",
+            })
+            self.assertEqual(r.status_code, 200, r.text)
+            body = r.json()
+            # 状态接口以无前缀字段返回，需与保存值一致
+            self.assertTrue(body["public_mode"])
+            self.assertTrue(body["rate_limit_enabled"])
+            self.assertEqual(body["rate_per_min"], 300)
+            self.assertEqual(body["ip_allowlist"], "10.0.0.0/8")
+            self.assertEqual(str(db.get_setting("sec_public_mode", "")).lower(), "true")
+            db.set_setting("sec_public_mode", self._saved["sec_public_mode"])
+
     def test_ip_allowlist_rate_limit_and_block(self):
         from fastapi.testclient import TestClient
         from netpivot import db

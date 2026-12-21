@@ -299,8 +299,11 @@ const secForm = reactive({
 })
 
 function fillSecForm(data) {
+  // 后端状态接口返回的字段不带 sec_ 前缀（如 public_mode、rate_per_min），表单使用 sec_ 前缀
   for (const k of Object.keys(secForm)) {
-    if (k in data) secForm[k] = data[k]
+    const short = k.replace(/^sec_/, '')
+    const val = k in data ? data[k] : data[short]
+    if (val !== undefined && val !== null) secForm[k] = val
   }
 }
 
