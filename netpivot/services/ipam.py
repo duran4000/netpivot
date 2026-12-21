@@ -666,12 +666,16 @@ def _find_covering(network: str, ip: str) -> tuple[dict[str, Any] | None, bool]:
     return _find_info(network, ip, infos), True
 
 
-def _validate_usable_ip(network: str, ip: str, action: str = "分配") -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
+def _validate_usable_ip(network: str, ip: str, action: str = "分配",
+                        allow_out_of_subnet: bool = False) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
     ip = (ip or "").strip()
     if not is_valid_ipv4(ip):
         raise ValueError("IP 地址格式不正确")
     info, has_subnets = _find_covering(network, ip)
     if has_subnets and not info:
+        if allow_out_of_subnet:
+            # 批量导入场景：不在已配置网段内的 IP 允许导入（不归属网段），仅做提醒
+            return None, None
         raise ValueError("该 IP 不在已配置的网段内")
     if info and ip in info["reserved"]:
         kind = "网关地址" if ip == info["gateway"] else "网段保留地址"
@@ -693,12 +697,12 @@ def _check_mac_conflict(network: str, mac: str, exclude_ip: str = "") -> None:
 def allocate_ip(network_name: str, ip_address: str, *, mac_address: str = "", hostname: str = "",
                 owner: str = "", org: str = "", phone: str = "", purpose: str = "", note: str = "",
                 source: str = "manual", request_id: int | None = None, operator: str = "",
-                history_detail: str = "") -> dict[str, Any]:
+                history_detail: str = "", allow_out_of_subnet: bool = False) -> dict[str, Any]:
     network = (network_name or "").strip()
     ip = (ip_address or "").strip()
     if not _network_exists(network):
         raise ValueError("网络不存在")
-    _, subnet = _validate_usable_ip(network, ip, "分配")
+    _, subnet = _validate_usable_ip(network, ip, "分配", allow_out_of_subnet=allow_out_of_subnet)
     mac = normalize_mac(mac_address) if mac_address else ""
     if mac_address and not mac:
         raise ValueError("MAC 地址格式不正确")
@@ -1100,6 +1104,9 @@ def import_csv(subnet_id: int, csv_text: str, operator: str = "") -> dict[str, A
         raise ValueError("表头缺少 IP 列（支持：IP地址、IP）")
     imported = 0
     errors: list[str] = []
+    warnings: list[str] = []
+    mac_cleared = 0
+    out_of_subnet = 0
     for idx, r in enumerate(data_rows, start=2 if has_header else 1):
         def cell(key: str) -> str:
             n = col_map.get(key)
@@ -1111,16 +1118,47 @@ def import_csv(subnet_id: int, csv_text: str, operator: str = "") -> dict[str, A
         if not ip:
             errors.append(f"第 {idx} 行：缺少 IP")
             continue
+        if not is_valid_ipv4(ip):
+            errors.append(f"第 {idx} 行 {ip}：IP 地址格式不正确")
+            continue
+        network = subnet["network_name"]
+        # MAC 地址格式不正确或与其他 IP 冲突时置空后继续导入，仅做提醒
+        raw_mac = cell("mac")
+        mac_arg = raw_mac
+        mac_warn = ""
+        mac_norm = normalize_mac(raw_mac) if raw_mac else ""
+        if raw_mac and not mac_norm:
+            mac_arg = ""
+            mac_warn = f"第 {idx} 行 {ip}：MAC 地址格式不正确（{raw_mac}），已置空后继续导入"
+        elif mac_norm:
+            try:
+                _check_mac_conflict(network, mac_norm, exclude_ip=ip)
+            except ValueError as exc:
+                mac_arg = ""
+                mac_warn = f"第 {idx} 行 {ip}：{exc}，已置空 MAC 后继续导入"
+        info, has_subnets = _find_covering(network, ip)
+        ip_outside = bool(has_subnets and not info)
         try:
-            allocate_ip(subnet["network_name"], ip, mac_address=cell("mac"), hostname=cell("hostname"),
+            allocate_ip(network, ip, mac_address=mac_arg, hostname=cell("hostname"),
                         owner=cell("owner"), org=cell("org"), phone=cell("phone"),
                         purpose=cell("purpose") or "批量导入", note=cell("note"),
                         source="import", operator=operator,
-                        history_detail=f"批量导入分配（网段 {subnet['cidr']}）")
+                        history_detail=f"批量导入分配（网段 {subnet['cidr']}）",
+                        allow_out_of_subnet=True)
             imported += 1
+            if ip_outside:
+                out_of_subnet += 1
+                warnings.append(f"第 {idx} 行 {ip}：不在已配置的网段内，已导入（未归属网段）")
+            if mac_warn:
+                mac_cleared += 1
+                warnings.append(mac_warn)
         except ValueError as exc:
             errors.append(f"第 {idx} 行 {ip}：{exc}")
-    return {"total": len(data_rows), "imported": imported, "failed": len(errors), "errors": errors[:100]}
+    return {
+        "total": len(data_rows), "imported": imported, "failed": len(errors), "errors": errors[:100],
+        "warnings": warnings[:100], "warning_count": len(warnings),
+        "mac_cleared": mac_cleared, "out_of_subnet": out_of_subnet,
+    }
 
 
 def export_csv(network: str = "", subnet_id: int | None = None, status: str = "", q: str = "") -> str:

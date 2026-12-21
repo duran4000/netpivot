@@ -3336,27 +3336,58 @@ class UserMappingAndAliasTests(unittest.TestCase):
                 self.assertEqual(by_ip[f"10.91.{o}.10"]["phone"], "13797119880")
                 self.assertEqual(by_ip[f"10.91.{o}.10"]["mac_address"], "fa163e98975c")
 
+                # 使用人对应关系导入：MAC 格式不正确置空后继续导入并提醒
+                r = c.post("/api/ipam/user-mappings/import", json={
+                    "csv": f"IP地址,MAC地址,使用人,所属部门\n10.91.{o}.12,BAD-MAC,孙七,信息部\n",
+                    "network": net,
+                }, headers=ah)
+                self.assertEqual(r.status_code, 200, r.text)
+                res = r.json()
+                self.assertEqual(res["created"], 1)
+                self.assertEqual(res["failed"], 0)
+                self.assertEqual(res["warning_count"], 1)
+                self.assertIn("已置空", res["warnings"][0])
+                items2 = c.get("/api/ipam/user-mappings", params={"network": net, "q": f"10.91.{o}.12"}, headers=ah).json()["items"]
+                self.assertEqual(len(items2), 1)
+                self.assertEqual(items2[0]["mac_address"], "")
+                self.assertEqual(items2[0]["owner"], "孙七")
+
                 # IP 台账导入同样智能识别表头与制表符分隔
                 r = c.post("/api/ipam/subnets", json={
                     "network_name": net, "cidr": f"10.91.{o}.0/29", "gateway": f"10.91.{o}.1",
                 }, headers=ah)
                 self.assertEqual(r.status_code, 200, r.text)
                 sid = r.json()["id"]
+                out_ip = f"10.95.{o}.99"
                 csv2 = header + "\n" + (
                     f"开机\t10.91.{o}.2\tFA:16:3E:98:97:5E\tPC-1\t张三\t信息部\t13800000001\n"
                     f"开机\t10.91.{o}.3\tFA:16:3E:98:97:5F\tPC-2\t李四\t财务部\t13800000002\n"
+                    # 不在已配置网段内 + MAC 格式不正确：均应继续导入，仅提醒
+                    f"开机\t{out_ip}\tNOT-A-MAC\tPC-3\t王五\t信息部\t13800000003\n"
                 )
                 r = c.post("/api/ipam/ips/import", json={"subnet_id": sid, "csv": csv2}, headers=ah)
                 self.assertEqual(r.status_code, 200, r.text)
                 res = r.json()
-                self.assertEqual(res["imported"], 2, res)
+                self.assertEqual(res["imported"], 3, res)
                 self.assertEqual(res["failed"], 0, res)
+                self.assertEqual(res["warning_count"], 2, res)
+                self.assertEqual(res["out_of_subnet"], 1)
+                self.assertEqual(res["mac_cleared"], 1)
+                joined = "；".join(res["warnings"])
+                self.assertIn("不在已配置的网段内", joined)
+                self.assertIn("已置空", joined)
                 ips = c.get("/api/ipam/ips", params={"subnet_id": sid}, headers=ah).json()["items"]
                 by_ip2 = {x["ip_address"]: x for x in ips}
                 self.assertEqual(by_ip2[f"10.91.{o}.2"]["owner"], "张三")
                 self.assertEqual(by_ip2[f"10.91.{o}.2"]["org"], "信息部")
                 self.assertEqual(by_ip2[f"10.91.{o}.2"]["phone"], "13800000001")
                 self.assertEqual(by_ip2[f"10.91.{o}.2"]["hostname"], "PC-1")
+                # 网段外的 IP 仍写入台账（不归属网段），MAC 已置空
+                outside = c.get("/api/ipam/ips", params={"network": net, "q": out_ip}, headers=ah).json()["items"]
+                self.assertEqual(len(outside), 1)
+                self.assertEqual(outside[0]["owner"], "王五")
+                self.assertEqual(outside[0]["mac_address"], "")
+                self.assertEqual(outside[0]["status"], "allocated")
 
                 # 表头缺少 IP 列时给出明确提示
                 bad = "姓名,联系电话\n张三,13800000000\n"

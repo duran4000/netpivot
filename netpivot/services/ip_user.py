@@ -241,7 +241,8 @@ def import_csv(csv_text: str, default_network: str = "", operator: str = "") -> 
         raise ValueError("表头缺少 IP 列（支持：IP地址、IP）")
     rows_with_no = list(enumerate(data_rows, start=2 if has_header else 1))
 
-    stats: dict[str, Any] = {"total": len(rows_with_no), "created": 0, "updated": 0, "failed": 0, "errors": []}
+    stats: dict[str, Any] = {"total": len(rows_with_no), "created": 0, "updated": 0, "failed": 0,
+                             "errors": [], "warnings": []}
     if len(rows_with_no) > 20000:
         raise ValueError("单次导入不超过 20000 行")
     default_net = _clean(default_network)[:100]
@@ -263,8 +264,9 @@ def import_csv(csv_text: str, default_network: str = "", operator: str = "") -> 
             raw_mac = cell("mac")
             mac = normalize_mac(raw_mac) if raw_mac else ""
             if raw_mac and not mac:
-                stats["errors"].append(f"第 {line_no} 行 {ip}：MAC 地址格式不正确（{raw_mac}）")
-                continue
+                # MAC 地址格式不正确时置空后继续导入，仅做提醒
+                mac = ""
+                stats["warnings"].append(f"第 {line_no} 行 {ip}：MAC 地址格式不正确（{raw_mac}），已置空后继续导入")
             network = _clean(cell("network"))[:100] or default_net
             owner = _clean(cell("owner"))
             org = _clean(cell("org"))
@@ -301,6 +303,8 @@ def import_csv(csv_text: str, default_network: str = "", operator: str = "") -> 
                 stats["created"] += 1
     stats["failed"] = len(stats["errors"])
     stats["errors"] = stats["errors"][:100]
+    stats["warning_count"] = len(stats["warnings"])
+    stats["warnings"] = stats["warnings"][:100]
     return stats
 
 

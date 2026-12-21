@@ -409,7 +409,7 @@
           <el-input v-model="importDialog.csv" type="textarea" :rows="9" class="mono"
                     placeholder="IP地址,MAC地址,设备名称,使用人,所属部门,联系电话&#10;10.0.0.10,00-e0-fc-00-00-10,host-a,张三,信息部,13800000000" />
           <div class="hint">
-            自动识别表头（支持中英文列名与任意列顺序，如 IP地址 / MAC地址 / 设备名称 / 使用人 / 所属部门 / 联系电话，多余列自动忽略）与分隔符（逗号或 Excel 制表符），无需表头时按固定顺序 ip,mac,hostname,owner,org,purpose,note。已分配/保留/已被快照观测占用的 IP 会跳过并在结果中提示。
+            自动识别表头（支持中英文列名与任意列顺序，如 IP地址 / MAC地址 / 设备名称 / 使用人 / 所属部门 / 联系电话，多余列自动忽略）与分隔符（逗号或 Excel 制表符），无需表头时按固定顺序 ip,mac,hostname,owner,org,purpose,note。不在已配置网段内的 IP 仍会导入并作为提醒（不归属网段）；MAC 地址格式不正确会自动置空并继续导入。已分配/保留/已被快照观测占用的 IP 会跳过并在结果中提示。
           </div>
           <div class="hint">
             仅需导入 IP-使用者对应关系（无需选择网段、不影响 IP 分配状态）？
@@ -418,8 +418,11 @@
         </el-form-item>
       </el-form>
       <el-alert v-if="importDialog.result" :type="importDialog.result.failed ? 'warning' : 'success'" :closable="false" show-icon
-        :title="`导入完成：成功 ${importDialog.result.imported} 条，失败 ${importDialog.result.failed} 条`"
+        :title="`导入完成：成功 ${importDialog.result.imported} 条，失败 ${importDialog.result.failed} 条${importDialog.result.warning_count ? `，提醒 ${importDialog.result.warning_count} 条` : ''}`"
         :description="(importDialog.result.errors || []).slice(0, 5).join('；')" style="margin-bottom: 8px" />
+      <el-alert v-if="importDialog.result?.warnings?.length" type="info" :closable="false" show-icon
+        :title="`提醒 ${importDialog.result.warning_count} 条（不影响导入）`"
+        :description="importDialog.result.warnings.slice(0, 5).join('；')" style="margin-bottom: 8px" />
       <template #footer>
         <el-button @click="importDialog.visible = false">关闭</el-button>
         <el-button type="primary" :loading="importDialog.saving" @click="doImport">开始导入</el-button>
@@ -448,8 +451,11 @@
         </el-form-item>
       </el-form>
       <el-alert v-if="mappingImportDialog.result" :type="mappingImportDialog.result.failed ? 'warning' : 'success'" :closable="false" show-icon
-        :title="`导入完成：共 ${mappingImportDialog.result.total} 行，新增 ${mappingImportDialog.result.created}，更新 ${mappingImportDialog.result.updated}，失败 ${mappingImportDialog.result.failed}`"
+        :title="`导入完成：共 ${mappingImportDialog.result.total} 行，新增 ${mappingImportDialog.result.created}，更新 ${mappingImportDialog.result.updated}，失败 ${mappingImportDialog.result.failed}${mappingImportDialog.result.warning_count ? `，提醒 ${mappingImportDialog.result.warning_count} 条` : ''}`"
         :description="(mappingImportDialog.result.errors || []).slice(0, 5).join('；')" style="margin-bottom: 8px" />
+      <el-alert v-if="mappingImportDialog.result?.warnings?.length" type="info" :closable="false" show-icon
+        :title="`提醒 ${mappingImportDialog.result.warning_count} 条（不影响导入）`"
+        :description="mappingImportDialog.result.warnings.slice(0, 5).join('；')" style="margin-bottom: 8px" />
       <template #footer>
         <el-button @click="mappingImportDialog.visible = false">关闭</el-button>
         <el-button type="primary" :loading="mappingImportDialog.saving" @click="doMappingImport">开始导入</el-button>
