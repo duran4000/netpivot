@@ -255,7 +255,7 @@
           已全选当前筛选条件下的全部 {{ mappingTotal }} 条匹配记录（不受分页限制）
           <el-button link type="primary" size="small" @click="clearAllMatchingSelection">取消全选</el-button>
         </div>
-        <el-table v-if="mappings.length" :data="mappings" size="small" v-loading="mappingLoading"
+        <el-table v-if="mappings.length" ref="mappingTableRef" :data="mappings" size="small" v-loading="mappingLoading"
                   @selection-change="onMappingSelectionChange">
           <el-table-column type="selection" width="42" />
           <el-table-column label="网络" width="110">
@@ -288,7 +288,7 @@
         <div v-if="mappingTotal > mappingPageSize" class="pager-row">
           <span class="muted">共 {{ mappingTotal }} 条</span>
           <el-pagination v-model:current-page="mappingPage" :page-size="mappingPageSize" :total="mappingTotal"
-                         layout="prev, pager, next" small background @current-change="loadMappings()" />
+                         layout="prev, pager, next" small background @current-change="onMappingPageChange" />
         </div>
       </el-tab-pane>
     </el-tabs>
@@ -589,7 +589,7 @@
 </template>
 
 <script setup>
-import { computed, onMounted, reactive, ref, watch } from 'vue'
+import { computed, nextTick, onMounted, reactive, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { Refresh, Plus, Download, Upload, Search, Aim } from '@element-plus/icons-vue'
@@ -633,6 +633,8 @@ const mappingImportDialog = reactive({ visible: false, saving: false, network: '
 const mappingDialog = reactive({ visible: false, saving: false, form: {} })
 const mappingSelected = ref([])
 const allMatchingSelected = ref(false)
+const mappingTableRef = ref(null)
+let syncingMappingSelection = false
 const mappingSelectedCount = computed(() => (allMatchingSelected.value ? mappingTotal.value : mappingSelected.value.length))
 const mappingBatchDialog = reactive({ visible: false, saving: false, org: '' })
 
@@ -1086,7 +1088,7 @@ async function exportCsv() {
 }
 
 // ================= IP-使用者对应关系 =================
-async function loadMappings(page) {
+async function loadMappings(page, keepSelection = false) {
   if (page) mappingPage.value = page
   mappingLoading.value = true
   try {
@@ -1096,12 +1098,31 @@ async function loadMappings(page) {
     })}`)
     mappings.value = res.items || []
     mappingTotal.value = res.total || 0
-    mappingSelected.value = []
-    allMatchingSelected.value = false
+    if (keepSelection && allMatchingSelected.value) {
+      mappingSelected.value = mappings.value
+      await nextTick()
+      applyCurrentPageSelection(true)
+    } else {
+      mappingSelected.value = []
+      allMatchingSelected.value = false
+    }
   } catch (e) {
     ElMessage.error(e.message)
   } finally {
     mappingLoading.value = false
+  }
+}
+function onMappingPageChange() {
+  loadMappings(undefined, true)
+}
+function applyCurrentPageSelection(selected) {
+  const table = mappingTableRef.value
+  if (!table) return
+  syncingMappingSelection = true
+  try {
+    for (const row of mappings.value) table.toggleRowSelection(row, selected)
+  } finally {
+    nextTick(() => { syncingMappingSelection = false })
   }
 }
 function openMappingImport() {
@@ -1206,21 +1227,24 @@ async function syncMappingsFromLedger() {
   }
 }
 function onMappingSelectionChange(rows) {
+  if (syncingMappingSelection) return
   mappingSelected.value = rows
-  if (rows.length) allMatchingSelected.value = false
+  if (allMatchingSelected.value) allMatchingSelected.value = false
 }
 function selectAllMatchingMappings() {
   if (!mappingTotal.value) {
     ElMessage.warning('当前筛选条件下没有可选择的对应关系')
     return
   }
-  mappingSelected.value = []
   allMatchingSelected.value = true
-  ElMessage.success(`已全选当前筛选条件下的全部 ${mappingTotal.value} 条匹配记录`)
+  mappingSelected.value = mappings.value
+  applyCurrentPageSelection(true)
+  ElMessage.success(`已全选当前筛选条件下的全部 ${mappingTotal.value} 条匹配记录（当前页已勾选显示）`)
 }
 function clearAllMatchingSelection() {
   allMatchingSelected.value = false
   mappingSelected.value = []
+  applyCurrentPageSelection(false)
 }
 function batchSelectionPayload() {
   if (allMatchingSelected.value) {
