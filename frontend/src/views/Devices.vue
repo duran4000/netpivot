@@ -40,6 +40,7 @@
           </el-input>
           <el-button @click="loadDevices">查询</el-button>
           <div class="flex1"></div>
+          <el-button size="small" plain :disabled="!selectedDevices.length" @click="openBatchNet">批量设置网络</el-button>
           <el-button size="small" plain :disabled="!selectedDevices.length" @click="openBatchCred">批量设置凭证</el-button>
           <el-button size="small" type="danger" plain :disabled="!selectedDevices.length" @click="batchDelete">
             批量删除 ({{ selectedDevices.length }})
@@ -255,6 +256,9 @@
     <!-- 自动发现 -->
     <el-dialog v-model="disc.visible" title="自动发现未纳管设备" width="720px">
       <div class="toolbar-row" style="margin-bottom: 10px">
+        <el-select v-model="disc.network_id" placeholder="选择所属网络（必选）" style="width: 200px">
+          <el-option v-for="n in networks" :key="n.id" :label="n.name" :value="n.id" />
+        </el-select>
         <el-input v-model="disc.cidr" placeholder="CIDR 网段，例如 172.31.9.0/24（留空则使用所选网络唯一的 IPAM 子网）" style="width: 380px" />
         <el-input v-model="disc.timeout" placeholder="超时秒" style="width: 90px" />
         <el-button type="primary" :loading="disc.scanning" @click="runDiscover">开始扫描</el-button>
@@ -275,6 +279,28 @@
         </el-table>
       </template>
       <template #footer><el-button @click="disc.visible = false">关闭</el-button></template>
+    </el-dialog>
+
+    <!-- 批量设置所属网络 -->
+    <el-dialog v-model="batchNet.visible" title="批量设置所属网络" width="500px">
+      <div class="muted" style="margin-bottom: 10px">已选择 {{ selectedDevices.length }} 台设备。可用于给“所属网络为空”的设备补齐网络归属。</div>
+      <el-form label-width="96px">
+        <el-form-item label="网络">
+          <el-select v-model="batchNet.network_ids" multiple placeholder="选择网络（可多选）" style="width: 100%">
+            <el-option v-for="n in networks" :key="n.id" :label="n.name" :value="n.id" />
+          </el-select>
+        </el-form-item>
+        <el-form-item label="方式">
+          <el-radio-group v-model="batchNet.mode">
+            <el-radio value="add">加入所选网络（保留原有归属）</el-radio>
+            <el-radio value="set">仅保留所选网络（替换原归属）</el-radio>
+          </el-radio-group>
+        </el-form-item>
+      </el-form>
+      <template #footer>
+        <el-button @click="batchNet.visible = false">取消</el-button>
+        <el-button type="primary" :loading="batchNet.saving" @click="submitBatchNet">应用</el-button>
+      </template>
     </el-dialog>
 
     <!-- 批量按 IP/网段添加设备 -->
@@ -493,18 +519,23 @@ async function mergeDup(it) {
     dup.merging = 0
   }
 }
-const disc = reactive({ visible: false, cidr: '', timeout: '0.6', scanning: false, result: null })
+const disc = reactive({ visible: false, cidr: '', timeout: '0.6', network_id: null, scanning: false, result: null })
 function openDiscover() {
   disc.visible = true
   disc.result = null
   disc.cidr = ''
   disc.timeout = '0.6'
+  disc.network_id = deviceFilter.network_id || (networks.value[0] ? networks.value[0].id : null)
+}
+function discNetworkName() {
+  return networks.value.find((n) => n.id === disc.network_id)?.name || ''
 }
 async function runDiscover() {
+  const net = discNetworkName()
+  if (!net) return ElMessage.warning('请先选择设备所属网络')
   disc.scanning = true
   disc.result = null
   try {
-    const net = networks.value.find((n) => n.id === deviceFilter.network_id)?.name || ''
     disc.result = await post('/api/discovery/scan', {
       network: net, cidr: disc.cidr.trim(), timeout: Number(disc.timeout) || 0.6,
     })
@@ -516,20 +547,48 @@ async function runDiscover() {
   }
 }
 async function importDiscovered() {
+  const net = discNetworkName()
+  if (!net) return ElMessage.warning('请先选择设备所属网络')
   const rows = (disc.result?.items || []).filter((x) => !x.managed)
   if (!rows.length) return
-  const net = networks.value.find((n) => n.id === deviceFilter.network_id)?.name || ''
   const lines = ['ip,name,vendor,device_type,description,network']
   for (const r of rows) {
     lines.push(`${r.ip},${r.ip},huawei,access,自动发现（开放端口 ${(r.ports || []).join('/')}）,${net}`)
   }
   try {
     const res = await post('/api/assets/devices/import', { csv: lines.join('\n'), network: net })
-    ElMessage.success(`已导入未纳管设备：新增 ${res.created}，关联 ${res.linked}`)
+    ElMessage.success(`已导入未纳管设备：新增 ${res.created}，关联网络 ${net} ${res.linked} 台`)
     await loadAll()
     runDiscover()
   } catch (e) {
     ElMessage.error(e.message)
+  }
+}
+const batchNet = reactive({ visible: false, saving: false, network_ids: [], mode: 'add' })
+function openBatchNet() {
+  Object.assign(batchNet, {
+    visible: true, saving: false, mode: 'add',
+    network_ids: deviceFilter.network_id ? [deviceFilter.network_id] : [],
+  })
+}
+async function submitBatchNet() {
+  if (!batchNet.network_ids.length) return ElMessage.warning('请至少选择一个网络')
+  batchNet.saving = true
+  try {
+    await post('/api/devices/batch', {
+      action: 'network',
+      ids: selectedDevices.value.map((d) => d.id),
+      network_ids: batchNet.network_ids,
+      mode: batchNet.mode,
+    })
+    ElMessage.success(`已为 ${selectedDevices.value.length} 台设备更新所属网络`)
+    batchNet.visible = false
+    await loadAll()
+    refreshOverview().catch(() => {})
+  } catch (e) {
+    ElMessage.error(e.message)
+  } finally {
+    batchNet.saving = false
   }
 }
 

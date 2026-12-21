@@ -3037,6 +3037,63 @@ class BatchDeviceTests(unittest.TestCase):
                     db.execute("DELETE FROM credentials WHERE id = ?", (cid,))
 
 
+    def test_batch_assign_network(self):
+        """批量给设备补齐/替换所属网络（用于修复自动发现导入后所属网络为空）。"""
+        import uuid
+        from fastapi.testclient import TestClient
+        from netpivot import db
+        from netpivot.app import app
+
+        with TestClient(app) as c:
+            ah = OpsFeatureTests._admin(c)
+            s = uuid.uuid4().hex[:6]
+            n1, n2 = f"UTNET1_{s}", f"UTNET2_{s}"
+            nids: list[int] = []
+            did = None
+            try:
+                for n in (n1, n2):
+                    nids.append(c.post("/api/networks", json={"name": n}, headers=ah).json()["id"])
+                # 模拟自动发现导入时没有网络归属的设备
+                ip = f"10.97.{uuid.uuid4().int % 200 + 10}.{uuid.uuid4().int % 200 + 10}"
+                res = c.post("/api/assets/devices/import", json={"csv": f"ip,name\n{ip},AUTODISC\n"}, headers=ah)
+                self.assertEqual(res.status_code, 200, res.text)
+                did = db.query_one("SELECT id FROM devices WHERE ip = ?", (ip,))["id"]
+                self.assertEqual(db.query_one(
+                    "SELECT COUNT(*) AS c FROM network_devices WHERE device_id = ?", (did,))["c"], 0)
+                r1 = c.post("/api/devices/batch", json={
+                    "action": "network", "ids": [did], "network_ids": [nids[0]], "mode": "add",
+                }, headers=ah)
+                self.assertEqual(r1.status_code, 200, r1.text)
+                nets = {r["network_id"] for r in db.query(
+                    "SELECT network_id FROM network_devices WHERE device_id = ?", (did,))}
+                self.assertEqual(nets, {nids[0]})
+                # 追加第二个网络（保留原有）
+                c.post("/api/devices/batch", json={
+                    "action": "network", "ids": [did], "network_ids": [nids[1]], "mode": "add",
+                }, headers=ah)
+                nets = {r["network_id"] for r in db.query(
+                    "SELECT network_id FROM network_devices WHERE device_id = ?", (did,))}
+                self.assertEqual(nets, {nids[0], nids[1]})
+                # 仅保留模式
+                c.post("/api/devices/batch", json={
+                    "action": "network", "ids": [did], "network_ids": [nids[1]], "mode": "set",
+                }, headers=ah)
+                nets = {r["network_id"] for r in db.query(
+                    "SELECT network_id FROM network_devices WHERE device_id = ?", (did,))}
+                self.assertEqual(nets, {nids[1]})
+                self.assertEqual(c.post("/api/devices/batch", json={
+                    "action": "network", "ids": [did], "network_ids": []}, headers=ah).status_code, 400)
+                self.assertEqual(c.post("/api/devices/batch", json={
+                    "action": "network", "ids": [did], "network_ids": [999999]}, headers=ah).status_code, 400)
+            finally:
+                if did:
+                    db.execute("DELETE FROM network_devices WHERE device_id = ?", (did,))
+                    db.execute("DELETE FROM devices WHERE id = ?", (did,))
+                for nid in nids:
+                    db.execute("DELETE FROM network_devices WHERE network_id = ?", (nid,))
+                    db.execute("DELETE FROM networks WHERE id = ?", (nid,))
+
+
 @unittest.skipUnless(REAL_SNAPSHOTS is not None and REAL_SNAPSHOTS.exists(),
                      "未设置 NETPIVOT_REAL_SNAPSHOTS 或目录不存在，跳过真实快照解析测试")
 class RealSnapshotTests(unittest.TestCase):

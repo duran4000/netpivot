@@ -365,6 +365,34 @@ def batch_devices(payload: dict[str, Any] = Body(...)):
                     raise HTTPException(400, "指定的登录凭证不存在")
             conn.execute(f"UPDATE devices SET credential_id=? WHERE id IN ({ph})",
                          [val] + ids)
+            audit.log("批量设置登录凭证", f"{len(ids)} 台设备", f"凭证 ID={val if val is not None else 'default'}")
+        elif action == "network":
+            net_ids: list[int] = []
+            for raw in payload.get("network_ids") or []:
+                try:
+                    nid = int(raw)
+                except (TypeError, ValueError):
+                    continue
+                if nid not in net_ids:
+                    net_ids.append(nid)
+            if not net_ids:
+                raise HTTPException(400, "请选择至少一个网络")
+            found_nets = {
+                r["id"] for r in db.query(
+                    f"SELECT id FROM networks WHERE id IN ({','.join('?' * len(net_ids))})", net_ids)
+            }
+            if len(found_nets) != len(net_ids):
+                raise HTTPException(400, "所选网络不存在")
+            mode = str(payload.get("mode") or "add").lower()
+            if mode not in ("add", "set"):
+                raise HTTPException(400, "无效的设置方式")
+            for did in ids:
+                if mode == "set":
+                    conn.execute("DELETE FROM network_devices WHERE device_id = ?", (did,))
+                for nid in net_ids:
+                    conn.execute("INSERT OR IGNORE INTO network_devices(network_id, device_id) VALUES (?,?)", (nid, did))
+            audit.log("批量设置所属网络", f"{len(ids)} 台设备",
+                      f"方式={'仅保留所选' if mode == 'set' else '加入所选'}，网络 ID={net_ids}")
     return {"ok": True}
 
 
