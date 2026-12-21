@@ -106,7 +106,7 @@
             <span class="legend-item"><i class="sq state-gateway"></i>网关（自动保留）</span>
             <span class="legend-item"><i class="sq state-reserved"></i>保留地址</span>
             <span class="legend-item"><i class="sq state-conflict"></i>冲突 / 异常</span>
-            <span class="muted legend-tip">共 {{ gridTotals.groups || 0 }} 个 C 段 / {{ gridTotals.ips || 0 }} 个受管 IP；是否占用以设备快照观测为准，导入台账仅作参考登记；点击方块查看详情或操作</span>
+            <span class="muted legend-tip">共 {{ gridTotals.groups || 0 }} 个 C 段 / {{ gridTotals.ips || 0 }} 个受管 IP；是否占用以设备快照观测为准，导入台账仅作参考登记；点击选中、<b>右键方块打开圆形快捷菜单（终端追踪等）</b></span>
           </div>
 
           <!-- 选中方块信息条 -->
@@ -175,7 +175,8 @@
                        dim: keyword.trim() && !isMatch(ip),
                      }]"
                      :title="tileTooltip(ip)"
-                     @click="selectTile(ip)">
+                     @click="selectTile(ip)"
+                     @contextmenu.prevent="openTileMenu($event, ip)">
                   <span>{{ ip.octet }}</span>
                 </div>
               </div>
@@ -303,6 +304,23 @@
         </div>
       </el-tab-pane>
     </el-tabs>
+
+    <!-- IP 方块右键圆形菜单 -->
+    <div v-if="tileMenu.visible && tileMenu.row" class="tile-menu-mask" @click="closeTileMenu" @contextmenu.prevent="closeTileMenu">
+      <div class="tile-menu-origin" :style="{ left: tileMenu.x + 'px', top: tileMenu.y + 'px' }">
+        <div class="tile-menu-center" :title="`${tileMenu.row.ip_address}（点击关闭）`" @click.stop="closeTileMenu">
+          <span class="mono">{{ tileMenu.row.ip_address.split('.').slice(-1)[0] }}</span>
+          <small>IP</small>
+        </div>
+        <button v-for="(item, idx) in tileMenuItems" :key="item.key" type="button"
+                class="tile-menu-item" :class="{ primary: item.primary, danger: item.danger }"
+                :style="radialStyle(idx, tileMenuItems.length)" :title="item.label"
+                @click.stop="runTileMenu(item)">
+          <el-icon><component :is="item.icon" /></el-icon>
+          <span>{{ item.label }}</span>
+        </button>
+      </div>
+    </div>
 
     <!-- 网段新增/编辑 -->
     <el-dialog v-model="subnetDialog.visible" :title="subnetDialog.form.id ? '编辑网段' : '新增网段'" width="560px">
@@ -603,7 +621,7 @@
 import { computed, nextTick, onMounted, reactive, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { ElMessage, ElMessageBox } from 'element-plus'
-import { Refresh, Plus, Download, Upload, Search, Aim } from '@element-plus/icons-vue'
+import { Refresh, Plus, Download, Upload, Search, Aim, CopyDocument, View, Edit, Delete } from '@element-plus/icons-vue'
 import { get, post, put, del, qs, readTextFileAuto } from '../api'
 import { appState, refreshOverview } from '../store'
 
@@ -644,6 +662,33 @@ const mappingImportDialog = reactive({ visible: false, saving: false, network: '
 const mappingDialog = reactive({ visible: false, saving: false, form: {} })
 const mappingSelected = ref([])
 const allMatchingSelected = ref(false)
+const tileMenu = reactive({ visible: false, x: 0, y: 0, row: null })
+const tileMenuItems = computed(() => {
+  const row = tileMenu.row
+  if (!row) return []
+  const items = [
+    { key: 'trace', label: '终端追踪', icon: Aim, primary: true, run: () => traceTileIp(row) },
+    { key: 'copy', label: '复制 IP', icon: CopyDocument, run: () => copyIp(row.ip_address) },
+  ]
+  if (row.id) items.push({ key: 'detail', label: '详情', icon: View, run: () => openDetail(row.id) })
+  if (isAdmin.value) {
+    if (row.status === 'free') {
+      items.push({ key: 'allocate', label: '分配', icon: Edit, run: () => openAllocate(row) })
+    } else if (row.status === 'observed') {
+      items.push({ key: 'register', label: '登记归属', icon: Edit, run: () => openAllocate(row) })
+    } else if (['allocated', 'registered'].includes(row.status)
+      || (row.status === 'reserved' && row.source !== 'auto')) {
+      items.push({ key: 'edit', label: '编辑', icon: Edit, run: () => openEdit(row) })
+    }
+    if (row.id && row.status !== 'free' && row.status !== 'observed' && row.source !== 'auto') {
+      items.push({
+        key: 'release', label: row.status === 'registered' ? '删登记' : '释放', icon: Delete, danger: true,
+        run: () => releaseIp(row),
+      })
+    }
+  }
+  return items
+})
 const mappingTableRef = ref(null)
 let syncingMappingSelection = false
 const mappingSelectedCount = computed(() => (allMatchingSelected.value ? mappingTotal.value : mappingSelected.value.length))
@@ -702,6 +747,39 @@ function isSelected(ip) {
 }
 function selectTile(ip) {
   selectedTile.value = ip
+}
+function openTileMenu(ev, ip) {
+  ev.preventDefault()
+  selectTile(ip)
+  const pad = 170
+  tileMenu.x = Math.min(Math.max(ev.clientX, pad), window.innerWidth - pad)
+  tileMenu.y = Math.min(Math.max(ev.clientY, pad), window.innerHeight - pad)
+  tileMenu.row = ip
+  tileMenu.visible = true
+}
+function closeTileMenu() {
+  tileMenu.visible = false
+  tileMenu.row = null
+}
+function radialStyle(index, count) {
+  const n = Math.max(count, 1)
+  const angle = (-90 + (360 / n) * index) * Math.PI / 180
+  const radius = n <= 2 ? 84 : (n === 3 ? 92 : (n === 4 ? 96 : 104))
+  return {
+    left: `${Math.cos(angle) * radius}px`,
+    top: `${Math.sin(angle) * radius}px`,
+  }
+}
+function runTileMenu(item) {
+  const row = tileMenu.row
+  closeTileMenu()
+  if (item && row) item.run()
+}
+function traceTileIp(row) {
+  router.push({
+    path: '/terminal',
+    query: { q: row.ip_address, ...(row.network_name ? { network: row.network_name } : {}) },
+  })
 }
 function copyIp(text) {
   navigator.clipboard?.writeText(text).then(() => ElMessage.success('已复制 IP')).catch(() => {})
@@ -1755,6 +1833,97 @@ onMounted(async () => {
 }
 .ip-tile.is-gateway {
   box-shadow: inset 0 0 0 2px rgba(255, 255, 255, 0.8);
+}
+/* IP 方块右键圆形菜单 */
+.tile-menu-mask {
+  position: fixed;
+  inset: 0;
+  z-index: 3000;
+  background: rgba(15, 23, 42, 0.06);
+}
+.tile-menu-origin {
+  position: fixed;
+  width: 0;
+  height: 0;
+  z-index: 3001;
+}
+.tile-menu-center {
+  position: absolute;
+  left: 0;
+  top: 0;
+  width: 56px;
+  height: 56px;
+  border-radius: 50%;
+  transform: translate(-50%, -50%);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 1px;
+  background: #111827;
+  color: #fff;
+  font-size: 13px;
+  font-weight: 700;
+  line-height: 1.1;
+  box-shadow: 0 6px 18px rgba(15, 23, 42, 0.35);
+  cursor: pointer;
+  user-select: none;
+}
+.tile-menu-center small {
+  font-size: 10px;
+  font-weight: 400;
+  opacity: 0.75;
+}
+.tile-menu-item {
+  position: absolute;
+  transform: translate(-50%, -50%);
+  width: 68px;
+  height: 68px;
+  padding: 0;
+  border-radius: 50%;
+  border: 1px solid #dbeafe;
+  background: #ffffff;
+  color: #1f2937;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 3px;
+  font-size: 11px;
+  font-weight: 500;
+  line-height: 1.1;
+  cursor: pointer;
+  box-shadow: 0 4px 14px rgba(15, 23, 42, 0.18);
+  transition: transform 0.12s ease, box-shadow 0.12s ease, border-color 0.12s ease, color 0.12s ease;
+}
+.tile-menu-item .el-icon {
+  font-size: 19px;
+}
+.tile-menu-item:hover {
+  transform: translate(-50%, -50%) scale(1.08);
+  border-color: #93c5fd;
+  color: #2563eb;
+  box-shadow: 0 6px 20px rgba(37, 99, 235, 0.35);
+  z-index: 2;
+}
+.tile-menu-item.primary {
+  background: #2563eb;
+  border-color: #2563eb;
+  color: #ffffff;
+  box-shadow: 0 6px 20px rgba(37, 99, 235, 0.45);
+}
+.tile-menu-item.primary:hover {
+  background: #1d4ed8;
+  color: #ffffff;
+}
+.tile-menu-item.danger {
+  color: #dc2626;
+  border-color: #fecaca;
+}
+.tile-menu-item.danger:hover {
+  color: #b91c1c;
+  border-color: #fca5a5;
+  box-shadow: 0 6px 20px rgba(220, 38, 38, 0.25);
 }
 .ip-tile.selected {
   outline: 2px solid #111827;
