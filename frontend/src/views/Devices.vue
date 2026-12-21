@@ -64,9 +64,9 @@
           </el-table-column>
           <el-table-column prop="name" label="名称" min-width="150" show-overflow-tooltip />
           <el-table-column prop="ip" label="IP 地址" width="130" />
-          <el-table-column label="附属主 IP" width="136">
+          <el-table-column label="所属主设备" width="136">
             <template #default="{ row }">
-              <el-tag v-if="row.parent_ip" size="small" type="warning" effect="plain" class="mono" title="该 IP 是设备附属 IP：不参与采集与分析，拓扑中挂在其主 IP 节点上展示">{{ row.parent_ip }}</el-tag>
+              <el-tag v-if="row.parent_ip" size="small" type="warning" effect="plain" class="mono" title="该 IP 是主设备的附属 IP：不参与采集与分析，拓扑中挂在该主设备节点上展示">→ {{ row.parent_ip }}</el-tag>
               <span v-else class="muted">-</span>
             </template>
           </el-table-column>
@@ -200,9 +200,9 @@
         <el-form-item label="设备名称"><el-input v-model="deviceDialog.form.name" placeholder="设备名称（留空使用 IP；采集解析后自动替换为 sysname）" /></el-form-item>
         <el-form-item label="设备别名"><el-input v-model="deviceDialog.form.alias" maxlength="100" placeholder="友好的中文名称，例如 一楼机房核心交换机（可空；展示时优先使用）" /></el-form-item>
         <el-form-item label="IP 地址"><el-input v-model="deviceDialog.form.ip" placeholder="192.168.1.1" /></el-form-item>
-        <el-form-item label="附属主 IP">
+        <el-form-item label="所属主设备">
           <el-select v-model="deviceDialog.form.parent_ip" clearable filterable allow-create default-first-option
-            placeholder="留空表示独立设备；指定后该 IP 作为主 IP 的附属，不参与采集与分析" style="width: 100%">
+            placeholder="独立设备请留空；指定后本 IP 作为附属 IP 挂到该主设备，不参与采集与分析" style="width: 100%">
             <el-option v-for="d in dialogParentOptions" :key="d.ip" :label="`${d.alias || d.name || d.ip} (${d.ip})`" :value="d.ip" />
           </el-select>
         </el-form-item>
@@ -261,7 +261,7 @@
     <!-- CSV 导入导出 -->
     <el-dialog v-model="csvDlg.visible" title="导入设备 CSV" width="640px">
       <div class="muted" style="margin-bottom: 8px">
-        表头支持：<span class="mono">device_uid,ip,name,alias,vendor,device_type,description,network,is_locked,parent_ip</span>（ip 必填，其余可选；alias 为设备别名/友好中文名称；parent_ip 填写后该 IP 作为设备附属 IP 挂到指定主 IP；优先按 device_uid、其次按 IP 匹配已有设备，因此 IP 或名称变化仍更新同一设备；network 不存在时自动创建并关联）。
+        表头支持：<span class="mono">device_uid,ip,name,alias,vendor,device_type,description,network,is_locked,parent_ip</span>（ip 必填，其余可选；alias 为设备别名/友好中文名称；parent_ip 填写所属主设备的 IP 后，该 IP 作为附属 IP 挂到该主设备；优先按 device_uid、其次按 IP 匹配已有设备，因此 IP 或名称变化仍更新同一设备；network 不存在时自动创建并关联）。
       </div>
       <div class="toolbar-row" style="margin-bottom: 8px">
         <input type="file" accept=".csv,text/csv" @change="onCsvFile" />
@@ -416,12 +416,12 @@
     <el-dialog v-model="batchAttach.visible" title="标记为设备附属 IP" width="520px">
       <div class="muted" style="margin-bottom: 10px; line-height: 1.6">
         已选择 {{ selectedDevices.length }} 台设备（{{ selectedDevices.map((d) => d.ip).join('、') }}）。<br />
-        标记为附属 IP 后：不再对该 IP 进行采集和快照分析，不在网络拓扑图中单独成节点，而是在主 IP 节点上显示（主 IP 后面附带附属 IP）。
+        标记为附属 IP 后：这些 IP 归属于所选的主设备，不再参与采集与快照分析，不在网络拓扑图中单独成节点，而是在该主设备节点上显示（主 IP 后面附带附属 IP）。
       </div>
-      <el-form label-width="86px">
-        <el-form-item label="主 IP">
+      <el-form label-width="96px">
+        <el-form-item label="所属主设备">
           <el-select v-model="batchAttach.parent_ip" filterable allow-create default-first-option
-            placeholder="选择或输入主设备 IP" style="width: 100%">
+            placeholder="选择或输入主设备的 IP" style="width: 100%">
             <el-option v-for="d in attachParentOptions" :key="d.ip" :label="`${d.alias || d.name || d.ip} (${d.ip})`" :value="d.ip" />
           </el-select>
         </el-form-item>

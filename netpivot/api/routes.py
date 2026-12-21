@@ -356,7 +356,7 @@ def create_device(payload: dict[str, Any] = Body(...)):
         raise HTTPException(400, f"创建失败: {exc}") from exc
     _set_device_networks(did, payload.get("network_ids") or [])
     audit.log("新增设备", payload.get("name") or ip,
-              f"IP {ip}，设备标识 {uid}，厂商 {payload.get('vendor') or 'huawei'}" + (f"，附属主 IP {parent_ip}" if parent_ip else ""))
+              f"IP {ip}，设备标识 {uid}，厂商 {payload.get('vendor') or 'huawei'}" + (f"，所属主设备 {parent_ip}" if parent_ip else ""))
     return {"id": did, "device_uid": uid}
 
 
@@ -401,7 +401,7 @@ def update_device(did: int, payload: dict[str, Any] = Body(...)):
     if "network_ids" in payload:
         _set_device_networks(did, payload.get("network_ids") or [])
     audit.log("修改设备", payload.get("name") or ip,
-              f"IP {ip}" + (f"，附属主 IP {parent_ip}" if parent_ip else ""))
+              f"IP {ip}" + (f"，所属主设备 {parent_ip}" if parent_ip else ""))
     return {"ok": True}
 
 
@@ -454,7 +454,7 @@ def batch_devices(payload: dict[str, Any] = Body(...)):
         elif action == "attach":
             parent_ip = _validate_parent_ip(conn, payload.get("value"), child_ids=list(ids))
             conn.execute(f"UPDATE devices SET parent_ip=? WHERE id IN ({ph})", [parent_ip] + ids)
-            audit_args = ("批量标记附属IP", f"{len(ids)} 台设备", f"附属主 IP={parent_ip}")
+            audit_args = ("批量标记附属IP", f"{len(ids)} 台设备", f"所属主设备={parent_ip}")
         elif action == "detach":
             conn.execute(f"UPDATE devices SET parent_ip='' WHERE id IN ({ph})", ids)
             audit_args = ("批量取消附属IP", f"{len(ids)} 台设备", "恢复为独立设备")

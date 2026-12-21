@@ -22,7 +22,8 @@ _CSV_HEADER_MAP = {
     "description": "description", "描述": "description", "备注": "description",
     "network": "network", "网络": "network", "所属网络": "network",
     "is_locked": "is_locked", "锁定": "is_locked", "是否锁定": "is_locked",
-    "parent_ip": "parent_ip", "主ip": "parent_ip", "主 ip": "parent_ip", "附属主ip": "parent_ip",
+    "parent_ip": "parent_ip", "主ip": "parent_ip", "主 ip": "parent_ip", "主设备": "parent_ip",
+    "主设备ip": "parent_ip", "主设备 ip": "parent_ip", "所属主设备": "parent_ip", "附属主ip": "parent_ip",
 }
 
 
