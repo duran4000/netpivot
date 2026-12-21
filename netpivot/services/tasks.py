@@ -31,7 +31,7 @@ class Task:
             "log_count": len(self.logs),
         }
         if with_logs:
-            d["logs"] = self.logs[-500:]
+            d["logs"] = self.logs[-2000:]
         return d
 
 
@@ -66,8 +66,8 @@ class TaskManager:
         if not t:
             return
         t.logs.append({"ts": time.time(), "level": level, "text": text})
-        if len(t.logs) > 2000:
-            t.logs = t.logs[-1500:]
+        if len(t.logs) > 5000:
+            t.logs = t.logs[-4000:]
 
     def progress(self, task_id: str, value: int) -> None:
         t = self._tasks.get(task_id)

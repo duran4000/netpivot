@@ -80,9 +80,28 @@
           </template>
         </el-table-column>
         <el-table-column prop="details" label="详情" min-width="260" show-overflow-tooltip />
+        <el-table-column label="操作" width="70" fixed="right">
+          <template #default="{ row }">
+            <el-button link type="primary" size="small" @click="openLogDetail(row)">查看</el-button>
+          </template>
+        </el-table-column>
       </el-table>
       <div v-else class="muted" style="padding: 8px 2px">暂无采集日志，执行采集后可在这里查看结果。</div>
     </div>
+
+    <el-dialog v-model="logDetail.visible" title="采集日志详情" width="760px">
+      <div class="muted" style="margin-bottom: 8px">
+        网络 {{ logDetail.network }} · {{ logDetail.start }} ~ {{ logDetail.end }} · {{ logDetail.statusText }}
+      </div>
+      <pre class="collect-detail-box">{{ logDetail.details || '无详情' }}</pre>
+      <div class="muted" style="margin-top: 8px; font-size: 12px">
+        「完整日志」指向本次采集快照目录下的 collect.log，包含逐台连接过程、每条命令执行结果、重试与失败原因。
+      </div>
+      <template #footer>
+        <el-button :icon="CopyDocument" @click="copyLogDetail">复制详情</el-button>
+        <el-button @click="logDetail.visible = false">关闭</el-button>
+      </template>
+    </el-dialog>
 
     <div class="card card-pad">
       <div class="card-head" style="margin-bottom: 0">
@@ -224,12 +243,31 @@
 <script setup>
 import { onMounted, reactive, ref, watch } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
-import { Refresh, Plus, VideoPlay } from '@element-plus/icons-vue'
+import { Refresh, Plus, VideoPlay, CopyDocument } from '@element-plus/icons-vue'
 import { get, post, put, del } from '../api'
 import { appState, openTask } from '../store'
 
 const tasks = ref([])
 const logs = ref([])
+const logDetail = reactive({ visible: false, network: '', start: '', end: '', statusText: '', details: '' })
+function openLogDetail(row) {
+  Object.assign(logDetail, {
+    visible: true,
+    network: row.network_name || '-',
+    start: row.start_time || '-',
+    end: row.end_time || '-',
+    statusText: logStatusLabel(row.status),
+    details: row.details || '',
+  })
+}
+async function copyLogDetail() {
+  try {
+    await navigator.clipboard.writeText(logDetail.details || '')
+    ElMessage.success('采集日志详情已复制')
+  } catch {
+    ElMessage.info('复制失败，请手动选择文本复制')
+  }
+}
 const profiles = ref([])
 const commands = ref({})
 const configuredNetworks = ref([])
@@ -486,6 +524,19 @@ onMounted(loadAll)
 </script>
 
 <style scoped>
+.collect-detail-box {
+  margin: 0;
+  max-height: 56vh;
+  overflow: auto;
+  background: #0b1220;
+  color: #dbeafe;
+  border-radius: 8px;
+  padding: 12px;
+  font-size: 12px;
+  line-height: 1.65;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
 .dev-opt-row {
   display: flex;
   align-items: center;

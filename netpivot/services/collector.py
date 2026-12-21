@@ -4,6 +4,7 @@ from __future__ import annotations
 import datetime
 import json
 import re
+import threading
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
@@ -27,6 +28,7 @@ def get_collection_devices(network_name: str) -> list[dict[str, Any]]:
                   COALESCE(c.username, def_c.username) AS username,
                   COALESCE(c.password, def_c.password) AS password,
                   COALESCE(c.secret, def_c.secret) AS secret,
+                  COALESCE(c.name, def_c.name, '') AS credential_name,
                   d.name, d.description
            FROM devices d
            JOIN network_devices nd ON d.id = nd.device_id
@@ -292,9 +294,17 @@ def _collect_one(dev: dict[str, Any], out_dir: Path, abstract_commands: list[str
     conn = None
     full_output = ""
     notes: list[str] = []
+    port = 22 if protocol == "ssh" else 23
+    safe_target = f"{protocol.upper()}:{ip}:{port}，用户 {username}，device_type={device_type}"
     try:
         report_stage(0.3, "connecting")
-        conn = ConnectHandler(**device_params)
+        log("info", f"[{ip}] 开始连接（{safe_target}，凭证 {dev.get('credential_name') or 'default'}）")
+        try:
+            conn = ConnectHandler(**device_params)
+        except Exception as exc:  # noqa: BLE001
+            msg = f"连接失败（{safe_target}）: {exc}"
+            log("error", f"[{ip}] {msg}")
+            return False, ip, msg
         report_stage(0.42, "connected")
         # 认证失败检查
         try:
@@ -311,6 +321,7 @@ def _collect_one(dev: dict[str, Any], out_dir: Path, abstract_commands: list[str
                 conn.enable()
             except Exception as exc:  # noqa: BLE001
                 notes.append(f"enable 失败: {exc}")
+                log("warning", f"[{ip}] enable 提权失败: {exc}")
         # 关闭分页
         no_paging = V.NO_PAGING_COMMANDS.get(vendor_key)
         if no_paging:
@@ -361,37 +372,54 @@ def _collect_one(dev: dict[str, Any], out_dir: Path, abstract_commands: list[str
                 except Exception:
                     pass
                 time.sleep(2)
-                conn = ConnectHandler(**device_params)
-                if secret:
-                    try:
-                        conn.enable()
-                    except Exception:
-                        pass
-                if no_paging:
-                    try:
-                        conn.send_command_timing(no_paging, read_timeout=10)
-                    except Exception:
-                        pass
                 try:
-                    prompt = conn.find_prompt()
-                except Exception:
-                    prompt = ""
+                    conn = ConnectHandler(**device_params)
+                    if secret:
+                        try:
+                            conn.enable()
+                        except Exception:
+                            pass
+                    if no_paging:
+                        try:
+                            conn.send_command_timing(no_paging, read_timeout=10)
+                        except Exception:
+                            pass
+                    try:
+                        prompt = conn.find_prompt()
+                    except Exception:
+                        prompt = ""
+                except Exception as exc3:  # noqa: BLE001
+                    reason = f"命令 '{cmd}' 执行异常（{exc}），重连失败: {exc3}"
+                    notes.append(reason)
+                    log("error", f"[{ip}] {reason}")
+                    if full_output:
+                        full_output += "\n"
+                    full_output += f"{prompt}{cmd}\n!!! {reason}，后续命令中止 !!!\n"
+                    break
                 try:
                     output = _send_with_paging(conn, cmd, read_timeout=60, manual_only=manual_paging)
                 except Exception as exc2:  # noqa: BLE001
                     output = f"!!! 命令 '{cmd}' 执行失败: {exc2} !!!"
-                    notes.append(f"命令失败: {cmd}")
+                    notes.append(f"命令 '{cmd}' 执行失败（重试后仍失败）: {exc2}")
+                    log("error", f"[{ip}] 命令 '{cmd}' 重试后仍失败: {exc2}")
             fail = _auth_failed(output)
             if fail:
-                return False, ip, f"执行 '{cmd}' 时检测到认证失败（{fail}）"
+                msg = f"执行 '{cmd}' 时检测到认证失败（{fail}）"
+                log("error", f"[{ip}] {msg}")
+                return False, ip, msg
             if full_output:
                 full_output += "\n"
             full_output += f"{prompt}{cmd}\n{output}\n"
             report_stage(0.42 + 0.55 * ((idx + 1) / total_cmds), f"done:{idx + 1}/{total_cmds}:{cmd}")
         report_stage(0.98, "writing")
-        return True, ip, "；".join(notes) if notes else "采集成功"
+        msg = "；".join(notes) if notes else "采集成功"
+        if notes:
+            log("warning", f"[{ip}] 采集完成但存在异常: {msg}")
+        return True, ip, msg
     except Exception as exc:  # noqa: BLE001
-        return False, ip, f"连接/采集失败: {exc}"
+        msg = f"采集失败（{safe_target}）: {exc}"
+        log("error", f"[{ip}] {msg}")
+        return False, ip, msg
     finally:
         try:
             if conn:
@@ -401,7 +429,11 @@ def _collect_one(dev: dict[str, Any], out_dir: Path, abstract_commands: list[str
         try:
             if full_output:
                 out_dir.mkdir(parents=True, exist_ok=True)
-                (out_dir / f"{ip}.txt").write_text(full_output, encoding="utf-8")
+                target = out_dir / f"{ip}.txt"
+                target.write_text(full_output, encoding="utf-8")
+                log("info", f"[{ip}] 快照已写入 {target.name}（{len(full_output)} 字符）")
+            else:
+                log("warning", f"[{ip}] 未生成快照文件（未获取到任何命令输出）")
         except Exception as exc:  # noqa: BLE001
             log("error", f"[{ip}] 写入快照失败: {exc}")
 
@@ -425,17 +457,36 @@ def run_collection(task_id: str, network_name: str, profile_key: str = "full_sna
     ts = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
     out_dir = get_snapshot_root() / network_name / f"{ts}_{profile_key}"
     out_dir.mkdir(parents=True, exist_ok=True)
+    log_path = out_dir / "collect.log"
+    log_lock = threading.Lock()
+
+    def persist_log(level: str, msg: str) -> None:
+        """所有采集日志同时落盘到快照目录 collect.log，任务被清理或服务重启后仍可追溯。"""
+        try:
+            line = f"{datetime.datetime.now().strftime('%Y-%m-%d %H:%M:%S')} [{level.upper()}] {msg}\n"
+            with log_lock, open(log_path, "a", encoding="utf-8") as f:
+                f.write(line)
+        except Exception:  # noqa: BLE001
+            pass
+
+    base_log = lambda lvl, msg: task_manager.log(task_id, msg, lvl)  # noqa: E731
+
+    def log(lvl: str, msg: str) -> None:  # noqa: F811
+        base_log(lvl, msg)
+        persist_log(lvl, msg)
+
     auto_lldp = db.get_setting("auto_enable_lldp", "false").lower() == "true"
     total = len(devices)
-    log("info", f"开始采集网络【{network_name}】共 {total} 台设备，模板: {profile['name']}")
+    workers = max(1, min(max_workers, total))
+    log("info", f"开始采集网络【{network_name}】共 {total} 台设备，模板: {profile['name']}（并发 {workers}）")
     log("info", f"快照输出目录: {out_dir}")
+    log("info", f"完整采集日志: {log_path}（自动开启 LLDP: {'是' if auto_lldp else '否'}）")
     task_manager.progress(task_id, 2)
 
     start_time = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-    success = failed = 0
+    success = failed = partial = 0
     details: list[str] = []
-    workers = max(1, min(max_workers, total))
-    import threading
+    durations: dict[str, float] = {}
 
     progress_lock = threading.Lock()
     stages: dict[str, float] = {d.get("ip", "?"): 0.0 for d in devices}
@@ -465,8 +516,14 @@ def run_collection(task_id: str, network_name: str, profile_key: str = "full_sna
             counters["started"] += 1
             stages[ip] = 0.25
         task_manager.progress(task_id, _calc_progress())
-        log("info", f"正在采集 {ip} …")
-        return _collect_one(d, out_dir, profile["commands"], auto_lldp, log, on_stage=_on_stage)
+        log("info", f"正在采集 {ip} …（厂商 {d.get('vendor') or 'huawei'}，协议 {(d.get('protocol') or 'telnet').upper()}，"
+                    f"名称 {d.get('name') or '-'}，凭证 {d.get('credential_name') or 'default'}）")
+        t0 = time.time()
+        try:
+            return _collect_one(d, out_dir, profile["commands"], auto_lldp, log, on_stage=_on_stage)
+        finally:
+            with progress_lock:
+                durations[ip] = round(time.time() - t0, 1)
 
     stop_heartbeat = threading.Event()
 
@@ -492,13 +549,22 @@ def run_collection(task_id: str, network_name: str, profile_key: str = "full_sna
                     ok, ip, msg = fut.result()
                 except Exception as exc:  # noqa: BLE001
                     ok, ip, msg = False, d.get("ip", "?"), str(exc)
+                dur = durations.get(ip, 0)
                 if ok:
                     success += 1
-                    log("success", f"[{done}/{total}] {ip} 采集成功")
+                    if msg and msg != "采集成功":
+                        partial += 1
+                        log("warning", f"[{done}/{total}] {ip} 采集完成（存在异常/部分失败，耗时 {dur}s）: {msg}")
+                        details.append(f"[完成·部分异常] {ip}（耗时 {dur}s）: {msg}")
+                    else:
+                        log("success", f"[{done}/{total}] {ip} 采集成功（耗时 {dur}s）")
+                        details.append(f"[成功] {ip}（耗时 {dur}s）")
                 else:
                     failed += 1
-                    log("error", f"[{done}/{total}] {ip} 采集失败: {msg}")
-                details.append(f"{ip}: {'Success' if ok else 'Failed - ' + msg}")
+                    session_name = f"{ip}_session.log"
+                    extra = f" | 会话日志: {session_name}" if (out_dir / session_name).exists() else " | 无会话日志"
+                    log("error", f"[{done}/{total}] {ip} 采集失败（耗时 {dur}s）: {msg}{extra}")
+                    details.append(f"[失败] {ip}（耗时 {dur}s）: {msg}{extra}")
                 with progress_lock:
                     counters["done"] = done
                     stages[d.get("ip", "?")] = 1.0
@@ -509,24 +575,32 @@ def run_collection(task_id: str, network_name: str, profile_key: str = "full_sna
     task_manager.progress(task_id, 100)
     end_time = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     status = "success" if failed == 0 else ("partial" if success > 0 else "failed")
+    detail_text = "\n".join([
+        f"快照目录: {out_dir}",
+        f"完整日志: {log_path}",
+        *details,
+    ])
     try:
         with db.session() as conn:
             conn.execute(
                 "INSERT INTO backup_logs(task_id, network_name, start_time, end_time, status, details) VALUES (?,?,?,?,?,?)",
-                (int(backup_task_id or 0), network_name, start_time, end_time, status, "\n".join(details)),
+                (int(backup_task_id or 0), network_name, start_time, end_time, status, detail_text),
             )
-    except Exception:
-        pass
+    except Exception as exc:  # noqa: BLE001
+        log("error", f"写入采集历史失败: {exc}")
     msg = f"采集完成：成功 {success}，失败 {failed}"
+    if partial:
+        msg = f"采集完成：成功 {success}（其中部分异常 {partial}），失败 {failed}"
     log("info", msg)
+    log("info", f"完整采集日志已保存: {log_path}")
     try:
         from . import alerts
 
         if failed > 0:
-            fail_lines = [d for d in details if "Failed" in d][:10]
+            fail_lines = [d for d in details if d.startswith("[失败]")][:10]
             alerts.create(network_name, "collection_failed",
                           f"{network_name} 采集失败 {failed} 台设备",
-                          f"本次采集成功 {success}，失败 {failed}\n" + "\n".join(fail_lines),
+                          f"本次采集成功 {success}，失败 {failed}\n完整日志: {log_path}\n" + "\n".join(fail_lines),
                           severity="warning" if success > 0 else "critical",
                           object_type="network", object_id=network_name,
                           fingerprint=f"{network_name}|collection_failed")
@@ -535,7 +609,8 @@ def run_collection(task_id: str, network_name: str, profile_key: str = "full_sna
     except Exception:  # noqa: BLE001
         pass
     return {"success": failed == 0 or success > 0, "message": msg,
-            "result": {"success": success, "failed": failed, "dir": str(out_dir), "status": status}}
+            "result": {"success": success, "failed": failed, "partial": partial,
+                       "dir": str(out_dir), "log_file": str(log_path), "status": status}}
 
 
 def plan_commands(vendor: str, protocol: str, profile_key: str) -> list[dict[str, str]]:

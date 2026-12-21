@@ -3194,6 +3194,112 @@ class BatchDeviceTests(unittest.TestCase):
                     db.execute("DELETE FROM networks WHERE id = ?", (nid,))
 
 
+class CollectionLoggingTests(unittest.TestCase):
+    """批量采集日志完整性：collect.log 落盘、失败/部分失败原因持久化到任务日志与采集历史。"""
+
+    def test_batch_collection_persists_full_log_and_failure_details(self):
+        import shutil
+        import tempfile
+        import uuid
+        from pathlib import Path
+        from unittest import mock
+        from netpivot import db
+        from netpivot.services import collector as col
+        from netpivot.services.tasks import task_manager
+
+        db.init_db()
+        net = f"UTLOG_{uuid.uuid4().hex[:6]}"
+        old_root = db.get_setting("snapshot_root", "")
+        tmp = Path(tempfile.mkdtemp(prefix="np_collectlog_"))
+        db.set_setting("snapshot_root", str(tmp))
+        devs = [
+            {"ip": "10.94.1.1", "vendor": "huawei", "protocol": "telnet", "username": "u", "password": "p",
+             "secret": "", "credential_name": "credA", "name": "SW1", "description": ""},
+            {"ip": "10.94.1.2", "vendor": "huawei", "protocol": "telnet", "username": "u", "password": "p",
+             "secret": "", "credential_name": "credA", "name": "SW2", "description": ""},
+        ]
+
+        def fake_collect(dev, out_dir, commands, auto_lldp, log, on_stage=None):
+            ip = dev["ip"]
+            if on_stage:
+                on_stage(ip, 0.42, "connected")
+                on_stage(ip, 0.9, "done:1/1:display version")
+            if ip.endswith(".1"):
+                msg = "连接失败（TELNET:10.94.1.1:23，用户 u，device_type=huawei_telnet）: Authentication timeout"
+                log("error", f"[{ip}] {msg}")
+                return False, ip, msg
+            msg = "命令 'show version' 重试后仍失败: Read timeout"
+            log("warning", f"[{ip}] 采集完成但存在异常: {msg}")
+            return True, ip, msg
+
+        try:
+            task = task_manager.create("collect", "日志完整性测试", {"network": net})
+            with mock.patch.object(col, "get_collection_devices", return_value=devs), \
+                    mock.patch.object(col, "_collect_one", side_effect=fake_collect):
+                res = col.run_collection(task.id, net, "full_snapshot", max_workers=1)
+            self.assertTrue(res["success"])
+            result = res["result"]
+            self.assertEqual(result["success"], 1)
+            self.assertEqual(result["failed"], 1)
+            self.assertEqual(result["partial"], 1)
+            out_dir = Path(result["dir"])
+            log_file = out_dir / "collect.log"
+            self.assertTrue(log_file.exists())
+            log_text = log_file.read_text(encoding="utf-8")
+            for expect in ("开始采集网络", "完整采集日志", "10.94.1.1", "Authentication timeout", "10.94.1.2",
+                           "重试后仍失败: Read timeout", "部分异常", "采集完成：成功 1（其中部分异常 1），失败 1"):
+                self.assertIn(expect, log_text)
+            row = db.query_one("SELECT * FROM backup_logs WHERE network_name = ? ORDER BY id DESC LIMIT 1", (net,))
+            self.assertIsNotNone(row)
+            self.assertIn(f"完整日志: {log_file}", row["details"])
+            self.assertIn("[失败] 10.94.1.1", row["details"])
+            self.assertIn("Authentication timeout", row["details"])
+            self.assertIn("[完成·部分异常] 10.94.1.2", row["details"])
+            self.assertIn("重试后仍失败: Read timeout", row["details"])
+            task_logs = task_manager.get(task.id).to_dict()["logs"]
+            texts = "\n".join(x["text"] for x in task_logs)
+            self.assertIn("Authentication timeout", texts)
+            self.assertIn("存在异常/部分失败", texts)
+        finally:
+            db.set_setting("snapshot_root", old_root)
+            db.execute("DELETE FROM backup_logs WHERE network_name = ?", (net,))
+            db.execute("DELETE FROM alerts WHERE network_name = ?", (net,))
+            shutil.rmtree(tmp, ignore_errors=True)
+
+    def test_collect_one_connect_failure_logs_safe_context(self):
+        import shutil
+        import tempfile
+        from pathlib import Path
+        from unittest import mock
+        from netpivot import db
+        from netpivot.services import collector as col
+
+        db.init_db()
+        events: list[tuple[str, str]] = []
+
+        def log(level, msg):
+            events.append((level, msg))
+
+        dev = {"ip": "10.94.2.9", "vendor": "huawei", "protocol": "telnet", "username": "opuser",
+               "password": "SuperSecret!123", "secret": "", "credential_name": "credA",
+               "name": "SWX", "description": ""}
+        tmp = Path(tempfile.mkdtemp(prefix="np_collectfail_"))
+        try:
+            with mock.patch("netmiko.ConnectHandler", side_effect=Exception("TCP connection timeout")):
+                ok, ip, msg = col._collect_one(dev, tmp, ["get_version"], False, log)
+            self.assertFalse(ok)
+            self.assertIn("连接失败", msg)
+            self.assertIn("TCP connection timeout", msg)
+            self.assertIn("TELNET:10.94.2.9:23", msg)
+            self.assertIn("opuser", msg)
+            all_text = msg + "\n" + "\n".join(m for _, m in events)
+            self.assertIn("凭证 credA", all_text)
+            self.assertNotIn("SuperSecret!123", all_text)
+            self.assertTrue(any(lvl == "error" and "连接失败" in m for lvl, m in events))
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
+
 @unittest.skipUnless(REAL_SNAPSHOTS is not None and REAL_SNAPSHOTS.exists(),
                      "未设置 NETPIVOT_REAL_SNAPSHOTS 或目录不存在，跳过真实快照解析测试")
 class RealSnapshotTests(unittest.TestCase):
