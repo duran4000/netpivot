@@ -273,8 +273,8 @@ def ensure_demo_devices(network_name: str = DEMO_NETWORK) -> int:
                 did = row["id"]
             else:
                 cur = conn.execute(
-                    "INSERT INTO devices(name, ip, vendor, description, device_type) VALUES (?,?,?,?,?)",
-                    (name, ip, vendor, desc, dtype),
+                    "INSERT INTO devices(name, ip, device_uid, vendor, description, device_type) VALUES (?,?,?,?,?,?)",
+                    (name, ip, db.new_device_uid(), vendor, desc, dtype),
                 )
                 did = cur.lastrowid
             conn.execute("INSERT OR IGNORE INTO network_devices(network_id, device_id) VALUES (?,?)", (nid, did))

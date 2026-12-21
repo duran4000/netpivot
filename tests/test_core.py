@@ -2766,6 +2766,88 @@ class PlatformFeatureTests(unittest.TestCase):
                 db.execute("DELETE FROM device_exec_sessions WHERE id = ?", (sid,))
 
 
+class DeviceIdentityTests(unittest.TestCase):
+    """设备唯一标识（device_uid 不可变）与解析后自动回填 sysname。"""
+
+    def test_parse_renames_device_and_uid_stable(self):
+        import uuid
+        from fastapi.testclient import TestClient
+        from netpivot import db
+        from netpivot.app import app
+        from netpivot.core import sync
+
+        with TestClient(app) as c:
+            ah = OpsFeatureTests._admin(c)
+            net = f"UTID_{uuid.uuid4().hex[:6]}"
+            ip = "10.80.1.1"
+            did = None
+            try:
+                nid = c.post("/api/networks", json={"name": net}, headers=ah).json()["id"]
+                dres = c.post("/api/devices", json={
+                    "name": ip, "ip": ip, "vendor": "huawei", "network_ids": [nid],
+                }, headers=ah)
+                self.assertEqual(dres.status_code, 200, dres.text)
+                did = dres.json()["id"]
+                uid = dres.json()["device_uid"]
+                self.assertRegex(uid, r"^NP-[0-9A-F]{12}$")
+                # 解析写入后，设备名称自动替换为 sysname，设备标识不变
+                result = {
+                    "network_name": net, "device_ip": ip, "vendor": "huawei",
+                    "asset": {"hostname": "OA-CORE-NEW", "vendor": "huawei", "model": "S5720",
+                              "serial_number": "SN123"},
+                    "lldp": [], "arp": [], "mac": [], "route": [], "interfaces": [], "stp": [], "issues": [],
+                }
+                sync.save_parsed_result(result, source_file="test.txt", run_id=0)
+                dev = db.query_one("SELECT * FROM devices WHERE id = ?", (did,))
+                self.assertEqual(dev["name"], "OA-CORE-NEW")
+                self.assertEqual(dev["device_uid"], uid)
+                # 修改 IP / 名称后 UID 保持不变
+                new_ip = "10.80.1.2"
+                upd = c.put(f"/api/devices/{did}", json={
+                    "name": "手工改名", "ip": new_ip, "vendor": "huawei", "network_ids": [nid],
+                }, headers=ah)
+                self.assertEqual(upd.status_code, 200, upd.text)
+                dev = db.query_one("SELECT * FROM devices WHERE id = ?", (did,))
+                self.assertEqual(dev["device_uid"], uid)
+                self.assertEqual(dev["ip"], new_ip)
+                # IP 冲突校验
+                other = c.post("/api/devices", json={
+                    "name": "OTHER", "ip": "10.80.1.3", "network_ids": [nid],
+                }, headers=ah).json()
+                conflict = c.put(f"/api/devices/{did}", json={
+                    "name": "x", "ip": "10.80.1.3", "vendor": "huawei",
+                }, headers=ah)
+                self.assertEqual(conflict.status_code, 400)
+                db.execute("DELETE FROM network_devices WHERE device_id = ?", (other["id"],))
+                db.execute("DELETE FROM devices WHERE id = ?", (other["id"],))
+                # CSV 导出包含 device_uid；导入凭 device_uid 在 IP/名称变化时仍更新同一设备
+                exp = c.get(f"/api/assets/devices/export?network={net}", headers=ah).text
+                self.assertIn("device_uid", exp.splitlines()[0])
+                self.assertIn(uid, exp)
+                csv_text = f"device_uid,ip,name,description\n{uid},10.80.1.9,CSV-改名,换IP改名\n"
+                imp = c.post("/api/assets/devices/import", json={"csv": csv_text}, headers=ah)
+                self.assertEqual(imp.status_code, 200, imp.text)
+                st = imp.json()
+                self.assertEqual(st["updated"], 1)
+                self.assertEqual(st["created"], 0)
+                dev = db.query_one("SELECT * FROM devices WHERE id = ?", (did,))
+                self.assertEqual(dev["ip"], "10.80.1.9")
+                self.assertEqual(dev["name"], "CSV-改名")
+                self.assertEqual(dev["device_uid"], uid)
+            finally:
+                db.execute("DELETE FROM device_assets WHERE network_name = ?", (net,))
+                db.execute("DELETE FROM change_events WHERE network_name = ?", (net,))
+                db.execute("DELETE FROM alerts WHERE network_name = ?", (net,))
+                if did:
+                    db.execute("DELETE FROM network_devices WHERE device_id = ?", (did,))
+                    db.execute("DELETE FROM devices WHERE id = ?", (did,))
+                db.execute("DELETE FROM devices WHERE ip IN ('10.80.1.3','10.80.1.9')")
+                n = db.query_one("SELECT id FROM networks WHERE name = ?", (net,))
+                if n:
+                    db.execute("DELETE FROM network_devices WHERE network_id = ?", (n["id"],))
+                    db.execute("DELETE FROM networks WHERE id = ?", (n["id"],))
+
+
 @unittest.skipUnless(REAL_SNAPSHOTS is not None and REAL_SNAPSHOTS.exists(),
                      "未设置 NETPIVOT_REAL_SNAPSHOTS 或目录不存在，跳过真实快照解析测试")
 class RealSnapshotTests(unittest.TestCase):

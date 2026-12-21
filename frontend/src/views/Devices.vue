@@ -52,6 +52,12 @@
           <el-table-column type="selection" width="42" />
           <el-table-column prop="name" label="名称" min-width="150" show-overflow-tooltip />
           <el-table-column prop="ip" label="IP 地址" width="130" />
+          <el-table-column label="设备标识（唯一）" width="160">
+            <template #default="{ row }">
+              <span v-if="row.device_uid" class="mono uid-text" title="设备唯一标识，IP / 名称变化不改变；点击复制" @click="copyUid(row.device_uid)">{{ row.device_uid }}</span>
+              <span v-else class="muted">-</span>
+            </template>
+          </el-table-column>
           <el-table-column prop="vendor" label="厂商" width="90" />
           <el-table-column label="角色" width="96">
             <template #default="{ row }">
@@ -167,7 +173,10 @@
     <!-- 设备弹窗 -->
     <el-dialog v-model="deviceDialog.visible" :title="deviceDialog.form.id ? '编辑设备' : '新建设备'" width="560px">
       <el-form label-width="96px">
-        <el-form-item label="设备名称"><el-input v-model="deviceDialog.form.name" placeholder="设备名称（留空使用 IP）" /></el-form-item>
+        <el-form-item v-if="deviceDialog.form.id" label="设备标识">
+          <el-input :model-value="deviceDialog.form.device_uid" readonly class="mono" title="设备唯一标识（不可修改），点击可复制" @focus="copyUid(deviceDialog.form.device_uid)" />
+        </el-form-item>
+        <el-form-item label="设备名称"><el-input v-model="deviceDialog.form.name" placeholder="设备名称（留空使用 IP；采集解析后自动替换为 sysname）" /></el-form-item>
         <el-form-item label="IP 地址"><el-input v-model="deviceDialog.form.ip" placeholder="192.168.1.1" /></el-form-item>
         <el-form-item label="厂商">
           <el-select v-model="deviceDialog.form.vendor" filterable allow-create default-first-option style="width: 100%">
@@ -224,7 +233,7 @@
     <!-- CSV 导入导出 -->
     <el-dialog v-model="csvDlg.visible" title="导入设备 CSV" width="640px">
       <div class="muted" style="margin-bottom: 8px">
-        表头支持：<span class="mono">ip,name,vendor,device_type,description,network,is_locked</span>（ip 必填，其余可选；network 不存在时自动创建并关联；相同 IP 将更新已有设备）。
+        表头支持：<span class="mono">device_uid,ip,name,vendor,device_type,description,network,is_locked</span>（ip 必填，其余可选；优先按 device_uid、其次按 IP 匹配已有设备，因此 IP 或名称变化仍更新同一设备；network 不存在时自动创建并关联）。
       </div>
       <div class="toolbar-row" style="margin-bottom: 8px">
         <input type="file" accept=".csv,text/csv" @change="onCsvFile" />
@@ -450,11 +459,20 @@ function openDeviceDialog(row) {
     deviceDialog.form = { ...row, is_locked: !!row.is_locked, network_ids: [...(row.network_ids || [])] }
   } else {
     deviceDialog.form = {
-      name: '', ip: '', vendor: 'huawei', device_type: 'access', credential_id: null,
+      name: '', ip: '', device_uid: '', vendor: 'huawei', device_type: 'access', credential_id: null,
       network_ids: networks.value[0] ? [networks.value[0].id] : [], is_locked: false, description: '',
     }
   }
   deviceDialog.visible = true
+}
+async function copyUid(uid) {
+  if (!uid) return
+  try {
+    await navigator.clipboard.writeText(uid)
+    ElMessage.success(`已复制设备标识：${uid}`)
+  } catch {
+    ElMessage.info(`设备标识：${uid}`)
+  }
 }
 async function saveDevice() {
   const f = deviceDialog.form
@@ -532,6 +550,13 @@ onMounted(loadAll)
 </script>
 
 <style scoped>
+.uid-text {
+  cursor: pointer;
+  color: #2563eb;
+  font-size: 12px;
+  letter-spacing: 0.2px;
+}
+.uid-text:hover { text-decoration: underline; }
 .flow-strip {
   display: flex;
   align-items: center;

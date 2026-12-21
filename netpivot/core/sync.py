@@ -112,6 +112,16 @@ def save_parsed_result(result: dict[str, Any], source_file: str = "", run_id: in
             (net, ip, asset.get("hostname", "Unknown"), asset.get("vendor", ""), asset.get("model", ""),
              asset.get("serial_number", ""), asset.get("software_version", ""), asset.get("uptime", ""), source_file),
         )
+        # 采集解析后，用设备自身 sysname（hostname）自动回填设备管理列表中的名称
+        hostname = (asset.get("hostname") or "").strip()
+        if hostname and hostname.lower() not in ("unknown", "-", "none", "null"):
+            conn.execute(
+                """UPDATE devices SET name = ? WHERE ip = ? AND id IN (
+                       SELECT nd.device_id FROM network_devices nd
+                       JOIN networks n ON n.id = nd.network_id
+                       WHERE n.name = ?)""",
+                (hostname, ip, net),
+            )
         conn.executemany(
             """INSERT INTO lldp_neighbors(network_name, device_ip, local_interface, remote_device_name,
                remote_interface, remote_ip, remote_chassis, remote_vendor_hint, remote_model_hint)

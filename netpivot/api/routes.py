@@ -265,8 +265,8 @@ def list_devices(network_id: int | None = None, q: str = ""):
         where.append("nd.network_id = ?")
         params.append(network_id)
     if q:
-        where.append("(d.name LIKE ? OR d.ip LIKE ? OR d.vendor LIKE ? OR d.description LIKE ?)")
-        params.extend([f"%{q}%"] * 4)
+        where.append("(d.name LIKE ? OR d.ip LIKE ? OR d.vendor LIKE ? OR d.description LIKE ? OR d.device_uid LIKE ?)")
+        params.extend([f"%{q}%"] * 5)
     if where:
         sql += " WHERE " + " AND ".join(where)
     sql += " ORDER BY d.ip"
@@ -286,19 +286,20 @@ def create_device(payload: dict[str, Any] = Body(...)):
     ip = (payload.get("ip") or "").strip()
     if not ip:
         raise HTTPException(400, "设备 IP 不能为空")
+    uid = db.new_device_uid()
     try:
         did = db.execute(
-            """INSERT INTO devices(name, ip, vendor, credential_id, description, is_locked, device_type)
-               VALUES (?,?,?,?,?,?,?)""",
-            (payload.get("name") or ip, ip, payload.get("vendor") or "huawei",
+            """INSERT INTO devices(name, ip, device_uid, vendor, credential_id, description, is_locked, device_type)
+               VALUES (?,?,?,?,?,?,?,?)""",
+            (payload.get("name") or ip, ip, uid, payload.get("vendor") or "huawei",
              payload.get("credential_id") or None, payload.get("description", ""),
              1 if payload.get("is_locked") else 0, payload.get("device_type") or "access"),
         )
     except Exception as exc:  # noqa: BLE001
         raise HTTPException(400, f"创建失败: {exc}") from exc
     _set_device_networks(did, payload.get("network_ids") or [])
-    audit.log("新增设备", payload.get("name") or ip, f"IP {ip}，厂商 {payload.get('vendor') or 'huawei'}")
-    return {"id": did}
+    audit.log("新增设备", payload.get("name") or ip, f"IP {ip}，设备标识 {uid}，厂商 {payload.get('vendor') or 'huawei'}")
+    return {"id": did, "device_uid": uid}
 
 
 def _set_device_networks(device_id: int, network_ids: list[int]) -> None:
@@ -310,16 +311,23 @@ def _set_device_networks(device_id: int, network_ids: list[int]) -> None:
 
 @router.put("/devices/{did}")
 def update_device(did: int, payload: dict[str, Any] = Body(...)):
+    ip = (payload.get("ip") or "").strip()
+    if not ip:
+        raise HTTPException(400, "设备 IP 不能为空")
+    conflict = db.query_one("SELECT id, name FROM devices WHERE ip = ? AND id <> ?", (ip, did))
+    if conflict:
+        raise HTTPException(400, f"IP {ip} 已被设备「{conflict.get('name') or conflict['id']}」占用")
+    # 修改 IP / 名称不会改变设备标识（device_uid 创建后保持不可变）
     db.execute(
         """UPDATE devices SET name=?, ip=?, vendor=?, credential_id=?, description=?, is_locked=?, device_type=?
            WHERE id=?""",
-        (payload.get("name") or payload.get("ip", ""), payload.get("ip", ""), payload.get("vendor") or "huawei",
+        (payload.get("name") or ip, ip, payload.get("vendor") or "huawei",
          payload.get("credential_id") or None, payload.get("description", ""),
          1 if payload.get("is_locked") else 0, payload.get("device_type") or "access", did),
     )
     if "network_ids" in payload:
         _set_device_networks(did, payload.get("network_ids") or [])
-    audit.log("修改设备", payload.get("name") or payload.get("ip", ""), f"IP {payload.get('ip', '')}")
+    audit.log("修改设备", payload.get("name") or ip, f"IP {ip}")
     return {"ok": True}
 
 
@@ -822,10 +830,10 @@ def import_legacy(payload: dict[str, Any] = Body(...)):
                     dtype = (d.get("device_type") if has_type else None) or "access"
                     locked = (d.get("is_locked") if has_lock else 0) or 0
                     cur = conn.execute(
-                        """INSERT INTO devices(name, ip, vendor, credential_id, description, is_locked, device_type)
-                           VALUES (?,?,?,?,?,?,?)""",
-                        (d.get("name") or d.get("ip"), d.get("ip"), d.get("vendor") or "huawei",
-                         cred_id, d.get("description") or "", locked, dtype),
+                        """INSERT INTO devices(name, ip, device_uid, vendor, credential_id, description, is_locked, device_type)
+                           VALUES (?,?,?,?,?,?,?,?)""",
+                        (d.get("name") or d.get("ip"), d.get("ip"), db.new_device_uid(),
+                         d.get("vendor") or "huawei", cred_id, d.get("description") or "", locked, dtype),
                     )
                     dev_map[d["id"]] = cur.lastrowid
                     stats["devices"] += 1

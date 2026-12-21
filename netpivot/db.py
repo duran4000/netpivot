@@ -30,6 +30,7 @@ CREATE TABLE IF NOT EXISTS devices (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     name TEXT DEFAULT '',
     ip TEXT UNIQUE NOT NULL,
+    device_uid TEXT DEFAULT '',
     vendor TEXT DEFAULT 'huawei',
     credential_id INTEGER REFERENCES credentials(id) ON DELETE SET NULL,
     description TEXT DEFAULT '',
@@ -615,6 +616,13 @@ def session() -> Iterator[sqlite3.Connection]:
         conn.close()
 
 
+def new_device_uid() -> str:
+    """生成设备唯一标识（内部不可变主键，IP / sysname 变化不影响设备身份）。"""
+    import uuid
+
+    return "NP-" + uuid.uuid4().hex[:12].upper()
+
+
 def init_db() -> None:
     config.ensure_dirs()
     with session() as conn:
@@ -623,6 +631,7 @@ def init_db() -> None:
         for table, col, ddl in (
             ("devices", "device_type", "ALTER TABLE devices ADD COLUMN device_type TEXT DEFAULT 'access'"),
             ("devices", "is_locked", "ALTER TABLE devices ADD COLUMN is_locked INTEGER DEFAULT 0"),
+            ("devices", "device_uid", "ALTER TABLE devices ADD COLUMN device_uid TEXT DEFAULT ''"),
             ("backup_tasks", "command_profile", "ALTER TABLE backup_tasks ADD COLUMN command_profile TEXT DEFAULT 'full_config'"),
             ("backup_tasks", "device_ips", "ALTER TABLE backup_tasks ADD COLUMN device_ips TEXT DEFAULT ''"),
             ("users", "name", "ALTER TABLE users ADD COLUMN name TEXT DEFAULT ''"),
@@ -644,6 +653,13 @@ def init_db() -> None:
                     conn.execute(ddl)
                 except sqlite3.OperationalError:
                     pass
+        # 兼容旧结构（如果存在）
+        # 为存量设备补齐不可变唯一标识，并建立唯一索引
+        for r in conn.execute("SELECT id FROM devices WHERE COALESCE(device_uid, '') = ''").fetchall():
+            conn.execute("UPDATE devices SET device_uid = ? WHERE id = ?", (new_device_uid(), r["id"]))
+        conn.execute(
+            "CREATE UNIQUE INDEX IF NOT EXISTS idx_devices_uid ON devices(device_uid) WHERE device_uid <> ''"
+        )
         # 旧角色 user 统一迁移为 maintainer（维护人员）
         conn.execute("UPDATE users SET role = 'maintainer' WHERE role = 'user'")
         # 历史数据修复：旧解析器把 10GE/100GE 等接口名误写入 ARP 的 vpn_instance，回填到 interface

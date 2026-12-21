@@ -13,6 +13,7 @@ from ..core import vendor as V
 from . import alerts as alerts_svc
 
 _CSV_HEADER_MAP = {
+    "device_uid": "device_uid", "uid": "device_uid", "设备标识": "device_uid", "设备唯一标识": "device_uid",
     "ip": "ip", "ip地址": "ip", "address": "ip",
     "name": "name", "名称": "name", "主机名": "name", "hostname": "name",
     "vendor": "vendor", "厂商": "vendor",
@@ -24,7 +25,7 @@ _CSV_HEADER_MAP = {
 
 
 def export_devices_csv(network: str = "") -> str:
-    sql = """SELECT n.name AS network, d.name, d.ip, d.vendor, d.device_type, d.description, d.is_locked
+    sql = """SELECT n.name AS network, d.name, d.ip, d.device_uid, d.vendor, d.device_type, d.description, d.is_locked
              FROM devices d
              LEFT JOIN network_devices nd ON nd.device_id = d.id
              LEFT JOIN networks n ON n.id = nd.network_id"""
@@ -36,9 +37,9 @@ def export_devices_csv(network: str = "") -> str:
     rows = db.query(sql, params)
     buf = io.StringIO()
     writer = csv.writer(buf, lineterminator="\n")
-    writer.writerow(["network", "name", "ip", "vendor", "device_type", "description", "is_locked"])
+    writer.writerow(["network", "device_uid", "name", "ip", "vendor", "device_type", "description", "is_locked"])
     for r in rows:
-        writer.writerow([r.get("network") or "", r.get("name") or "", r.get("ip") or "",
+        writer.writerow([r.get("network") or "", r.get("device_uid") or "", r.get("name") or "", r.get("ip") or "",
                          r.get("vendor") or "", r.get("device_type") or "", r.get("description") or "",
                          1 if r.get("is_locked") else 0])
     return "\ufeff" + buf.getvalue()
@@ -85,11 +86,28 @@ def import_devices_csv(text: str, default_network: str = "") -> dict[str, Any]:
             if dtype not in V.DEVICE_TYPES:
                 dtype = "access"
             net_name = data.get("network") or (default_network or "")
-            existing = conn.execute("SELECT id FROM devices WHERE ip = ?", (ip,)).fetchone()
+            csv_uid = data.get("device_uid") or ""
+            if csv_uid and not re.fullmatch(r"[A-Za-z0-9_-]{3,40}", csv_uid):
+                stats["errors"].append({"line": line_no, "ip": ip, "error": "device_uid 格式不正确"})
+                continue
+            # 身份匹配优先按不可变 device_uid，其次按 IP；这样 IP / sysname 变化仍更新同一设备
+            existing = None
+            if csv_uid:
+                existing = conn.execute("SELECT id FROM devices WHERE device_uid = ?", (csv_uid,)).fetchone()
+            if not existing:
+                existing = conn.execute("SELECT id FROM devices WHERE ip = ?", (ip,)).fetchone()
             if existing:
                 did = existing["id"]
                 updates: list[str] = []
                 vals: list[Any] = []
+                cur_ip = conn.execute("SELECT ip FROM devices WHERE id = ?", (did,)).fetchone()["ip"]
+                if ip != cur_ip:
+                    conflict = conn.execute("SELECT id FROM devices WHERE ip = ? AND id <> ?", (ip, did)).fetchone()
+                    if conflict:
+                        stats["errors"].append({"line": line_no, "ip": ip, "error": "IP 已被其他设备占用"})
+                        continue
+                    updates.append("ip = ?")
+                    vals.append(ip)
                 if data.get("name"):
                     updates.append("name = ?")
                     vals.append(data["name"])
@@ -109,10 +127,11 @@ def import_devices_csv(text: str, default_network: str = "") -> dict[str, Any]:
                     conn.execute(f"UPDATE devices SET {', '.join(updates)} WHERE id = ?", vals + [did])
                 stats["updated"] += 1
             else:
+                uid = csv_uid or db.new_device_uid()
                 cur = conn.execute(
-                    """INSERT INTO devices(name, ip, vendor, credential_id, description, is_locked, device_type)
-                       VALUES (?,?,?,NULL,?,?,?)""",
-                    (data.get("name") or ip, ip, vendor, data.get("description") or "",
+                    """INSERT INTO devices(name, ip, device_uid, vendor, credential_id, description, is_locked, device_type)
+                       VALUES (?,?,?,?,NULL,?,?,?)""",
+                    (data.get("name") or ip, ip, uid, vendor, data.get("description") or "",
                      parse_locked(data.get("is_locked")), dtype),
                 )
                 did = cur.lastrowid
