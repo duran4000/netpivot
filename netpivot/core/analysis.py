@@ -1028,7 +1028,7 @@ def audit(network: str) -> dict[str, Any]:
                 try:
                     idx = stack.index(v)
                     cyc = stack[idx:] + [v]
-                    cycles.append([nodes.get(x, {}).get("label", x) for x in cyc])
+                    cycles.append(list(cyc))
                 except ValueError:
                     pass
         stack.pop()
@@ -1073,13 +1073,40 @@ def audit(network: str) -> dict[str, Any]:
     isolated = [n["label"] for n in graph["nodes"] if n["managed"] and n.get("degree", 0) == 0]
     unmanaged = [n["label"] for n in graph["nodes"] if not n["managed"]]
 
+    # 环路链路端口索引：用于在发现项中标出环路经过的具体端口，并支持拓扑高亮
+    edges_by_pair: dict[tuple[str, str], list[dict[str, Any]]] = defaultdict(list)
+    for e in graph.get("edges", []):
+        key = tuple(sorted((e.get("source", ""), e.get("target", ""))))
+        edges_by_pair[key].append(e)
+
     findings: list[dict[str, Any]] = []
     for c in cycles:
-        if len(c) > 2:
-            findings.append({
-                "severity": "warning", "type": "loop", "title": "存在环路/冗余路径",
-                "detail": " → ".join(c), "nodes": c,
-            })
+        if len(c) <= 2:
+            continue
+        cycle_links: list[dict[str, Any]] = []
+        hops: list[str] = []
+        for i in range(len(c) - 1):
+            u, v = c[i], c[i + 1]
+            u_label = nodes.get(u, {}).get("label", u)
+            v_label = nodes.get(v, {}).get("label", v)
+            pair_edges = edges_by_pair.get(tuple(sorted((u, v))), [])
+            e = next((x for x in pair_edges if x.get("mutual")), pair_edges[0] if pair_edges else None)
+            if e is not None:
+                if e.get("source") == u:
+                    u_port, v_port = e.get("sourcePort") or "", e.get("targetPort") or ""
+                else:
+                    u_port, v_port = e.get("targetPort") or "", e.get("sourcePort") or ""
+                hops.append(f"{u_label}[{u_port or '端口未知'}] ↔ {v_label}[{v_port or '端口未知'}]")
+                cycle_links.append({"src": u_label, "dst": v_label, "srcPort": u_port, "dstPort": v_port,
+                                    "bidirectional": True})
+            else:
+                hops.append(f"{u_label} ↔ {v_label}")
+        findings.append({
+            "severity": "warning", "type": "loop", "title": "存在环路/冗余路径",
+            "detail": "；".join(hops),
+            "nodes": [nodes.get(x, {}).get("label", x) for x in c[:-1]],
+            "links": cycle_links,
+        })
     # 单链路仅为拓扑统计信息（接入树等场景属正常结构），不作为告警/发现项
     for a in articulations:
         if adj.get(a):
@@ -1112,7 +1139,7 @@ def audit(network: str) -> dict[str, Any]:
             "unmanaged": len(unmanaged),
         },
         "parallelLinks": parallel,
-        "cycles": [c for c in cycles if len(c) > 2],
+        "cycles": [[nodes.get(x, {}).get("label", x) for x in c] for c in cycles if len(c) > 2],
         "bridges": [{"a": nodes.get(a, {}).get("label", a), "b": nodes.get(b, {}).get("label", b)} for a, b in bridges],
         "articulations": [nodes.get(a, {}).get("label", a) for a in articulations],
         "isolated": isolated,

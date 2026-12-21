@@ -568,6 +568,42 @@ class TopologyAndAnalysisTests(unittest.TestCase):
         self.assertFalse(any(f.get("type") == "spof_link" for f in a["findings"]))
         self.assertFalse(any(f.get("severity") == "warning" and "单链路" in f.get("title", "") for f in a["findings"]))
 
+    def test_audit_loop_reports_ports_and_links(self):
+        net = "T_LOOP"
+        try:
+            with db.session() as conn:
+                for table in ("device_assets", "lldp_neighbors"):
+                    conn.execute(f"DELETE FROM {table} WHERE network_name = ?", (net,))
+                for i, name in enumerate(("SW-A", "SW-B", "SW-C"), 1):
+                    conn.execute(
+                        """INSERT INTO device_assets(network_name, device_ip, hostname, vendor, model)
+                           VALUES (?,'10.19.0.{}',?,'Huawei','S5720')""".format(i),
+                        (net, name),
+                    )
+                # A—B—C—A 三角环路，每条链路带明确端口
+                for src_ip, local, dst_name, remote, remote_ip in (
+                    ("10.19.0.1", "GigabitEthernet0/0/1", "SW-B", "GigabitEthernet0/0/2", "10.19.0.2"),
+                    ("10.19.0.2", "GigabitEthernet0/0/1", "SW-C", "GigabitEthernet0/0/2", "10.19.0.3"),
+                    ("10.19.0.3", "GigabitEthernet0/0/1", "SW-A", "GigabitEthernet0/0/2", "10.19.0.1"),
+                ):
+                    conn.execute(
+                        """INSERT INTO lldp_neighbors(network_name, device_ip, local_interface,
+                           remote_device_name, remote_interface, remote_ip) VALUES (?,?,?,?,?,?)""",
+                        (net, src_ip, local, dst_name, remote, remote_ip),
+                    )
+            a = analysis.audit(net)
+            self.assertEqual(a["summary"]["cycles"], 1)
+            loop = next(f for f in a["findings"] if f.get("type") == "loop")
+            # 详情中能看到环路经过的端口，且提供可用于拓扑高亮的链路列表
+            self.assertIn("GigabitEthernet0/0/1", loop["detail"])
+            self.assertIn("GigabitEthernet0/0/2", loop["detail"])
+            self.assertEqual(len(loop.get("links") or []), 3)
+            self.assertTrue(all(l.get("srcPort") and l.get("dstPort") for l in loop["links"]))
+        finally:
+            with db.session() as conn:
+                for table in ("device_assets", "lldp_neighbors"):
+                    conn.execute(f"DELETE FROM {table} WHERE network_name = ?", (net,))
+
 
 class ApiSmokeTests(unittest.TestCase):
     def test_api_flow(self):

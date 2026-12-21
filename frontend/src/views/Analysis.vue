@@ -431,7 +431,10 @@ const currentHighlights = computed(() => {
       return { nodes: [], links: [] }
     }
     const color = sel.severity === 'warning' ? '#f97316' : '#3b82f6'
-    return { nodes: (sel.nodes || []).map((name) => ({ name, color })), links: [] }
+    return {
+      nodes: (sel.nodes || []).map((name) => ({ name, color })),
+      links: (sel.links || []).map((l) => ({ ...l, color })),
+    }
   }
   if (tab.value === 'impact' && impact.simulation) {
     const sim = impact.simulation
