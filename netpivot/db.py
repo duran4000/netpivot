@@ -774,6 +774,14 @@ def init_db() -> None:
         )
         # 旧角色 user 统一迁移为 maintainer（维护人员）
         conn.execute("UPDATE users SET role = 'maintainer' WHERE role = 'user'")
+        # 历史导入的台账记录改为“参考登记”状态（是否占用以设备快照观测为准）
+        conn.execute("UPDATE ip_addresses SET status = 'registered' WHERE source = 'import' AND status = 'allocated'")
+        conn.execute(
+            """DELETE FROM ip_addresses WHERE status = 'registered'
+               AND COALESCE(observed_mac, '') = '' AND COALESCE(observed_hostname, '') = ''
+               AND COALESCE(owner, '') = '' AND COALESCE(org, '') = '' AND COALESCE(phone, '') = ''
+               AND COALESCE(mac_address, '') = '' AND COALESCE(hostname, '') = '' AND COALESCE(note, '') = ''"""
+        )
         # 历史数据修复：旧解析器把 10GE/100GE 等接口名误写入 ARP 的 vpn_instance，回填到 interface
         conn.execute(
             "UPDATE arp_table SET interface = vpn_instance, vpn_instance = '' "

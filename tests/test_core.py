@@ -3387,7 +3387,7 @@ class UserMappingAndAliasTests(unittest.TestCase):
                 self.assertEqual(len(outside), 1)
                 self.assertEqual(outside[0]["owner"], "王五")
                 self.assertEqual(outside[0]["mac_address"], "")
-                self.assertEqual(outside[0]["status"], "allocated")
+                self.assertEqual(outside[0]["status"], "registered")
 
                 # 台账导入的使用人信息同步到「IP-使用者对应」表
                 synced = c.get("/api/ipam/user-mappings", params={"network": net, "q": f"10.91.{o}.2"}, headers=ah).json()["items"]
@@ -3447,7 +3447,8 @@ class UserMappingAndAliasTests(unittest.TestCase):
                 self.assertEqual(by_ip4[f"10.91.{o}.2"]["org"], "")
                 self.assertEqual(by_ip4[f"10.91.{o}.2"]["mac_address"], "")
                 self.assertEqual(by_ip4[f"10.91.{o}.2"]["hostname"], "")
-                self.assertEqual(by_ip4[f"10.91.{o}.2"]["status"], "allocated")
+                # 参考登记记录删除后回到空闲（未观测到）；若被快照观测到则回到“已观测未登记”
+                self.assertEqual(by_ip4[f"10.91.{o}.2"]["status"], "free")
 
                 # 表头缺少 IP 列时给出明确提示
                 bad = "姓名,联系电话\n张三,13800000000\n"
@@ -3586,6 +3587,86 @@ class UserMappingAndAliasTests(unittest.TestCase):
             finally:
                 with db.session() as conn:
                     conn.execute("DELETE FROM ip_user_mappings WHERE network_name = ?", (net,))
+                    if net_id:
+                        conn.execute("DELETE FROM network_devices WHERE network_id = ?", (net_id,))
+                        conn.execute("DELETE FROM networks WHERE id = ?", (net_id,))
+
+    def test_import_is_reference_and_snapshot_determines_occupancy(self):
+        """导入台账仅作参考登记；是否已分配/占用以设备快照观测为准。"""
+        import uuid
+        from fastapi.testclient import TestClient
+        from netpivot import db
+        from netpivot.app import app
+
+        s = uuid.uuid4().hex[:6]
+        net = f"UTREF_{s}"
+        o = uuid.uuid4().int % 200 + 10
+        net_id = None
+        with TestClient(app) as c:
+            ah = OpsFeatureTests._admin(c)
+            try:
+                net_id = c.post("/api/networks", json={"name": net}, headers=ah).json()["id"]
+                r = c.post("/api/ipam/subnets", json={
+                    "network_name": net, "cidr": f"10.86.{o}.0/29", "gateway": f"10.86.{o}.1",
+                }, headers=ah)
+                self.assertEqual(r.status_code, 200, r.text)
+                sid = r.json()["id"]
+                ip_a, ip_b, ip_c = f"10.86.{o}.2", f"10.86.{o}.3", f"10.86.{o}.4"
+                csv_text = (
+                    "IP地址,MAC地址,设备名称,使用人,所属部门\n"
+                    f"{ip_a},00e0-fc86-0002,PC-A,张三,信息部\n"
+                    f"{ip_b},00e0-fc86-0003,PC-B,李四,财务部\n"
+                )
+                r = c.post("/api/ipam/ips/import", json={"subnet_id": sid, "csv": csv_text}, headers=ah)
+                self.assertEqual(r.status_code, 200, r.text)
+                self.assertEqual(r.json()["imported"], 2)
+
+                # 导入后：两条都是“仅登记（参考）”，不计入已分配/占用
+                grid = c.get("/api/ipam/grid", params={"subnet_id": sid}, headers=ah).json()
+                tiles = {t["ip_address"]: t["tile_state"] for t in grid["groups"][0]["ips"]}
+                self.assertEqual(tiles[ip_a], "registered")
+                self.assertEqual(tiles[ip_b], "registered")
+                sub = next(x for x in c.get("/api/ipam/subnets", params={"network": net}, headers=ah).json()["subnets"]
+                           if x["id"] == sid)
+                self.assertEqual(sub["allocated"], 0)
+                self.assertEqual(sub["observed"], 0)
+                self.assertEqual(sub["registered"], 2)
+
+                # 设备快照观测到 A 和 C（C 未在导入表中登记）
+                with db.session() as conn:
+                    conn.execute("DELETE FROM arp_table WHERE network_name = ?", (net,))
+                    for tip, mac in ((ip_a, "00e0-fc86-0002"), (ip_c, "00e0-fc86-0004")):
+                        conn.execute(
+                            """INSERT INTO arp_table(network_name, device_ip, ip_address, mac_address, interface, type)
+                               VALUES (?,?,?,?,'GE0/0/2','Dynamic')""",
+                            (net, f"10.86.{o}.1", tip, mac),
+                        )
+                r = c.post("/api/ipam/reconcile", json={"network": net}, headers=ah)
+                self.assertEqual(r.status_code, 200, r.text)
+
+                grid = c.get("/api/ipam/grid", params={"subnet_id": sid}, headers=ah).json()
+                tiles = {t["ip_address"]: t["tile_state"] for t in grid["groups"][0]["ips"]}
+                self.assertEqual(tiles[ip_a], "allocated")     # 登记 + 快照观测到 → 占用
+                self.assertEqual(tiles[ip_b], "registered")    # 仅登记未观测 → 不算占用
+                self.assertEqual(tiles[ip_c], "observed")      # 快照观测到但未登记 → 未登记占用
+                sub = next(x for x in c.get("/api/ipam/subnets", params={"network": net}, headers=ah).json()["subnets"]
+                           if x["id"] == sid)
+                self.assertEqual(sub["allocated"], 1)
+                self.assertEqual(sub["registered"], 1)
+                self.assertEqual(sub["observed"], 1)
+                items = c.get("/api/ipam/ips", params={"subnet_id": sid}, headers=ah).json()["items"]
+                by_ip = {x["ip_address"]: x for x in items}
+                self.assertEqual(by_ip[ip_a]["status"], "registered")
+                self.assertEqual(by_ip[ip_a]["owner"], "张三")
+                self.assertTrue(by_ip[ip_a]["observed_mac"])
+            finally:
+                with db.session() as conn:
+                    for table in ("arp_table", "mac_table", "device_assets", "lldp_neighbors"):
+                        conn.execute(f"DELETE FROM {table} WHERE network_name = ?", (net,))
+                    conn.execute("DELETE FROM ip_user_mappings WHERE network_name = ?", (net,))
+                    conn.execute("DELETE FROM ip_history WHERE network_name = ?", (net,))
+                    conn.execute("DELETE FROM ip_addresses WHERE network_name = ?", (net,))
+                    conn.execute("DELETE FROM ip_subnets WHERE network_name = ?", (net,))
                     if net_id:
                         conn.execute("DELETE FROM network_devices WHERE network_id = ?", (net_id,))
                         conn.execute("DELETE FROM networks WHERE id = ?", (net_id,))

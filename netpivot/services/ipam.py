@@ -16,9 +16,12 @@ STATUS_FREE = "free"
 STATUS_ALLOCATED = "allocated"
 STATUS_RESERVED = "reserved"
 STATUS_OBSERVED = "observed"
+# 仅登记（导入/参考）：不代表物理占用，是否占用以设备快照观测为准
+STATUS_REGISTERED = "registered"
 STATUS_LABELS = {
     STATUS_FREE: "空闲", STATUS_ALLOCATED: "已分配",
     STATUS_RESERVED: "保留", STATUS_OBSERVED: "已观测未登记",
+    STATUS_REGISTERED: "已登记（参考）",
 }
 SOURCE_LABELS = {
     "manual": "手工登记", "request": "网络申请", "snapshot": "快照对账",
@@ -255,6 +258,8 @@ def _subnet_stats(network: str | None = None) -> list[dict[str, Any]]:
     )
     ledger = db.query("SELECT * FROM ip_addresses" + (" WHERE network_name = ?" if network else ""),
                       (network,) if network else ())
+    # 占用判定以设备快照观测为准：登记（导入参考）只有在快照中观测到才算占用
+    obs_map = observed_map(network)
     result: list[dict[str, Any]] = []
     for row in subnets:
         try:
@@ -266,6 +271,8 @@ def _subnet_stats(network: str | None = None) -> list[dict[str, Any]]:
         alloc: set[str] = set()
         reserved_led: set[str] = set()
         observed: set[str] = set()
+        registered: set[str] = set()
+        ledger_ips: set[str] = set()
         for r in ledger:
             if r["network_name"] != row["network_name"]:
                 continue
@@ -275,20 +282,44 @@ def _subnet_stats(network: str | None = None) -> list[dict[str, Any]]:
             ip_obj = ipaddress.IPv4Address(ip)
             if ip_obj not in net or ip_obj in (net.network_address, net.broadcast_address):
                 continue
-            if r["status"] == STATUS_ALLOCATED:
+            ledger_ips.add(ip)
+            obs_item = obs_map.get((r["network_name"], ip)) or {}
+            snap_seen = bool(obs_item.get("mac") or obs_item.get("hostname")
+                             or r.get("observed_mac") or r.get("observed_hostname"))
+            st = r["status"]
+            if st == STATUS_ALLOCATED:
                 alloc.add(ip)
-            elif r["status"] == STATUS_RESERVED:
+            elif st == STATUS_RESERVED:
                 reserved_led.add(ip)
-            elif r["status"] == STATUS_OBSERVED:
+            elif st == STATUS_OBSERVED:
+                observed.add(ip)
+            elif st == STATUS_REGISTERED:
+                if snap_seen:
+                    alloc.add(ip)          # 已登记且快照观测到 → 物理占用
+                else:
+                    registered.add(ip)     # 仅参考登记，未观测到 → 不计占用
+            elif st == STATUS_FREE and snap_seen:
+                observed.add(ip)
+        # 快照观测到但台账尚无记录的 IP 也计为占用（兜底：即使尚未执行对账）
+        for (net_k, ip), item in obs_map.items():
+            if net_k != row["network_name"] or ip in ledger_ips:
+                continue
+            if not (item.get("mac") or item.get("hostname")) or not is_valid_ipv4(ip):
+                continue
+            ip_obj = ipaddress.IPv4Address(ip)
+            if ip_obj in net and ip_obj not in (net.network_address, net.broadcast_address):
                 observed.add(ip)
         reserved_union = reserved_cfg | reserved_led
-        allocated_cnt = len(alloc)
-        reserved_cnt = len(reserved_union - alloc)
-        observed_cnt = len(observed - reserved_union - alloc)
-        free = max(usable - allocated_cnt - reserved_cnt - observed_cnt, 0)
+        # 保留/网关地址优先归入保留，不重复计算为占用、观测或登记
+        alloc_eff = alloc - reserved_union
+        allocated_cnt = len(alloc_eff)
+        reserved_cnt = len(reserved_union)
+        observed_cnt = len(observed - reserved_union - alloc_eff - registered)
+        registered_cnt = len(registered - reserved_union - alloc_eff - observed)
+        free = max(usable - allocated_cnt - reserved_cnt - observed_cnt - registered_cnt, 0)
         result.append(_subnet_public(row, {
             "usable_total": usable, "allocated": allocated_cnt, "reserved": reserved_cnt,
-            "observed": observed_cnt, "free": free,
+            "observed": observed_cnt, "registered": registered_cnt, "free": free,
             "utilization": round((allocated_cnt + observed_cnt) / max(usable, 1) * 100, 1),
             "_net": net, "_enabled": bool(row["enabled"]),
         }))
@@ -348,6 +379,8 @@ def _check_gateway_available(network: str, gateway: str, exclude_subnet_id: int 
         return
     if row["status"] == STATUS_ALLOCATED:
         raise ValueError(f"网关地址 {gw} 已被分配（使用人：{row.get('owner') or '-'}），请先释放或更换网关")
+    if row["status"] == STATUS_REGISTERED:
+        raise ValueError(f"网关地址 {gw} 已在台账中登记（使用人：{row.get('owner') or '-'}），请先清理登记或更换网关")
     if row["status"] == STATUS_RESERVED:
         auto_gw = row.get("note") == "自动保留的网关地址" and row.get("source") == "auto"
         if not auto_gw:
@@ -475,8 +508,8 @@ def compute_conflicts(network: str | None = None) -> list[dict[str, Any]]:
         status = r["status"]
         info = _find_info(r["network_name"], ip, infos) if is_valid_ipv4(ip) else None
         subnet_id = info["row"]["id"] if info else r.get("subnet_id")
-        if status in (STATUS_ALLOCATED, STATUS_RESERVED):
-            if info and info["gateway"] == ip and status != STATUS_RESERVED:
+        if status in (STATUS_ALLOCATED, STATUS_REGISTERED, STATUS_RESERVED):
+            if info and info["gateway"] == ip and status == STATUS_ALLOCATED:
                 add("gateway_in_use", r, "网关地址被登记为已分配", subnet_id)
             if r.get("mac_address") and r.get("observed_mac") and r["mac_address"] != r["observed_mac"]:
                 add("mac_mismatch", r, f"登记 MAC {format_mac(r['mac_address'])} 与快照观测 {format_mac(r['observed_mac'])} 不一致", subnet_id)
@@ -509,10 +542,11 @@ def summary() -> dict[str, Any]:
     allocated = sum(s["allocated"] for s in subs)
     reserved = sum(s["reserved"] for s in subs)
     observed = sum(s["observed"] for s in subs)
+    registered = sum(s.get("registered", 0) for s in subs)
     free = sum(s["free"] for s in subs)
     return {
         "subnet_count": len(subs), "total_ips": total, "allocated": allocated, "reserved": reserved,
-        "observed": observed, "free": free,
+        "observed": observed, "registered": registered, "free": free,
         "utilization": round((allocated + observed) / max(total, 1) * 100, 1),
         "conflicts": len(errors) + len(warnings), "error_count": len(errors),
         "warning_count": len(warnings), "unregistered": unregistered,
@@ -726,12 +760,17 @@ def _check_mac_conflict(network: str, mac: str, exclude_ip: str = "") -> None:
 def allocate_ip(network_name: str, ip_address: str, *, mac_address: str = "", hostname: str = "",
                 owner: str = "", org: str = "", phone: str = "", purpose: str = "", note: str = "",
                 source: str = "manual", request_id: int | None = None, operator: str = "",
-                history_detail: str = "", allow_out_of_subnet: bool = False) -> dict[str, Any]:
+                history_detail: str = "", allow_out_of_subnet: bool = False,
+                assign_status: str = STATUS_ALLOCATED) -> dict[str, Any]:
     network = (network_name or "").strip()
     ip = (ip_address or "").strip()
     if not _network_exists(network):
         raise ValueError("网络不存在")
-    _, subnet = _validate_usable_ip(network, ip, "分配", allow_out_of_subnet=allow_out_of_subnet)
+    # 分配状态默认“已分配”；导入台账时仅登记为参考（registered），占用与否以快照为准
+    if assign_status not in (STATUS_ALLOCATED, STATUS_REGISTERED):
+        assign_status = STATUS_ALLOCATED
+    _, subnet = _validate_usable_ip(network, ip, "登记" if assign_status == STATUS_REGISTERED else "分配",
+                                    allow_out_of_subnet=allow_out_of_subnet)
     mac = normalize_mac(mac_address) if mac_address else ""
     if mac_address and not mac:
         raise ValueError("MAC 地址格式不正确")
@@ -749,7 +788,7 @@ def allocate_ip(network_name: str, ip_address: str, *, mac_address: str = "", ho
             conn.execute(
                 """UPDATE ip_addresses SET subnet_id=?, status=?, mac_address=?, hostname=?, owner=?, org=?, phone=?,
                    purpose=?, source=?, request_id=?, note=?, assigned_at=?, released_at='', updated_by=?, updated_at=? WHERE id=?""",
-                (subnet["id"] if subnet else existing.get("subnet_id"), STATUS_ALLOCATED, mac, hostname.strip(),
+                (subnet["id"] if subnet else existing.get("subnet_id"), assign_status, mac, hostname.strip(),
                  owner.strip(), org.strip(), phone.strip(), purpose.strip(), source, request_id, note.strip(),
                  now, operator, now, existing["id"]),
             )
@@ -759,13 +798,18 @@ def allocate_ip(network_name: str, ip_address: str, *, mac_address: str = "", ho
                 """INSERT INTO ip_addresses(network_name, subnet_id, ip_address, status, mac_address, hostname, owner,
                    org, phone, purpose, source, request_id, note, assigned_at, updated_by, created_at, updated_at)
                    VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
-                (network, subnet["id"] if subnet else None, ip, STATUS_ALLOCATED, mac, hostname.strip(),
+                (network, subnet["id"] if subnet else None, ip, assign_status, mac, hostname.strip(),
                  owner.strip(), org.strip(), phone.strip(), purpose.strip(), source, request_id, note.strip(),
                  now, operator, now, now),
             )
             row_id = cur.lastrowid
-        detail = history_detail or f"分配给 {owner.strip() or '未填写'}" + (f"（MAC {format_mac(mac)}）" if mac else "") + f"，来源：{SOURCE_LABELS.get(source, source)}"
-        _log(conn, row_id, network, ip, "allocate", detail, operator)
+        if history_detail:
+            detail = history_detail
+        elif assign_status == STATUS_REGISTERED:
+            detail = f"登记参考：{owner.strip() or '未填写'}" + (f"（MAC {format_mac(mac)}）" if mac else "") + f"，来源：{SOURCE_LABELS.get(source, source)}"
+        else:
+            detail = f"分配给 {owner.strip() or '未填写'}" + (f"（MAC {format_mac(mac)}）" if mac else "") + f"，来源：{SOURCE_LABELS.get(source, source)}"
+        _log(conn, row_id, network, ip, "register" if assign_status == STATUS_REGISTERED else "allocate", detail, operator)
         sync_mapping_from_ledger(
             conn, network, ip, mac_address=mac, owner=owner.strip(), org=org.strip(),
             phone=phone.strip(), note=note.strip(), operator=operator, now=now,
@@ -937,6 +981,8 @@ def ip_availability_for_request(network: str, ip: str) -> None:
     if row:
         if row["status"] == STATUS_ALLOCATED:
             raise ValueError(f"该 IP 已被分配（使用人：{row.get('owner') or '-'}）")
+        if row["status"] == STATUS_REGISTERED:
+            raise ValueError(f"该 IP 已在台账中登记（使用人：{row.get('owner') or '-'}），请更换 IP 或先清理登记")
         if row["status"] == STATUS_RESERVED:
             raise ValueError("该 IP 已保留，不能申请")
         if row["status"] == STATUS_OBSERVED:
@@ -1071,22 +1117,28 @@ def suggest_free_ips(network: str, subnet: str = "", count: int = 5) -> dict[str
 
 
 # ================= C 段方块视图 =================
-TILE_STATES = ("free", "allocated", "observed", "reserved", "conflict")
+TILE_STATES = ("free", "allocated", "observed", "registered", "reserved", "conflict")
 _CONFLICT_TILE_TYPES = {"mac_mismatch", "duplicate_mac", "gateway_in_use", "out_of_subnet", "observed_on_free"}
 
 
 def _tile_state(entry: dict[str, Any]) -> str:
-    """按真实状态归类方块颜色：冲突优先，其次占用/已观测/保留/空闲。"""
+    """按真实状态归类方块：冲突优先；是否占用以设备快照观测为准，仅登记未观测的标为 registered。"""
     types = set(entry.get("conflict_types") or [])
     if types & _CONFLICT_TILE_TYPES:
         return "conflict"
     st = entry.get("status")
+    observed = bool(entry.get("observed_mac") or entry.get("observed_hostname"))
     if st == STATUS_ALLOCATED:
         return "allocated"
+    if st == STATUS_REGISTERED:
+        # 登记（导入参考）只有快照观测到才视为已分配/占用
+        return "allocated" if observed else "registered"
     if st == STATUS_OBSERVED:
         return "observed"
     if st == STATUS_RESERVED:
         return "reserved"
+    if observed:
+        return "observed"
     return "free"
 
 
@@ -1215,8 +1267,9 @@ def import_csv(subnet_id: int, csv_text: str, operator: str = "") -> dict[str, A
             skipped += 1
             warnings.append(f"第 {idx} 行 {ip}：该 IP 已被保留（网关/保留地址），已跳过")
             continue
-        if existing and existing.get("status") == STATUS_ALLOCATED:
-            # 重复导入：更新已有记录的非空字段，不重复新增、不判定失败
+        if existing and existing.get("status") in (STATUS_ALLOCATED, STATUS_REGISTERED, STATUS_OBSERVED):
+            # 重复导入：更新已有记录的非空字段，不重复新增、不判定失败。
+            # 导入记录仅作为参考登记（registered）；手工已分配（allocated）保持原状态。
             updates: dict[str, Any] = {}
             for key, field in (("hostname", "hostname"), ("owner", "owner"), ("org", "org"),
                                ("phone", "phone"), ("purpose", "purpose"), ("note", "note")):
@@ -1226,6 +1279,8 @@ def import_csv(subnet_id: int, csv_text: str, operator: str = "") -> dict[str, A
                         updates[field] = val
             if raw_mac:
                 updates["mac_address"] = mac_arg
+            if existing.get("status") == STATUS_OBSERVED:
+                updates["status"] = STATUS_REGISTERED
             if updates:
                 sets = ", ".join(f"{f}=?" for f in updates) + ", source='import', updated_by=?, updated_at=?"
                 with db.session() as conn:
@@ -1245,15 +1300,15 @@ def import_csv(subnet_id: int, csv_text: str, operator: str = "") -> dict[str, A
             if merged.get("owner") or merged.get("org") or merged.get("phone"):
                 mapping_sync[(network, ip)] = merged
             continue
-        # 新记录（或空闲/已观测记录）：走分配流程
+        # 新记录（或空闲记录）：按“参考登记”写入，不直接视为已分配/占用
         try:
             entry = allocate_ip(
                 network, ip, mac_address=mac_arg, hostname=cell("hostname"),
                 owner=cell("owner"), org=cell("org"), phone=cell("phone"),
                 purpose=cell("purpose") or "批量导入", note=cell("note"),
                 source="import", operator=operator,
-                history_detail=f"批量导入分配（网段 {subnet['cidr']}）",
-                allow_out_of_subnet=True,
+                history_detail=f"批量导入登记参考（网段 {subnet['cidr']}）",
+                allow_out_of_subnet=True, assign_status=STATUS_REGISTERED,
             )
         except ValueError as exc:
             errors.append(f"第 {idx} 行 {ip}：{exc}")

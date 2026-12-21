@@ -167,16 +167,23 @@ def _clear_ledger_usage(conn, network: str, ip: str, operator: str, now: str) ->
     if row["status"] == "reserved" and row["source"] == "auto":
         return
     had_usage = any((row[k] or "") for k in ("mac_address", "hostname", "owner", "org", "phone", "note", "purpose"))
+    new_status = row["status"]
+    if new_status == "registered":
+        # 参考登记记录删除后不再保留“仅登记”状态：有快照观测则转为已观测未登记，否则回到空闲
+        if row["observed_mac"] or row["observed_hostname"]:
+            new_status = "observed"
+        else:
+            new_status = "free"
     conn.execute(
-        """UPDATE ip_addresses SET mac_address='', hostname='', owner='', org='', phone='', note='', purpose='',
-           updated_at=? WHERE id=?""",
-        (now, row["id"]),
+        """UPDATE ip_addresses SET status=?, mac_address='', hostname='', owner='', org='', phone='', note='',
+           purpose='', updated_at=? WHERE id=?""",
+        (new_status, now, row["id"]),
     )
     if had_usage:
         conn.execute(
             "INSERT INTO ip_history(ip_address_id, network_name, ip_address, action, detail, operator, created_at) "
             "VALUES (?,?,?,?,?,?,?)",
-            (row["id"], network, ip, "update", "删除IP-使用者对应关系，同步清空台账中的 MAC/主机名/使用人/单位/电话等信息（未释放 IP）",
+            (row["id"], network, ip, "update", "删除IP-使用者对应关系，同步清空台账中的 MAC/主机名/使用人/单位/电话等参考信息",
              operator or "", now),
         )
 

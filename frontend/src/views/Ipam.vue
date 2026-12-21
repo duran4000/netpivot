@@ -21,10 +21,10 @@
         <div class="stat-hint">可用 IP 总数 {{ summary.total_ips || 0 }}</div>
       </div>
       <div class="stat-card">
-        <div class="stat-label">已分配 IP</div>
+        <div class="stat-label">已分配 / 占用 IP</div>
         <div class="stat-value">{{ summary.allocated || 0 }}</div>
         <div class="stat-hint">
-          保留 {{ summary.reserved || 0 }} · 未登记占用 {{ summary.observed || 0 }}<template v-if="summary.out_of_subnet"> · 网段外台账 {{ summary.out_of_subnet }}</template>
+          按快照观测统计 · 保留 {{ summary.reserved || 0 }} · 未登记占用 {{ summary.observed || 0 }}<template v-if="summary.registered"> · 仅登记参考 {{ summary.registered }}</template><template v-if="summary.out_of_subnet"> · 网段外台账 {{ summary.out_of_subnet }}</template>
         </div>
       </div>
       <div class="stat-card">
@@ -67,6 +67,7 @@
             <div class="subnet-counts">
               <span><b>{{ s.allocated }}</b> 已分配</span>
               <span><b>{{ s.observed }}</b> 未登记</span>
+              <span v-if="s.registered"><b>{{ s.registered }}</b> 仅登记</span>
               <span><b>{{ s.reserved }}</b> 保留</span>
               <span><b>{{ s.free }}</b> 空闲</span>
             </div>
@@ -98,11 +99,12 @@
 
           <div class="legend-row">
             <span class="legend-item"><i class="sq state-free"></i>空闲</span>
-            <span class="legend-item"><i class="sq state-allocated"></i>已分配（占用）</span>
+            <span class="legend-item"><i class="sq state-allocated"></i>已分配 / 快照观测在用</span>
             <span class="legend-item"><i class="sq state-observed"></i>已观测未登记（占用）</span>
+            <span class="legend-item"><i class="sq state-registered"></i>仅登记（参考，未观测）</span>
             <span class="legend-item"><i class="sq state-reserved"></i>保留 / 网关</span>
             <span class="legend-item"><i class="sq state-conflict"></i>冲突 / 异常</span>
-            <span class="muted legend-tip">共 {{ gridTotals.groups || 0 }} 个 C 段 / {{ gridTotals.ips || 0 }} 个受管 IP；点击方块查看详情或操作，网关方块带白色内圈</span>
+            <span class="muted legend-tip">共 {{ gridTotals.groups || 0 }} 个 C 段 / {{ gridTotals.ips || 0 }} 个受管 IP；是否占用以设备快照观测为准，导入台账仅作参考登记；点击方块查看详情或操作</span>
           </div>
 
           <!-- 选中方块信息条 -->
@@ -111,6 +113,7 @@
               <div class="tile-info-head">
                 <span class="mono tile-ip">{{ selectedTile.ip_address }}</span>
                 <el-tag size="small" :type="tileTagType(selectedTile.tile_state)">{{ tileStateLabel(selectedTile.tile_state) }}</el-tag>
+                <el-tag v-if="selectedTile.status === 'registered'" size="small" type="info" effect="plain">参考登记</el-tag>
                 <span v-if="selectedTile.is_gateway" class="muted">网关地址</span>
                 <span class="muted">{{ selectedTile.network_name }} · {{ selectedTile.subnet_name || selectedTile.subnet_cidr }}</span>
               </div>
@@ -130,9 +133,11 @@
                 <el-button v-if="selectedTile.status === 'free'" size="small" type="primary" @click="openAllocate(selectedTile)">分配</el-button>
                 <el-button v-if="selectedTile.status === 'free'" size="small" @click="openReserve(selectedTile)">保留</el-button>
                 <el-button v-if="selectedTile.status === 'observed'" size="small" type="primary" @click="openAllocate(selectedTile)">登记归属</el-button>
-                <el-button v-if="selectedTile.id && selectedTile.status === 'allocated'" size="small" @click="openEdit(selectedTile)">编辑</el-button>
+                <el-button v-if="selectedTile.id && ['allocated', 'registered'].includes(selectedTile.status)" size="small" @click="openEdit(selectedTile)">编辑</el-button>
                 <el-button v-if="selectedTile.id && selectedTile.status === 'reserved' && selectedTile.source !== 'auto'" size="small" @click="openEdit(selectedTile)">编辑</el-button>
-                <el-button v-if="selectedTile.id && selectedTile.status !== 'free' && selectedTile.status !== 'observed' && selectedTile.source !== 'auto'" size="small" type="danger" plain @click="releaseIp(selectedTile)">释放</el-button>
+                <el-button v-if="selectedTile.id && selectedTile.status !== 'free' && selectedTile.status !== 'observed' && selectedTile.source !== 'auto'" size="small" type="danger" plain @click="releaseIp(selectedTile)">
+                  {{ selectedTile.status === 'registered' ? '删除登记' : '释放' }}
+                </el-button>
               </template>
               <el-button v-if="selectedTile.id" size="small" @click="openDetail(selectedTile.id)">详情</el-button>
               <el-button size="small" @click="copyIp(selectedTile.ip_address)">复制 IP</el-button>
@@ -151,6 +156,7 @@
                 <div class="cseg-counts">
                   <span class="cc"><i class="sq state-allocated"></i>{{ g.counts.allocated }}</span>
                   <span class="cc"><i class="sq state-observed"></i>{{ g.counts.observed }}</span>
+                  <span v-if="g.counts.registered" class="cc"><i class="sq state-registered"></i>{{ g.counts.registered }}</span>
                   <span class="cc"><i class="sq state-reserved"></i>{{ g.counts.reserved }}</span>
                   <span class="cc"><i class="sq state-free"></i>{{ g.counts.free }}</span>
                   <span v-if="g.counts.conflict" class="cc"><i class="sq state-conflict"></i>{{ g.counts.conflict }}</span>
@@ -428,7 +434,7 @@
           <el-input v-model="importDialog.csv" type="textarea" :rows="9" class="mono"
                     placeholder="IP地址,MAC地址,设备名称,使用人,所属部门,联系电话&#10;10.0.0.10,00-e0-fc-00-00-10,host-a,张三,信息部,13800000000" />
           <div class="hint">
-            自动识别表头（支持中英文列名与任意列顺序，如 IP地址 / MAC地址 / 设备名称 / 使用人 / 所属部门 / 联系电话，多余列自动忽略）与分隔符（逗号或 Excel 制表符），无需表头时按固定顺序 ip,mac,hostname,owner,org,purpose,note。重复导入同一文件不会重复新增：已存在的 IP 会更新非空字段并计入「更新」；不在已配置网段内的 IP 仍会导入并作为提醒（不归属网段）；MAC 地址格式不正确会自动置空并继续导入；已被保留的 IP 会跳过并提醒。导入的使用人信息会同步到「IP-使用者对应」表。
+            自动识别表头（支持中英文列名与任意列顺序，如 IP地址 / MAC地址 / 设备名称 / 使用人 / 所属部门 / 联系电话，多余列自动忽略）与分隔符（逗号或 Excel 制表符），无需表头时按固定顺序 ip,mac,hostname,owner,org,purpose,note。导入数据作为「参考登记」，不会直接视为已分配/占用（是否占用以设备快照观测为准）；重复导入不会重复新增，已存在的 IP 会更新非空字段并计入「更新」；不在已配置网段内的 IP 仍会导入并作为提醒（不归属网段）；MAC 地址格式不正确会自动置空并继续导入；已被保留的 IP 会跳过并提醒。导入的使用人信息会同步到「IP-使用者对应」表。
           </div>
           <div class="hint">
             仅需导入 IP-使用者对应关系（无需选择网段、不影响 IP 分配状态）？
@@ -662,10 +668,10 @@ const pagedConflicts = computed(() => {
 })
 
 const TILE_STATE_LABELS = {
-  free: '空闲', allocated: '已分配（占用）', observed: '已观测未登记（占用）',
-  reserved: '保留 / 网关', conflict: '冲突 / 异常',
+  free: '空闲', allocated: '已分配 / 快照观测在用', observed: '已观测未登记（占用）',
+  registered: '仅登记（参考，未观测）', reserved: '保留 / 网关', conflict: '冲突 / 异常',
 }
-const TILE_STATE_TYPES = { free: 'info', allocated: 'success', observed: 'warning', reserved: 'primary', conflict: 'danger' }
+const TILE_STATE_TYPES = { free: 'info', allocated: 'success', observed: 'warning', registered: 'info', reserved: 'primary', conflict: 'danger' }
 
 function tileStateLabel(s) {
   return TILE_STATE_LABELS[s] || s
@@ -674,7 +680,7 @@ function tileTagType(s) {
   return TILE_STATE_TYPES[s] || 'info'
 }
 function statusType(s) {
-  return { free: 'info', allocated: 'primary', reserved: 'warning', observed: 'warning' }[s] || 'info'
+  return { free: 'info', allocated: 'primary', reserved: 'warning', observed: 'warning', registered: 'info' }[s] || 'info'
 }
 const IPV4_EXACT_RE = /^\d{1,3}(?:\.\d{1,3}){3}$/
 function isMatch(ip) {
@@ -726,6 +732,7 @@ const matchedTileCount = computed(() => {
 function historyActionLabel(a) {
   return {
     allocate: '分配', reserve: '保留', release: '释放', bind: '绑定 MAC', unbind: '解绑 MAC', update: '修改台账',
+    register: '登记参考',
   }[a] || a
 }
 function onNetworkFilter() {
@@ -980,9 +987,15 @@ async function unbindInEdit() {
 }
 async function releaseIp(row) {
   try {
-    await ElMessageBox.confirm(`确定释放 IP ${row.ip_address} 吗？释放后将清空使用人与绑定信息（历史记录保留）。`, '释放确认', { type: 'warning' })
+    const isRegistered = row.status === 'registered'
+    await ElMessageBox.confirm(
+      isRegistered
+        ? `确定删除 IP ${row.ip_address} 的参考登记信息吗？删除后该 IP 的占用状态将以设备快照观测为准（不修改快照数据）。`
+        : `确定释放 IP ${row.ip_address} 吗？释放后将清空使用人与绑定信息（历史记录保留）。`,
+      isRegistered ? '删除登记确认' : '释放确认', { type: 'warning' },
+    )
     await post(`/api/ipam/ips/${row.id}/release`, {})
-    ElMessage.success('已释放')
+    ElMessage.success(isRegistered ? '已删除登记' : '已释放')
     await reloadAll()
   } catch (e) {
     if (e !== 'cancel' && e !== 'close') ElMessage.error(e.message || String(e))
@@ -1562,6 +1575,10 @@ onMounted(async () => {
   background: #f59e0b;
   border-color: #d97706;
 }
+.sq.state-registered {
+  background: #94a3b8;
+  border-color: #64748b;
+}
 .sq.state-reserved {
   background: #8b5cf6;
   border-color: #7c3aed;
@@ -1703,6 +1720,11 @@ onMounted(async () => {
 .ip-tile.state-observed {
   background: #f59e0b;
   border-color: #d97706;
+  color: #ffffff;
+}
+.ip-tile.state-registered {
+  background: #94a3b8;
+  border-color: #64748b;
   color: #ffffff;
 }
 .ip-tile.state-reserved {
