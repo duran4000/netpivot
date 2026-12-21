@@ -115,6 +115,9 @@
           </div>
           <el-descriptions :column="1" size="small" border>
             <el-descriptions-item label="IP">{{ selectedNode.ip || '-' }}</el-descriptions-item>
+            <el-descriptions-item v-if="selectedNode.attachedIps && selectedNode.attachedIps.length" label="附属 IP">
+              <span class="mono">{{ selectedNode.attachedIps.join('、') }}</span>
+            </el-descriptions-item>
             <el-descriptions-item label="角色">
               <el-tag size="small" :color="roleColors[selectedNode.role]" effect="dark" style="border: none; color: #111">
                 {{ roleLabels[selectedNode.role] || selectedNode.role }}

@@ -15,10 +15,15 @@ from . import topology as topo
 
 # ============ 资产 / 已知 IP ============
 def inventory(network: str | None = None) -> dict[str, Any]:
+    attached_ips = {
+        r["ip"] for r in db.query("SELECT ip FROM devices WHERE COALESCE(parent_ip, '') <> ''")
+    }
     if network:
         rows = db.query("SELECT * FROM device_assets WHERE network_name = ? ORDER BY device_ip", (network,))
     else:
         rows = db.query("SELECT * FROM device_assets ORDER BY network_name, device_ip")
+    if attached_ips:
+        rows = [r for r in rows if (r.get("device_ip") or "") not in attached_ips]
     vendors: dict[str, int] = defaultdict(int)
     models: dict[str, int] = defaultdict(int)
     networks: dict[str, int] = defaultdict(int)

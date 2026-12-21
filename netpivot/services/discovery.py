@@ -100,7 +100,9 @@ def discover(network: str = "", cidr: str = "", subnet_id: int | None = None,
     if not target_cidr:
         raise ValueError("请填写要扫描的 CIDR 网段，或在目标网络下配置唯一的 IPAM 子网")
     alive = scan_cidr(target_cidr, ports=ports, timeout=timeout, max_hosts=max_hosts)
-    known = {r["ip"] for r in db.query("SELECT ip FROM devices")}
+    known_rows = db.query("SELECT ip, COALESCE(parent_ip, '') AS parent_ip FROM devices")
+    known = {r["ip"] for r in known_rows}
+    attached_map = {r["ip"]: r["parent_ip"] for r in known_rows if (r.get("parent_ip") or "").strip()}
     items: list[dict[str, Any]] = []
     unknown = 0
     for a in alive:
@@ -109,11 +111,14 @@ def discover(network: str = "", cidr: str = "", subnet_id: int | None = None,
         managed = ip in known
         if not managed:
             unknown += 1
-        items.append({
+        item = {
             "ip": ip, "ports": a["ports"], "managed": managed,
             "mac": mac, "vendor": vendor,
             "guess": "网络设备" if (22 in a["ports"] or 23 in a["ports"] or 161 in a["ports"]) else "",
-        })
+        }
+        if ip in attached_map:
+            item["attached_to"] = attached_map[ip]
+        items.append(item)
     now = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     try:
         db.execute(

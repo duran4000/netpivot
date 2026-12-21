@@ -411,7 +411,10 @@ const pathNodeOptions = computed(() => {
     if (am) return am
     return String(a.label || '').localeCompare(String(b.label || ''))
   })
-  return nodes.map((n) => ({ id: n.id, label: `${n.label}${n.ip ? ' · ' + n.ip : ''}${n.managed ? '' : '（未纳管）'}` }))
+  return nodes.map((n) => {
+    const ips = [n.ip, ...(n.attachedIps || [])].filter(Boolean).join(' / ')
+    return { id: n.id, label: `${n.label}${ips ? ' · ' + ips : ''}${n.managed ? '' : '（未纳管）'}` }
+  })
 })
 
 function clearPath() {

@@ -22,11 +22,12 @@ _CSV_HEADER_MAP = {
     "description": "description", "描述": "description", "备注": "description",
     "network": "network", "网络": "network", "所属网络": "network",
     "is_locked": "is_locked", "锁定": "is_locked", "是否锁定": "is_locked",
+    "parent_ip": "parent_ip", "主ip": "parent_ip", "主 ip": "parent_ip", "附属主ip": "parent_ip",
 }
 
 
 def export_devices_csv(network: str = "") -> str:
-    sql = """SELECT n.name AS network, d.name, d.alias, d.ip, d.device_uid, d.vendor, d.device_type, d.description, d.is_locked
+    sql = """SELECT n.name AS network, d.name, d.alias, d.ip, d.device_uid, d.vendor, d.device_type, d.description, d.is_locked, d.parent_ip
              FROM devices d
              LEFT JOIN network_devices nd ON nd.device_id = d.id
              LEFT JOIN networks n ON n.id = nd.network_id"""
@@ -38,12 +39,12 @@ def export_devices_csv(network: str = "") -> str:
     rows = db.query(sql, params)
     buf = io.StringIO()
     writer = csv.writer(buf, lineterminator="\n")
-    writer.writerow(["network", "device_uid", "name", "alias", "ip", "vendor", "device_type", "description", "is_locked"])
+    writer.writerow(["network", "device_uid", "name", "alias", "ip", "vendor", "device_type", "description", "is_locked", "parent_ip"])
     for r in rows:
         writer.writerow([r.get("network") or "", r.get("device_uid") or "", r.get("name") or "", r.get("alias") or "",
                          r.get("ip") or "",
                          r.get("vendor") or "", r.get("device_type") or "", r.get("description") or "",
-                         1 if r.get("is_locked") else 0])
+                         1 if r.get("is_locked") else 0, r.get("parent_ip") or ""])
     return "\ufeff" + buf.getvalue()
 
 
@@ -92,6 +93,16 @@ def import_devices_csv(text: str, default_network: str = "") -> dict[str, Any]:
             if csv_uid and not re.fullmatch(r"[A-Za-z0-9_-]{3,40}", csv_uid):
                 stats["errors"].append({"line": line_no, "ip": ip, "error": "device_uid 格式不正确"})
                 continue
+            parent_ip = (data.get("parent_ip") or "").strip()
+            if parent_ip:
+                try:
+                    ipaddress.ip_address(parent_ip)
+                except ValueError:
+                    stats["errors"].append({"line": line_no, "ip": ip, "error": f"主 IP {parent_ip} 格式不正确"})
+                    continue
+                if parent_ip == ip:
+                    stats["errors"].append({"line": line_no, "ip": ip, "error": "主 IP 不能与设备自身 IP 相同"})
+                    continue
             # 身份匹配优先按不可变 device_uid，其次按 IP；这样 IP / sysname 变化仍更新同一设备
             existing = None
             if csv_uid:
@@ -128,16 +139,19 @@ def import_devices_csv(text: str, default_network: str = "") -> dict[str, Any]:
                 if "is_locked" in data:
                     updates.append("is_locked = ?")
                     vals.append(parse_locked(data["is_locked"]))
+                if "parent_ip" in data:
+                    updates.append("parent_ip = ?")
+                    vals.append(parent_ip)
                 if updates:
                     conn.execute(f"UPDATE devices SET {', '.join(updates)} WHERE id = ?", vals + [did])
                 stats["updated"] += 1
             else:
                 uid = csv_uid or db.new_device_uid()
                 cur = conn.execute(
-                    """INSERT INTO devices(name, alias, ip, device_uid, vendor, credential_id, description, is_locked, device_type)
-                       VALUES (?,?,?,?,?,NULL,?,?,?)""",
+                    """INSERT INTO devices(name, alias, ip, device_uid, vendor, credential_id, description, is_locked, device_type, parent_ip)
+                       VALUES (?,?,?,?,?,NULL,?,?,?,?)""",
                     (data.get("name") or ip, (data.get("alias") or "")[:100], ip, uid, vendor,
-                     data.get("description") or "", parse_locked(data.get("is_locked")), dtype),
+                     data.get("description") or "", parse_locked(data.get("is_locked")), dtype, parent_ip),
                 )
                 did = cur.lastrowid
                 stats["created"] += 1

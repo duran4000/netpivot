@@ -37,6 +37,7 @@ CREATE TABLE IF NOT EXISTS devices (
     description TEXT DEFAULT '',
     is_locked INTEGER DEFAULT 0,
     device_type TEXT DEFAULT 'access',
+    parent_ip TEXT DEFAULT '',
     created_at TEXT DEFAULT (datetime('now', 'localtime'))
 );
 
@@ -745,6 +746,7 @@ def init_db() -> None:
             ("devices", "is_locked", "ALTER TABLE devices ADD COLUMN is_locked INTEGER DEFAULT 0"),
             ("devices", "device_uid", "ALTER TABLE devices ADD COLUMN device_uid TEXT DEFAULT ''"),
             ("devices", "alias", "ALTER TABLE devices ADD COLUMN alias TEXT DEFAULT ''"),
+            ("devices", "parent_ip", "ALTER TABLE devices ADD COLUMN parent_ip TEXT DEFAULT ''"),
             ("backup_tasks", "command_profile", "ALTER TABLE backup_tasks ADD COLUMN command_profile TEXT DEFAULT 'full_config'"),
             ("backup_tasks", "device_ips", "ALTER TABLE backup_tasks ADD COLUMN device_ips TEXT DEFAULT ''"),
             ("users", "name", "ALTER TABLE users ADD COLUMN name TEXT DEFAULT ''"),

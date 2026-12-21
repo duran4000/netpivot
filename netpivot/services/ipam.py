@@ -131,10 +131,18 @@ def observed_map(network: str | None = None) -> dict[tuple[str, str], dict[str, 
     net_sql = " WHERE network_name = ?" if network else ""
     params: tuple[Any, ...] = (network,) if network else ()
     obs: dict[tuple[str, str], dict[str, str]] = {}
+    try:
+        attached_ips = {
+            r["ip"] for r in db.query("SELECT ip FROM devices WHERE COALESCE(parent_ip, '') <> ''")
+        }
+    except Exception:  # noqa: BLE001
+        attached_ips = set()
 
     def add(net: str, ip: str, mac: str = "", hostname: str = "") -> None:
         ip = (ip or "").strip()
         if not is_valid_ipv4(ip) or ip in ("0.0.0.0", "255.255.255.255"):
+            return
+        if ip in attached_ips:
             return
         item = obs.setdefault((net, ip), {"mac": "", "hostname": ""})
         if mac and mac not in ("ffffffffffff",) and not item["mac"]:

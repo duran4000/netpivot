@@ -300,6 +300,37 @@ def list_devices(network_id: int | None = None, q: str = ""):
     return rows
 
 
+def _validate_parent_ip(conn, parent_ip: Any, *, child_ids: list[int], child_ip: str = "") -> str:
+    """校验附属 IP 的主 IP：不能是自身，主 IP 必须存在且不是附属 IP、也没有自己的附属 IP。返回规范化后的主 IP。"""
+    parent_ip = str(parent_ip or "").strip()
+    if not parent_ip:
+        return ""
+    if child_ip and parent_ip == child_ip:
+        raise HTTPException(400, "主 IP 不能与设备自身 IP 相同")
+    row = conn.execute("SELECT id, parent_ip FROM devices WHERE ip = ?", (parent_ip,)).fetchone()
+    if not row:
+        raise HTTPException(400, f"主 IP {parent_ip} 不在设备台账中，请先添加该设备")
+    if row["id"] in child_ids:
+        raise HTTPException(400, "不能把所选设备自身设置为主 IP")
+    if (row["parent_ip"] or "").strip():
+        raise HTTPException(400, f"主 IP {parent_ip} 本身是附属 IP，请选择主设备 IP")
+    if child_ids:
+        ph = ",".join("?" * len(child_ids))
+        child_ips = [
+            r["ip"] for r in conn.execute(f"SELECT ip FROM devices WHERE id IN ({ph})", list(child_ids)).fetchall()
+            if r["ip"]
+        ]
+        if child_ips:
+            ph2 = ",".join("?" * len(child_ips))
+            has_child = conn.execute(
+                f"SELECT 1 FROM devices WHERE parent_ip IN ({ph2}) AND id NOT IN ({ph}) LIMIT 1",
+                child_ips + list(child_ids),
+            ).fetchone()
+            if has_child:
+                raise HTTPException(400, "所选设备已有附属 IP，不能再设为附属 IP（不支持多级附属）")
+    return parent_ip
+
+
 @router.post("/devices")
 def create_device(payload: dict[str, Any] = Body(...)):
     ip = (payload.get("ip") or "").strip()
@@ -307,18 +338,25 @@ def create_device(payload: dict[str, Any] = Body(...)):
         raise HTTPException(400, "设备 IP 不能为空")
     uid = db.new_device_uid()
     try:
-        did = db.execute(
-            """INSERT INTO devices(name, alias, ip, device_uid, vendor, credential_id, description, is_locked, device_type)
-               VALUES (?,?,?,?,?,?,?,?,?)""",
-            (payload.get("name") or ip, str(payload.get("alias") or "").strip()[:100], ip, uid,
-             payload.get("vendor") or "huawei",
-             payload.get("credential_id") or None, payload.get("description", ""),
-             1 if payload.get("is_locked") else 0, payload.get("device_type") or "access"),
-        )
+        with db.session() as conn:
+            parent_ip = _validate_parent_ip(conn, payload.get("parent_ip"), child_ids=[], child_ip=ip)
+            cur = conn.execute(
+                """INSERT INTO devices(name, alias, ip, device_uid, vendor, credential_id, description, is_locked,
+                                       device_type, parent_ip)
+                   VALUES (?,?,?,?,?,?,?,?,?,?)""",
+                (payload.get("name") or ip, str(payload.get("alias") or "").strip()[:100], ip, uid,
+                 payload.get("vendor") or "huawei",
+                 payload.get("credential_id") or None, payload.get("description", ""),
+                 1 if payload.get("is_locked") else 0, payload.get("device_type") or "access", parent_ip),
+            )
+            did = cur.lastrowid
+    except HTTPException:
+        raise
     except Exception as exc:  # noqa: BLE001
         raise HTTPException(400, f"创建失败: {exc}") from exc
     _set_device_networks(did, payload.get("network_ids") or [])
-    audit.log("新增设备", payload.get("name") or ip, f"IP {ip}，设备标识 {uid}，厂商 {payload.get('vendor') or 'huawei'}")
+    audit.log("新增设备", payload.get("name") or ip,
+              f"IP {ip}，设备标识 {uid}，厂商 {payload.get('vendor') or 'huawei'}" + (f"，附属主 IP {parent_ip}" if parent_ip else ""))
     return {"id": did, "device_uid": uid}
 
 
@@ -341,18 +379,29 @@ def update_device(did: int, payload: dict[str, Any] = Body(...)):
     conflict = db.query_one("SELECT id, name FROM devices WHERE ip = ? AND id <> ?", (ip, did))
     if conflict:
         raise HTTPException(400, f"IP {ip} 已被设备「{conflict.get('name') or conflict['id']}」占用")
-    # 修改 IP / 名称不会改变设备标识（device_uid 创建后保持不可变）
-    db.execute(
-        """UPDATE devices SET name=?, alias=?, ip=?, vendor=?, credential_id=?, description=?, is_locked=?,
-           device_type=? WHERE id=?""",
-        (payload.get("name") or ip, str(payload.get("alias") or "").strip()[:100], ip,
-         payload.get("vendor") or "huawei",
-         payload.get("credential_id") or None, payload.get("description", ""),
-         1 if payload.get("is_locked") else 0, payload.get("device_type") or "access", did),
-    )
+    with db.session() as conn:
+        current = conn.execute("SELECT ip, parent_ip FROM devices WHERE id = ?", (did,)).fetchone()
+        old_ip = (current["ip"] or "") if current else ""
+        if "parent_ip" in payload:
+            parent_ip = _validate_parent_ip(conn, payload.get("parent_ip"), child_ids=[did], child_ip=ip)
+        else:
+            parent_ip = ((current["parent_ip"] or "") if current else "").strip()
+        # 修改 IP / 名称不会改变设备标识（device_uid 创建后保持不可变）
+        conn.execute(
+            """UPDATE devices SET name=?, alias=?, ip=?, vendor=?, credential_id=?, description=?, is_locked=?,
+               device_type=?, parent_ip=? WHERE id=?""",
+            (payload.get("name") or ip, str(payload.get("alias") or "").strip()[:100], ip,
+             payload.get("vendor") or "huawei",
+             payload.get("credential_id") or None, payload.get("description", ""),
+             1 if payload.get("is_locked") else 0, payload.get("device_type") or "access", parent_ip, did),
+        )
+        # 主设备 IP 变更时，附属 IP 指向同步更新
+        if old_ip and old_ip != ip:
+            conn.execute("UPDATE devices SET parent_ip = ? WHERE parent_ip = ?", (ip, old_ip))
     if "network_ids" in payload:
         _set_device_networks(did, payload.get("network_ids") or [])
-    audit.log("修改设备", payload.get("name") or ip, f"IP {ip}")
+    audit.log("修改设备", payload.get("name") or ip,
+              f"IP {ip}" + (f"，附属主 IP {parent_ip}" if parent_ip else ""))
     return {"ok": True}
 
 
@@ -360,6 +409,9 @@ def update_device(did: int, payload: dict[str, Any] = Body(...)):
 def delete_device(did: int):
     row = db.query_one("SELECT name, ip FROM devices WHERE id = ?", (did,)) or {}
     db.execute("DELETE FROM devices WHERE id = ?", (did,))
+    if row.get("ip"):
+        # 主设备被删除后，其附属 IP 恢复为独立设备
+        db.execute("UPDATE devices SET parent_ip = '' WHERE parent_ip = ?", (row.get("ip"),))
     audit.log("删除设备", row.get("name") or row.get("ip") or f"#{did}", f"IP {row.get('ip', '')}")
     return {"ok": True}
 
@@ -399,6 +451,13 @@ def batch_devices(payload: dict[str, Any] = Body(...)):
                 raise HTTPException(400, "请选择或填写厂商")
             conn.execute(f"UPDATE devices SET vendor=? WHERE id IN ({ph})", [vendor] + ids)
             audit_args = ("批量设置厂商", f"{len(ids)} 台设备", f"厂商={vendor}")
+        elif action == "attach":
+            parent_ip = _validate_parent_ip(conn, payload.get("value"), child_ids=list(ids))
+            conn.execute(f"UPDATE devices SET parent_ip=? WHERE id IN ({ph})", [parent_ip] + ids)
+            audit_args = ("批量标记附属IP", f"{len(ids)} 台设备", f"附属主 IP={parent_ip}")
+        elif action == "detach":
+            conn.execute(f"UPDATE devices SET parent_ip='' WHERE id IN ({ph})", ids)
+            audit_args = ("批量取消附属IP", f"{len(ids)} 台设备", "恢复为独立设备")
         elif action == "network":
             net_ids: list[int] = []
             for raw in payload.get("network_ids") or []:

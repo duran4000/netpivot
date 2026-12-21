@@ -202,6 +202,7 @@ def merge_devices(keep_id: int, drop_id: int) -> dict[str, Any]:
     if conflict:
         raise ValueError(f"目标 IP {drop['ip']} 已被其他设备「{conflict.get('name') or conflict['id']}」占用，无法合并")
     new_ip = drop["ip"] or keep["ip"]
+    old_keep_ip = keep["ip"] or ""
     new_name = (drop.get("name") or "").strip() or (keep.get("name") or "")
     with db.session() as conn:
         # 迁移网络归属与硬件指纹
@@ -221,6 +222,10 @@ def merge_devices(keep_id: int, drop_id: int) -> dict[str, Any]:
         # 先删除重复设备行（释放 IP 唯一约束），再把旧设备的 IP / 名称更新为最新值
         conn.execute("DELETE FROM devices WHERE id = ?", (drop_id,))
         conn.execute("UPDATE devices SET ip = ?, name = ? WHERE id = ?", (new_ip, new_name, keep_id))
+        # 主设备 IP 变化后，附属 IP 的指向保持有效；合并后的设备自身作为主设备
+        if old_keep_ip and old_keep_ip != new_ip:
+            conn.execute("UPDATE devices SET parent_ip = ? WHERE parent_ip = ?", (new_ip, old_keep_ip))
+        conn.execute("UPDATE devices SET parent_ip = '' WHERE ip = ?", (new_ip,))
     from . import alerts as alerts_svc
 
     try:

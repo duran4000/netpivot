@@ -36,6 +36,7 @@ def get_collection_devices(network_name: str) -> list[dict[str, Any]]:
            LEFT JOIN credentials c ON d.credential_id = c.id
            LEFT JOIN credentials def_c ON def_c.name = 'default'
            WHERE n.name = ? AND (d.is_locked IS NULL OR d.is_locked = 0)
+             AND COALESCE(d.parent_ip, '') = ''
            ORDER BY d.ip""",
         (network_name,),
     )
@@ -59,7 +60,7 @@ def list_collectable_devices(network_name: str) -> dict[str, Any]:
            JOIN networks n ON nd.network_id = n.id
            LEFT JOIN credentials c ON d.credential_id = c.id
            LEFT JOIN credentials def_c ON def_c.name = 'default'
-           WHERE n.name = ?
+           WHERE n.name = ? AND COALESCE(d.parent_ip, '') = ''
            ORDER BY d.ip""",
         (network_name,),
     )
@@ -142,7 +143,7 @@ def normalize_device_ips(network_name: str, raw: Any) -> list[str]:
             """SELECT d.ip FROM devices d
                JOIN network_devices nd ON d.id = nd.device_id
                JOIN networks n ON nd.network_id = n.id
-               WHERE n.name = ?""",
+               WHERE n.name = ? AND COALESCE(d.parent_ip, '') = ''""",
             (network_name,),
         )
     }

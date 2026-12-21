@@ -66,15 +66,53 @@ def load_configured_roles(network: str) -> dict[str, str]:
     rows = db.query(
         """SELECT d.ip, d.device_type FROM devices d
            JOIN network_devices nd ON d.id = nd.device_id
-           JOIN networks n ON n.id = nd.network_id WHERE n.name = ?""",
+           JOIN networks n ON n.id = nd.network_id
+           WHERE n.name = ? AND COALESCE(d.parent_ip, '') = ''""",
         (network,),
     )
     return {r["ip"]: (r["device_type"] or "") for r in rows}
 
 
+def _attached_ip_map() -> dict[str, str]:
+    """附属 IP -> 主 IP 映射。"""
+    try:
+        rows = db.query(
+            """SELECT d.ip, d.parent_ip FROM devices d
+               WHERE COALESCE(d.parent_ip, '') <> ''
+                 AND EXISTS (SELECT 1 FROM devices p WHERE p.ip = d.parent_ip)"""
+        )
+    except Exception:  # noqa: BLE001
+        return {}
+    out: dict[str, str] = {}
+    for r in rows:
+        child = (r.get("ip") or "").strip()
+        parent = (r.get("parent_ip") or "").strip()
+        if child and parent and child != parent:
+            out[child] = parent
+    return out
+
+
+def _ip_sort_key(ip: str) -> tuple[int, Any]:
+    import ipaddress
+
+    try:
+        addr = ipaddress.ip_address(ip)
+        return (addr.version, int(addr))
+    except ValueError:
+        return (9, ip)
+
+
 def build_graph(network: str) -> dict[str, Any]:
     """从已解析数据构建拓扑图模型。"""
+    attached_to = _attached_ip_map()
+
+    def canonical_ip(ip: str) -> str:
+        ip = (ip or "").strip()
+        return attached_to.get(ip, ip)
+
     assets = db.query("SELECT * FROM device_assets WHERE network_name = ?", (network,))
+    # 附属 IP 不单独成节点，其数据归并到主 IP
+    assets = [a for a in assets if canonical_ip(a.get("device_ip") or "") == (a.get("device_ip") or "").strip()]
     lldp_rows = db.query("SELECT * FROM lldp_neighbors WHERE network_name = ?", (network,))
     configured = load_configured_roles(network)
 
@@ -148,14 +186,14 @@ def build_graph(network: str) -> dict[str, Any]:
     # 2) LLDP 有向记录
     directed: list[dict[str, Any]] = []
     for r in lldp_rows:
-        src_ip = r["device_ip"]
-        src_asset = next((a for a in assets if a["device_ip"] == src_ip), None)
+        src_ip = canonical_ip(r["device_ip"])
+        src_asset = next((a for a in assets if canonical_ip(a["device_ip"]) == src_ip), None)
         src_name = (src_asset or {}).get("hostname") or src_ip
         src_nid = ensure_node(src_name, src_ip, managed=src_asset is not None,
                               vendor=(src_asset or {}).get("vendor", ""),
                               model=(src_asset or {}).get("model", ""))
         remote_name = (r.get("remote_device_name") or "").strip()
-        remote_ip = (r.get("remote_ip") or "").strip()
+        remote_ip = canonical_ip(r.get("remote_ip") or "")
         if not remote_name and not remote_ip:
             continue
         # 解析对端节点
@@ -244,8 +282,8 @@ def build_graph(network: str) -> dict[str, Any]:
     manual_rows = db.query(
         "SELECT * FROM manual_links WHERE network_name = ? AND enabled = 1 ORDER BY id", (network,))
     for m in manual_rows:
-        src_nid = by_ip.get((m.get("a_device_ip") or "").strip())
-        dst_nid = by_ip.get((m.get("b_device_ip") or "").strip())
+        src_nid = by_ip.get(canonical_ip(m.get("a_device_ip") or ""))
+        dst_nid = by_ip.get(canonical_ip(m.get("b_device_ip") or ""))
         if not src_nid or not dst_nid or src_nid == dst_nid:
             continue
         link_type = (m.get("link_type") or "transit").strip().lower() or "transit"
@@ -304,6 +342,15 @@ def build_graph(network: str) -> dict[str, Any]:
             n["alias"] = al
             n["name"] = n["label"]
             n["label"] = al
+
+    # 附属 IP 挂到主 IP 节点上展示（不单独成节点）
+    attached_children: dict[str, list[str]] = defaultdict(list)
+    for child_ip, parent_ip in attached_to.items():
+        attached_children[parent_ip].append(child_ip)
+    for n in nodes.values():
+        kids = attached_children.get(n.get("ip") or "")
+        if kids and n.get("managed"):
+            n["attachedIps"] = sorted(set(kids), key=_ip_sort_key)
 
     node_list = sorted(nodes.values(), key=lambda n: (not n["managed"], n["label"].lower()))
     return {
@@ -405,8 +452,11 @@ def mermaid_source(graph: dict[str, Any], highlights: dict | None = None,
     def node_line(n: dict) -> str:
         nid = _mid(n["id"])
         label = _esc_mermaid(n["label"])
-        if n.get("ip"):
-            label += "\\n" + _esc_mermaid(n["ip"])
+        ips = [n.get("ip")] if n.get("ip") else []
+        if n.get("attachedIps"):
+            ips.extend(n["attachedIps"])
+        if ips:
+            label += "\\n" + _esc_mermaid(" / ".join(ips))
         cls = n.get("role", "unknown") if n.get("managed", True) else "unmanaged"
         lbl = f'["{label}"]'
         if n.get("role") == "router":

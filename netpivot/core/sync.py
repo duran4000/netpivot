@@ -250,6 +250,16 @@ def sync_snapshots(emit: Callable[[str], None] | None = None, progress: Callable
                     tasks.append({"network": net["network"], "ip": dev["ip"], "path": dev["path"],
                                   "file": dev["file"], "batch": batch["name"]})
 
+    # 附属 IP 不参与快照解析分析，其数据以主 IP 设备为准
+    try:
+        attached_ips = {
+            r["ip"] for r in db.query("SELECT ip FROM devices WHERE COALESCE(parent_ip, '') <> ''")
+        }
+    except Exception:  # noqa: BLE001
+        attached_ips = set()
+    if attached_ips:
+        tasks = [t for t in tasks if t["ip"] not in attached_ips]
+
     from ..services import changes
 
     total = len(tasks)

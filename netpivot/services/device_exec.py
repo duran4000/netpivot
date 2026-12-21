@@ -153,6 +153,8 @@ def get_device_for_exec(device_id: Any) -> dict[str, Any]:
         raise DeviceExecError("设备不存在")
     if row.get("is_locked"):
         raise DeviceExecError("该设备已锁定（跳过采集），请先在设备管理中解除锁定")
+    if (row.get("parent_ip") or "").strip():
+        raise DeviceExecError(f"该设备是附属 IP（主 IP {row['parent_ip']}），不参与采集与命令执行，请对主 IP 设备操作")
     row["eff_password"] = crypto.decrypt(row.get("eff_password") or "")
     row["eff_secret"] = crypto.decrypt(row.get("eff_secret") or "")
     row["eff_username"] = (row.get("eff_username") or "").strip()

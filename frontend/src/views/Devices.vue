@@ -43,6 +43,7 @@
           <el-button size="small" plain :disabled="!selectedDevices.length" @click="openBatchNet">批量设置网络</el-button>
           <el-button size="small" plain :disabled="!selectedDevices.length" @click="openBatchVendor">批量设置厂商</el-button>
           <el-button size="small" plain :disabled="!selectedDevices.length" @click="openBatchCred">批量设置凭证</el-button>
+          <el-button size="small" plain :disabled="!selectedDevices.length" @click="openBatchAttach">设置为附属 IP</el-button>
           <el-button size="small" type="danger" plain :disabled="!selectedDevices.length" @click="batchDelete">
             批量删除 ({{ selectedDevices.length }})
           </el-button>
@@ -63,6 +64,12 @@
           </el-table-column>
           <el-table-column prop="name" label="名称" min-width="150" show-overflow-tooltip />
           <el-table-column prop="ip" label="IP 地址" width="130" />
+          <el-table-column label="附属主 IP" width="136">
+            <template #default="{ row }">
+              <el-tag v-if="row.parent_ip" size="small" type="warning" effect="plain" class="mono" title="该 IP 是设备附属 IP：不参与采集与分析，拓扑中挂在其主 IP 节点上展示">{{ row.parent_ip }}</el-tag>
+              <span v-else class="muted">-</span>
+            </template>
+          </el-table-column>
           <el-table-column label="设备标识（唯一）" width="160">
             <template #default="{ row }">
               <span v-if="row.device_uid" class="mono uid-text" title="设备唯一标识，IP / 名称变化不改变；点击复制" @click="copyUid(row.device_uid)">{{ row.device_uid }}</span>
@@ -193,6 +200,12 @@
         <el-form-item label="设备名称"><el-input v-model="deviceDialog.form.name" placeholder="设备名称（留空使用 IP；采集解析后自动替换为 sysname）" /></el-form-item>
         <el-form-item label="设备别名"><el-input v-model="deviceDialog.form.alias" maxlength="100" placeholder="友好的中文名称，例如 一楼机房核心交换机（可空；展示时优先使用）" /></el-form-item>
         <el-form-item label="IP 地址"><el-input v-model="deviceDialog.form.ip" placeholder="192.168.1.1" /></el-form-item>
+        <el-form-item label="附属主 IP">
+          <el-select v-model="deviceDialog.form.parent_ip" clearable filterable allow-create default-first-option
+            placeholder="留空表示独立设备；指定后该 IP 作为主 IP 的附属，不参与采集与分析" style="width: 100%">
+            <el-option v-for="d in dialogParentOptions" :key="d.ip" :label="`${d.alias || d.name || d.ip} (${d.ip})`" :value="d.ip" />
+          </el-select>
+        </el-form-item>
         <el-form-item label="厂商">
           <el-select v-model="deviceDialog.form.vendor" filterable allow-create default-first-option style="width: 100%">
             <el-option v-for="v in vendorOptions" :key="v.value" :label="v.label" :value="v.value" />
@@ -248,7 +261,7 @@
     <!-- CSV 导入导出 -->
     <el-dialog v-model="csvDlg.visible" title="导入设备 CSV" width="640px">
       <div class="muted" style="margin-bottom: 8px">
-        表头支持：<span class="mono">device_uid,ip,name,alias,vendor,device_type,description,network,is_locked</span>（ip 必填，其余可选；alias 为设备别名/友好中文名称；优先按 device_uid、其次按 IP 匹配已有设备，因此 IP 或名称变化仍更新同一设备；network 不存在时自动创建并关联）。
+        表头支持：<span class="mono">device_uid,ip,name,alias,vendor,device_type,description,network,is_locked,parent_ip</span>（ip 必填，其余可选；alias 为设备别名/友好中文名称；parent_ip 填写后该 IP 作为设备附属 IP 挂到指定主 IP；优先按 device_uid、其次按 IP 匹配已有设备，因此 IP 或名称变化仍更新同一设备；network 不存在时自动创建并关联）。
       </div>
       <div class="toolbar-row" style="margin-bottom: 8px">
         <input type="file" accept=".csv,text/csv" @change="onCsvFile" />
@@ -290,7 +303,7 @@
           <el-table-column label="开放端口" min-width="140"><template #default="{ row }">{{ (row.ports || []).join(', ') }}</template></el-table-column>
           <el-table-column label="状态" width="110">
             <template #default="{ row }">
-              <el-tag size="small" :type="row.managed ? 'success' : 'warning'">{{ row.managed ? (row.imported ? '本次已纳管' : '已纳管') : '未纳管' }}</el-tag>
+              <el-tag size="small" :type="row.managed ? 'success' : 'warning'">{{ row.attached_to ? `附属 ${row.attached_to}` : (row.managed ? (row.imported ? '本次已纳管' : '已纳管') : '未纳管') }}</el-tag>
             </template>
           </el-table-column>
           <el-table-column label="推测类型" width="110"><template #default="{ row }">{{ row.guess || '-' }}</template></el-table-column>
@@ -399,6 +412,27 @@
       </template>
     </el-dialog>
 
+    <!-- 批量标记附属 IP -->
+    <el-dialog v-model="batchAttach.visible" title="标记为设备附属 IP" width="520px">
+      <div class="muted" style="margin-bottom: 10px; line-height: 1.6">
+        已选择 {{ selectedDevices.length }} 台设备（{{ selectedDevices.map((d) => d.ip).join('、') }}）。<br />
+        标记为附属 IP 后：不再对该 IP 进行采集和快照分析，不在网络拓扑图中单独成节点，而是在主 IP 节点上显示（主 IP 后面附带附属 IP）。
+      </div>
+      <el-form label-width="86px">
+        <el-form-item label="主 IP">
+          <el-select v-model="batchAttach.parent_ip" filterable allow-create default-first-option
+            placeholder="选择或输入主设备 IP" style="width: 100%">
+            <el-option v-for="d in attachParentOptions" :key="d.ip" :label="`${d.alias || d.name || d.ip} (${d.ip})`" :value="d.ip" />
+          </el-select>
+        </el-form-item>
+      </el-form>
+      <template #footer>
+        <el-button @click="batchAttach.visible = false">取消</el-button>
+        <el-button plain type="warning" :loading="batchAttach.saving" @click="clearAttach">取消附属标记</el-button>
+        <el-button type="primary" :loading="batchAttach.saving" @click="submitBatchAttach">设为附属 IP</el-button>
+      </template>
+    </el-dialog>
+
     <!-- 重复设备检测 -->
     <el-dialog v-model="dup.visible" title="疑似重复设备（硬件指纹匹配）" width="860px">
       <div class="muted" style="margin-bottom: 10px">
@@ -431,7 +465,7 @@
 </template>
 
 <script setup>
-import { onMounted, reactive, ref } from 'vue'
+import { computed, onMounted, reactive, ref } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { Refresh, Plus, Search, ArrowRight } from '@element-plus/icons-vue'
 import { get, post, put, del, qs, readTextFileAuto, ROLE_COLORS, ROLE_LABELS } from '../api'
@@ -467,6 +501,53 @@ const batchAdd = reactive({
 })
 const batchCred = reactive({ visible: false, saving: false, credential_id: null })
 const batchVendor = reactive({ visible: false, saving: false, vendor: 'huawei' })
+const batchAttach = reactive({ visible: false, saving: false, parent_ip: '' })
+const attachParentOptions = computed(() => {
+  const ids = new Set(selectedDevices.value.map((d) => d.id))
+  return devices.value.filter((d) => d.id && !d.parent_ip && !ids.has(d.id))
+})
+const dialogParentOptions = computed(() =>
+  devices.value.filter((d) => d.id && !d.parent_ip && d.id !== deviceDialog.form.id && d.ip !== deviceDialog.form.ip),
+)
+
+function openBatchAttach() {
+  Object.assign(batchAttach, { visible: true, saving: false, parent_ip: '' })
+}
+async function submitBatchAttach() {
+  const parent = String(batchAttach.parent_ip || '').trim()
+  if (!parent) return ElMessage.warning('请选择或输入主 IP')
+  batchAttach.saving = true
+  try {
+    await post('/api/devices/batch', {
+      action: 'attach',
+      ids: selectedDevices.value.map((d) => d.id),
+      value: parent,
+    })
+    ElMessage.success(`已将 ${selectedDevices.value.length} 台设备标记为 ${parent} 的附属 IP`)
+    batchAttach.visible = false
+    await loadDevices()
+  } catch (e) {
+    ElMessage.error(e.message)
+  } finally {
+    batchAttach.saving = false
+  }
+}
+async function clearAttach() {
+  batchAttach.saving = true
+  try {
+    await post('/api/devices/batch', {
+      action: 'detach',
+      ids: selectedDevices.value.map((d) => d.id),
+    })
+    ElMessage.success(`已取消 ${selectedDevices.value.length} 台设备的附属 IP 标记`)
+    batchAttach.visible = false
+    await loadDevices()
+  } catch (e) {
+    ElMessage.error(e.message)
+  } finally {
+    batchAttach.saving = false
+  }
+}
 
 function openBatchAdd() {
   Object.assign(batchAdd, {
@@ -782,11 +863,11 @@ async function removeNetwork(row) {
 
 function openDeviceDialog(row) {
   if (row) {
-    deviceDialog.form = { ...row, is_locked: !!row.is_locked, network_ids: [...(row.network_ids || [])] }
+    deviceDialog.form = { ...row, parent_ip: row.parent_ip || '', is_locked: !!row.is_locked, network_ids: [...(row.network_ids || [])] }
   } else {
     deviceDialog.form = {
       name: '', alias: '', ip: '', device_uid: '', vendor: 'huawei', device_type: 'access', credential_id: null,
-      network_ids: networks.value[0] ? [networks.value[0].id] : [], is_locked: false, description: '',
+      network_ids: networks.value[0] ? [networks.value[0].id] : [], is_locked: false, description: '', parent_ip: '',
     }
   }
   deviceDialog.visible = true

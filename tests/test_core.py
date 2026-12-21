@@ -3369,6 +3369,96 @@ class CollectionLoggingTests(unittest.TestCase):
             shutil.rmtree(tmp, ignore_errors=True)
 
 
+class AttachedIpTests(unittest.TestCase):
+    """设备附属 IP：标记/取消、排除采集与快照分析、拓扑并入主 IP 节点展示。"""
+
+    def test_attach_ip_lifecycle_collection_and_topology(self):
+        import uuid
+
+        from fastapi.testclient import TestClient
+        from netpivot import db
+        from netpivot.app import app
+        from netpivot.core import analysis, topology as topo
+        from netpivot.services import collector
+
+        with TestClient(app) as c:
+            ah = OpsFeatureTests._admin(c)
+            net = f"UTATT_{uuid.uuid4().hex[:8]}"
+            self.assertEqual(c.post("/api/networks", json={"name": net}, headers=ah).status_code, 200)
+            try:
+                OpsFeatureTests._register_device(net, "10.97.0.1", f"MAIN-SW-{net}", "core")
+                did_child = OpsFeatureTests._register_device(net, "10.97.0.2", f"CHILD-IP-{net}", "access")
+                OpsFeatureTests._register_device(net, "10.97.0.3", f"EDGE-SW-{net}", "access")
+                main_id = db.query_one("SELECT id FROM devices WHERE ip = '10.97.0.1'")["id"]
+                # LLDP：邻接设备看到的是附属 IP，应归并到主 IP 节点
+                db.execute(
+                    """INSERT INTO lldp_neighbors(network_name, device_ip, local_interface, remote_device_name,
+                       remote_interface, remote_ip) VALUES (?,?,?,?,?,?)""",
+                    (net, "10.97.0.3", "GigabitEthernet0/0/1", f"CHILD-IP-{net}", "GigabitEthernet0/0/2", "10.97.0.2"),
+                )
+
+                # 校验：主 IP 不能是自身 / 不存在 / 已有附属的设备不能再挂到其他设备
+                self.assertEqual(c.post("/api/devices/batch", headers=ah, json={
+                    "action": "attach", "ids": [did_child], "value": "10.97.0.2"}).status_code, 400)
+                self.assertEqual(c.post("/api/devices/batch", headers=ah, json={
+                    "action": "attach", "ids": [did_child], "value": "10.97.0.99"}).status_code, 400)
+                r = c.post("/api/devices/batch", headers=ah, json={
+                    "action": "attach", "ids": [did_child], "value": "10.97.0.1"})
+                self.assertEqual(r.status_code, 200, r.text)
+                devs = {d["ip"]: d for d in c.get("/api/devices", headers=ah).json()}
+                self.assertEqual(devs["10.97.0.2"]["parent_ip"], "10.97.0.1")
+                # 已是附属 IP 的主 IP 不能再作为主 IP；已有附属 IP 的设备不能再设为附属
+                did_edge = devs["10.97.0.3"]["id"]
+                self.assertEqual(c.post("/api/devices/batch", headers=ah, json={
+                    "action": "attach", "ids": [did_edge], "value": "10.97.0.2"}).status_code, 400)
+                self.assertEqual(c.post("/api/devices/batch", headers=ah, json={
+                    "action": "attach", "ids": [main_id], "value": "10.97.0.3"}).status_code, 400)
+
+                # 不再被采集
+                collect_ips = [d["ip"] for d in collector.get_collection_devices(net)]
+                self.assertEqual(collect_ips, ["10.97.0.1", "10.97.0.3"])
+                listed = collector.list_collectable_devices(net)
+                self.assertEqual({d["ip"] for d in listed["devices"]}, {"10.97.0.1", "10.97.0.3"})
+                with self.assertRaises(ValueError):
+                    collector.normalize_device_ips(net, ["10.97.0.2"])
+                # 不再被分析（资产统计排除）
+                self.assertEqual(analysis.inventory(net)["total"], 2)
+
+                # 拓扑：附属 IP 不单独成节点，挂在主 IP 节点上；LLDP 对端也归并到主 IP
+                g = topo.build_graph(net)
+                node_ips = {n["ip"] for n in g["nodes"]}
+                self.assertNotIn("10.97.0.2", node_ips)
+                main_node = next(n for n in g["nodes"] if n["ip"] == "10.97.0.1")
+                self.assertEqual(main_node.get("attachedIps"), ["10.97.0.2"])
+                edge_ips = {
+                    tuple(sorted((next(x["ip"] for x in g["nodes"] if x["id"] == e["source"]),
+                                  next(x["ip"] for x in g["nodes"] if x["id"] == e["target"]))))
+                    for e in g["edges"]
+                }
+                self.assertIn(("10.97.0.1", "10.97.0.3"), edge_ips)
+
+                # CSV 导出包含 parent_ip，可再次导入
+                csv_text = c.get(f"/api/assets/devices/export?network={net}", headers=ah).text
+                self.assertIn("parent_ip", csv_text.splitlines()[0])
+                child_line = next(ln for ln in csv_text.splitlines() if "10.97.0.2" in ln)
+                self.assertTrue(child_line.endswith(",10.97.0.1"), child_line)
+
+                # 取消附属标记后恢复为独立设备
+                self.assertEqual(c.post("/api/devices/batch", headers=ah, json={
+                    "action": "detach", "ids": [did_child]}).status_code, 200)
+                self.assertEqual([d["ip"] for d in collector.get_collection_devices(net)],
+                                 ["10.97.0.1", "10.97.0.2", "10.97.0.3"])
+                g2 = topo.build_graph(net)
+                self.assertIn("10.97.0.2", {n["ip"] for n in g2["nodes"]})
+            finally:
+                for table in ("lldp_neighbors", "device_assets", "device_fingerprints"):
+                    db.execute(f"DELETE FROM {table} WHERE network_name = ?", (net,))
+                db.execute("DELETE FROM devices WHERE ip IN ('10.97.0.1','10.97.0.2','10.97.0.3')")
+                row = db.query_one("SELECT id FROM networks WHERE name = ?", (net,))
+                if row:
+                    c.delete(f"/api/networks/{row['id']}", headers=ah)
+
+
 class UserMappingAndAliasTests(unittest.TestCase):
     """IP-使用者对应关系导入/终端定位 与 设备别名（友好中文名称）。"""
 

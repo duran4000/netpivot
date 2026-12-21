@@ -70,6 +70,7 @@ const STYLE = [
   { selector: 'node.role-unknown', style: { 'background-color': '#dee2e6', 'border-color': '#868e96', 'color': '#111827' } },
   { selector: 'node.role-terminal', style: { 'background-color': '#0ea5e9', 'border-color': '#0369a1', 'color': '#ffffff', 'border-width': 3, 'width': 140, 'height': 50 } },
   { selector: 'node.unmanaged', style: { 'shape': 'rectangle', 'background-color': '#ffffff', 'border-style': 'dashed', 'border-color': '#868e96', 'color': '#374151', 'width': 126, 'height': 42 } },
+  { selector: 'node.has-attached', style: { 'width': 178, 'text-max-width': 164 } },
   { selector: 'node.search-hit', style: { 'border-color': '#f59e0b', 'border-width': 5, 'border-style': 'solid' } },
   {
     selector: 'edge',
@@ -123,7 +124,9 @@ const STYLE = [
 
 function nodeLabel(n) {
   const role = ROLE_LABELS[n.role] || n.role || ''
-  const sub = n.ip || role
+  // 主 IP 后附带附属 IP（不单独成节点）
+  const ips = [n.ip, ...(n.attachedIps || [])].filter(Boolean)
+  const sub = ips.length ? ips.join(' / ') : role
   return n.managed ? `${n.label}\n${sub}` : `${n.label}\n${sub || '未纳管'}`
 }
 
@@ -173,6 +176,7 @@ function buildElements() {
   for (const n of visibleNodes) {
     const classes = [`role-${n.role || 'unknown'}`]
     if (!n.managed) classes.push('unmanaged')
+    if (n.attachedIps && n.attachedIps.length) classes.push('has-attached')
     const data = {
       id: n.id, label: nodeLabel(n), ip: n.ip || '', role: n.role || 'unknown',
       managed: n.managed, degree: n.degree || 0, raw: n,
@@ -212,6 +216,11 @@ function nodeBoxSize(n) {
   const raw = n.data('raw') || {}
   const role = String(raw.role || n.data('role') || '').toLowerCase()
   if (n.hasClass('unmanaged')) return { w: 126, h: 42 }
+  if (raw.attachedIps && raw.attachedIps.length) {
+    if (role === 'router') return { w: 178, h: 60 }
+    if (role === 'firewall') return { w: 178, h: 70 }
+    return { w: 178, h: 48 }
+  }
   if (role === 'router') return { w: 150, h: 60 }
   if (role === 'firewall') return { w: 150, h: 70 }
   if (role === 'terminal') return { w: 140, h: 50 }
@@ -610,6 +619,7 @@ function applySearch() {
     const raw = n.data('raw') || {}
     return String(raw.label || '').toLowerCase().includes(text)
       || String(raw.ip || '').toLowerCase().includes(text)
+      || (raw.attachedIps || []).some((ip) => String(ip).toLowerCase().includes(text))
       || String(raw.model || '').toLowerCase().includes(text)
   })
   matched.addClass('search-hit')
