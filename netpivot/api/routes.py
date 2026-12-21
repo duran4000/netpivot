@@ -393,6 +393,12 @@ def batch_devices(payload: dict[str, Any] = Body(...)):
                          [val] + ids)
             audit_args = ("批量设置登录凭证", f"{len(ids)} 台设备",
                           f"凭证 ID={val if val is not None else 'default'}")
+        elif action == "vendor":
+            vendor = str(payload.get("value") or "").strip()[:50]
+            if not vendor:
+                raise HTTPException(400, "请选择或填写厂商")
+            conn.execute(f"UPDATE devices SET vendor=? WHERE id IN ({ph})", [vendor] + ids)
+            audit_args = ("批量设置厂商", f"{len(ids)} 台设备", f"厂商={vendor}")
         elif action == "network":
             net_ids: list[int] = []
             for raw in payload.get("network_ids") or []:

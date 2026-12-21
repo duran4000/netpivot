@@ -3110,6 +3110,13 @@ class BatchDeviceTests(unittest.TestCase):
                     "action": "network", "ids": [did], "network_ids": []}, headers=ah).status_code, 400)
                 self.assertEqual(c.post("/api/devices/batch", json={
                     "action": "network", "ids": [did], "network_ids": [999999]}, headers=ah).status_code, 400)
+                # 批量设置厂商
+                rv = c.post("/api/devices/batch", json={
+                    "action": "vendor", "ids": [did], "value": "tplink"}, headers=ah)
+                self.assertEqual(rv.status_code, 200, rv.text)
+                self.assertEqual(db.query_one("SELECT vendor FROM devices WHERE id = ?", (did,))["vendor"], "tplink")
+                self.assertEqual(c.post("/api/devices/batch", json={
+                    "action": "vendor", "ids": [did], "value": "  "}, headers=ah).status_code, 400)
             finally:
                 if did:
                     db.execute("DELETE FROM network_devices WHERE device_id = ?", (did,))

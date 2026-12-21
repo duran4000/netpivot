@@ -41,6 +41,7 @@
           <el-button @click="loadDevices">查询</el-button>
           <div class="flex1"></div>
           <el-button size="small" plain :disabled="!selectedDevices.length" @click="openBatchNet">批量设置网络</el-button>
+          <el-button size="small" plain :disabled="!selectedDevices.length" @click="openBatchVendor">批量设置厂商</el-button>
           <el-button size="small" plain :disabled="!selectedDevices.length" @click="openBatchCred">批量设置凭证</el-button>
           <el-button size="small" type="danger" plain :disabled="!selectedDevices.length" @click="batchDelete">
             批量删除 ({{ selectedDevices.length }})
@@ -372,6 +373,20 @@
       </template>
     </el-dialog>
 
+    <!-- 批量设置厂商 -->
+    <el-dialog v-model="batchVendor.visible" title="批量设置厂商" width="460px">
+      <div class="muted" style="margin-bottom: 10px">
+        已选择 {{ selectedDevices.length }} 台设备。厂商会影响采集/命令执行时采用的设备驱动与命令模板（例如华为 Telnet 使用 huawei_telnet）。
+      </div>
+      <el-select v-model="batchVendor.vendor" filterable allow-create default-first-option placeholder="选择或输入厂商" style="width: 100%">
+        <el-option v-for="v in vendorOptions" :key="v.value" :label="v.label" :value="v.value" />
+      </el-select>
+      <template #footer>
+        <el-button @click="batchVendor.visible = false">取消</el-button>
+        <el-button type="primary" :loading="batchVendor.saving" @click="submitBatchVendor">应用</el-button>
+      </template>
+    </el-dialog>
+
     <!-- 批量设置凭证 -->
     <el-dialog v-model="batchCred.visible" title="批量设置登录凭证" width="460px">
       <div class="muted" style="margin-bottom: 10px">已选择 {{ selectedDevices.length }} 台设备。留空表示清除单独指定的凭证，回退使用 default 凭证。</div>
@@ -451,6 +466,7 @@ const batchAdd = reactive({
   credential_id: null, network_ids: [], description: '', result: null,
 })
 const batchCred = reactive({ visible: false, saving: false, credential_id: null })
+const batchVendor = reactive({ visible: false, saving: false, vendor: 'huawei' })
 
 function openBatchAdd() {
   Object.assign(batchAdd, {
@@ -480,6 +496,28 @@ async function submitBatchAdd() {
     ElMessage.error(e.message)
   } finally {
     batchAdd.saving = false
+  }
+}
+function openBatchVendor() {
+  Object.assign(batchVendor, { visible: true, saving: false, vendor: 'huawei' })
+}
+async function submitBatchVendor() {
+  const vendor = String(batchVendor.vendor || '').trim()
+  if (!vendor) return ElMessage.warning('请选择或填写厂商')
+  batchVendor.saving = true
+  try {
+    await post('/api/devices/batch', {
+      action: 'vendor',
+      ids: selectedDevices.value.map((d) => d.id),
+      value: vendor,
+    })
+    ElMessage.success(`已为 ${selectedDevices.value.length} 台设备更新厂商`)
+    batchVendor.visible = false
+    await loadDevices()
+  } catch (e) {
+    ElMessage.error(e.message)
+  } finally {
+    batchVendor.saving = false
   }
 }
 function openBatchCred() {
