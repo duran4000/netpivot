@@ -155,6 +155,8 @@ def import_csv(csv_text: str, default_network: str = "", operator: str = "") -> 
     text = (csv_text or "").lstrip("\ufeff").strip()
     if not text:
         raise ValueError("CSV 内容为空")
+    if "\ufffd" in text:
+        raise ValueError("CSV 内容包含乱码（编码不匹配，常见于 Excel 导出的 GBK/ANSI 文件）。请使用文件选择重新导入（自动识别 UTF-8 / GBK），或另存为 UTF-8 编码后重试")
     reader = csv.reader(io.StringIO(text))
     rows = [r for r in reader if any((c or "").strip() for c in r)]
     if not rows:

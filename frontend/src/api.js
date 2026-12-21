@@ -53,6 +53,35 @@ export function qs(params) {
   return s ? `?${s}` : ''
 }
 
+// 读取文本文件并自动识别编码：Windows 下 Excel 导出的 CSV 常为 GBK/ANSI，直接按 UTF-8 读取会乱码
+export async function readTextFileAuto(file) {
+  const buf = await file.arrayBuffer()
+  const bytes = new Uint8Array(buf)
+  if (bytes.length >= 2 && bytes[0] === 0xff && bytes[1] === 0xfe) {
+    return new TextDecoder('utf-16le').decode(buf).replace(/^\ufeff/, '')
+  }
+  if (bytes.length >= 2 && bytes[0] === 0xfe && bytes[1] === 0xff) {
+    try {
+      return new TextDecoder('utf-16be').decode(buf).replace(/^\ufeff/, '')
+    } catch {
+      /* 浏览器不支持 utf-16be 时回退正常流程 */
+    }
+  }
+  try {
+    return new TextDecoder('utf-8', { fatal: true }).decode(buf).replace(/^\ufeff/, '')
+  } catch {
+    for (const enc of ['gb18030', 'gbk', 'big5']) {
+      try {
+        const text = new TextDecoder(enc, { fatal: true }).decode(buf).replace(/^\ufeff/, '')
+        if (!text.includes('\ufffd')) return text
+      } catch {
+        /* 尝试下一种编码 */
+      }
+    }
+    return new TextDecoder('utf-8').decode(buf).replace(/^\ufeff/, '')
+  }
+}
+
 // 端口名展示缩写（与后端 display_port 保持一致的常用前缀）
 const PORT_ABBREV = [
   ['HundredGigabitEthernet', 'HGE'],

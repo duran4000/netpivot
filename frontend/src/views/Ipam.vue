@@ -423,7 +423,7 @@
     <!-- 导入 IP-使用者对应关系 -->
     <el-dialog v-model="mappingImportDialog.visible" title="导入 IP-使用者对应关系（CSV）" width="680px">
       <div class="muted" style="margin-bottom: 8px">
-        表头支持中英文：<span class="mono">IP、MAC、使用人、单位、联系电话、网络、备注</span>（如 IP地址 / MAC地址 / 使用人姓名 / 使用人单位 等也可识别，自动忽略多余列；也支持无表头固定列顺序 <span class="mono">ip,mac,owner,org,phone,network,note</span>）。同一网络下同一 IP 再次导入会更新非空字段。
+        表头支持中英文：<span class="mono">IP、MAC、使用人、单位、联系电话、网络、备注</span>（如 IP地址 / MAC地址 / 使用人姓名 / 使用人单位 等也可识别，自动忽略多余列；也支持无表头固定列顺序 <span class="mono">ip,mac,owner,org,phone,network,note</span>）。同一网络下同一 IP 再次导入会更新非空字段。选择文件时自动识别 UTF-8 / GBK（Excel 默认 ANSI 编码）避免乱码。
       </div>
       <el-form label-width="90px">
         <el-form-item label="默认网络">
@@ -547,7 +547,7 @@ import { computed, onMounted, reactive, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { Refresh, Plus, Download, Upload, Search, Aim } from '@element-plus/icons-vue'
-import { get, post, put, del, qs } from '../api'
+import { get, post, put, del, qs, readTextFileAuto } from '../api'
 import { appState, refreshOverview } from '../store'
 
 const route = useRoute()
@@ -975,14 +975,15 @@ function openImport() {
   importDialog.result = null
   importDialog.visible = true
 }
-function onImportFile(ev) {
+async function onImportFile(ev) {
   const file = ev.target.files?.[0]
   if (!file) return
-  const reader = new FileReader()
-  reader.onload = () => {
-    importDialog.csv = String(reader.result || '')
+  try {
+    importDialog.csv = await readTextFileAuto(file)
+  } catch (e) {
+    ElMessage.error(`读取文件失败：${e.message || e}`)
   }
-  reader.readAsText(file, 'utf-8')
+  ev.target.value = ''
 }
 async function doImport() {
   if (!importDialog.subnet_id) {
@@ -1048,14 +1049,15 @@ function openMappingImport() {
   mappingImportDialog.result = null
   mappingImportDialog.visible = true
 }
-function onMappingImportFile(ev) {
+async function onMappingImportFile(ev) {
   const file = ev.target.files?.[0]
   if (!file) return
-  const reader = new FileReader()
-  reader.onload = () => {
-    mappingImportDialog.csv = String(reader.result || '')
+  try {
+    mappingImportDialog.csv = await readTextFileAuto(file)
+  } catch (e) {
+    ElMessage.error(`读取文件失败：${e.message || e}`)
   }
-  reader.readAsText(file, 'utf-8')
+  ev.target.value = ''
 }
 async function doMappingImport() {
   if (!mappingImportDialog.csv.trim()) {

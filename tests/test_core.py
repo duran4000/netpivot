@@ -3404,6 +3404,12 @@ class UserMappingAndAliasTests(unittest.TestCase):
                 self.assertEqual(r.status_code, 200, r.text)
                 self.assertEqual(r.json()["created"], 0)
                 self.assertEqual(r.json()["updated"], 1)
+                # 乱码内容（如 GBK 文件被按 UTF-8 解码）应给出明确编码错误提示
+                r = c.post("/api/ipam/user-mappings/import", json={
+                    "csv": "IP\u5730\u5740,\u4f7f\u7528\u4eba\n\ufffd\ufffd,\ufffd\ufffd\n",
+                }, headers=ah)
+                self.assertEqual(r.status_code, 400)
+                self.assertIn("\u4e71\u7801", r.json()["detail"])
 
                 listed = c.get("/api/ipam/user-mappings?network=" + net + "&q=" + "张三丰", headers=ah).json()
                 self.assertEqual(listed["total"], 1)

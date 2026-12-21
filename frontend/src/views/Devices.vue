@@ -419,7 +419,7 @@
 import { onMounted, reactive, ref } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { Refresh, Plus, Search, ArrowRight } from '@element-plus/icons-vue'
-import { get, post, put, del, qs, ROLE_COLORS, ROLE_LABELS } from '../api'
+import { get, post, put, del, qs, readTextFileAuto, ROLE_COLORS, ROLE_LABELS } from '../api'
 import { refreshOverview } from '../store'
 
 const tab = ref('devices')
@@ -637,12 +637,14 @@ function openCsvDialog() {
   csvDlg.text = ''
   csvDlg.result = null
 }
-function onCsvFile(ev) {
+async function onCsvFile(ev) {
   const file = ev.target.files?.[0]
   if (!file) return
-  const reader = new FileReader()
-  reader.onload = () => { csvDlg.text = String(reader.result || '') }
-  reader.readAsText(file, 'utf-8')
+  try {
+    csvDlg.text = await readTextFileAuto(file)
+  } catch (e) {
+    ElMessage.error(`读取文件失败：${e.message || e}`)
+  }
   ev.target.value = ''
 }
 async function submitCsv() {
