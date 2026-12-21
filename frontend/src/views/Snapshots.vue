@@ -62,49 +62,44 @@
           </div>
         </template>
 
-        <div class="batch-list-title muted">
-          快照批次列表（共 {{ net.batches.length }} 个），点击任意批次查看该批次的设备文件与解析状态
-        </div>
-        <el-table
-          :data="net.batches"
-          size="small"
-          row-key="name"
-          max-height="240"
-          highlight-current-row
-          :current-row-key="activeBatchName(net)"
-          class="batch-table"
-          @row-click="(row) => selectBatch(net, row)"
-        >
-          <el-table-column label="批次名称" min-width="280">
-            <template #default="{ row, $index }">
-              <span class="mono">{{ row.name }}</span>
-              <el-tag v-if="$index === 0" size="small" type="success" style="margin-left: 6px">最新</el-tag>
-              <el-tag v-if="activeBatchName(net) === row.name" size="small" type="primary" effect="plain" style="margin-left: 6px">当前查看</el-tag>
-            </template>
-          </el-table-column>
-          <el-table-column label="设备文件" width="90" align="center">
-            <template #default="{ row }">{{ row.devices.length }}</template>
-          </el-table-column>
-          <el-table-column label="已解析" width="100" align="center">
-            <template #default="{ row }">{{ parsedInBatch(row) }} / {{ row.devices.length }}</template>
-          </el-table-column>
-          <el-table-column label="操作" width="110">
-            <template #default="{ row, $index }">
-              <el-button v-if="canManage && $index === 0" link type="primary" size="small" :loading="parsing" @click.stop="parseLatest(net.network)">
+        <div class="batch-picker">
+          <div class="batch-picker-head">
+            <el-icon><FolderOpened /></el-icon>
+            <span>选择快照批次</span>
+            <el-tag size="small" type="info" effect="plain">共 {{ net.batches.length }} 个</el-tag>
+            <span class="muted batch-picker-tip">点击批次，下方查看该批次的设备文件与解析状态</span>
+          </div>
+          <div class="batch-picker-list">
+            <div
+              v-for="(batch, bi) in net.batches"
+              :key="batch.name"
+              class="batch-option"
+              :class="{ active: activeBatchName(net) === batch.name }"
+              @click="selectBatch(net, batch)"
+            >
+              <span class="batch-radio" :class="{ checked: activeBatchName(net) === batch.name }"></span>
+              <span class="batch-option-name mono">{{ batch.name }}</span>
+              <el-tag v-if="bi === 0" size="small" type="success" effect="plain">最新</el-tag>
+              <span class="batch-option-meta muted">{{ batch.devices.length }} 个设备文件 · 已解析 {{ parsedInBatch(batch) }}</span>
+              <div class="flex1"></div>
+              <el-button v-if="canManage && bi === 0" link type="primary" size="small" :loading="parsing" @click.stop="parseLatest(net.network)">
                 解析本批
               </el-button>
-              <span v-else class="muted">-</span>
-            </template>
-          </el-table-column>
-        </el-table>
+            </div>
+          </div>
+        </div>
 
-        <div v-if="activeBatch(net)" class="batch-card card" style="margin-top: 10px">
-          <div class="batch-head">
-            <span class="batch-name mono">{{ activeBatch(net).name }}</span>
-            <el-tag v-if="activeBatch(net).name === net.batches[0]?.name" size="small" type="success">最新</el-tag>
-            <el-tag v-else size="small" type="warning" effect="plain">历史批次</el-tag>
-            <span class="muted">{{ activeBatch(net).devices.length }} 个设备文件</span>
+        <div v-if="activeBatch(net)" class="batch-detail card">
+          <div class="batch-detail-head">
+            <div class="batch-detail-title">
+              <el-icon><Tickets /></el-icon>
+              <span>批次设备明细</span>
+              <span class="mono batch-detail-name">{{ activeBatch(net).name }}</span>
+              <el-tag v-if="activeBatch(net).name === net.batches[0]?.name" size="small" type="success">最新</el-tag>
+              <el-tag v-else size="small" type="warning" effect="plain">历史批次</el-tag>
+            </div>
             <div class="flex1"></div>
+            <span class="muted">{{ activeBatch(net).devices.length }} 个设备文件</span>
             <el-button v-if="canManage && activeBatch(net).name === net.batches[0]?.name" link type="primary" size="small" :loading="parsing" @click="parseLatest(net.network)">
               解析本批
             </el-button>
@@ -154,7 +149,7 @@
 import { computed, onMounted, reactive, ref, watch } from 'vue'
 import { useRoute } from 'vue-router'
 import { ElMessage } from 'element-plus'
-import { Refresh, MagicStick, CopyDocument } from '@element-plus/icons-vue'
+import { Refresh, MagicStick, CopyDocument, FolderOpened, Tickets } from '@element-plus/icons-vue'
 import { get, post, put, qs } from '../api'
 import { appState, openTask, setCurrentNetwork } from '../store'
 
@@ -326,33 +321,113 @@ onMounted(load)
   font-weight: 600;
   color: #111827;
 }
-.batch-list-title {
-  font-size: 12px;
-  margin-bottom: 6px;
-}
-.batch-table {
-  margin-bottom: 4px;
-  cursor: pointer;
-}
-.batch-table :deep(.el-table__row) {
-  cursor: pointer;
-}
-.batch-card {
-  margin-bottom: 12px;
+/* 批次选择器：独立于下方明细表的浅灰列表卡片 */
+.batch-picker {
+  background: #f1f5f9;
+  border: 1px solid #cbd5e1;
+  border-radius: 10px;
   overflow: hidden;
+  margin-bottom: 14px;
 }
-.batch-head {
+.batch-picker-head {
   display: flex;
   align-items: center;
   gap: 8px;
   padding: 8px 12px;
-  background: #f8fafc;
-  border-bottom: 1px solid #eef1f5;
-}
-.batch-name {
+  background: #e2e8f0;
+  border-bottom: 1px solid #cbd5e1;
   font-size: 13px;
-  color: #1f2937;
   font-weight: 600;
+  color: #334155;
+}
+.batch-picker-tip {
+  font-weight: 400;
+  font-size: 12px;
+}
+.batch-picker-list {
+  max-height: 224px;
+  overflow: auto;
+  padding: 4px;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.batch-option {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 7px 10px;
+  border-radius: 7px;
+  cursor: pointer;
+  font-size: 12.5px;
+  border: 1px solid transparent;
+  transition: background 0.15s, border-color 0.15s;
+}
+.batch-option:hover {
+  background: #ffffff;
+  border-color: #dbeafe;
+}
+.batch-option.active {
+  background: #ffffff;
+  border-color: #60a5fa;
+  box-shadow: 0 1px 4px rgba(37, 99, 235, 0.14);
+}
+.batch-radio {
+  width: 14px;
+  height: 14px;
+  border-radius: 50%;
+  border: 2px solid #94a3b8;
+  background: #ffffff;
+  flex-shrink: 0;
+  position: relative;
+}
+.batch-radio.checked {
+  border-color: #2563eb;
+}
+.batch-radio.checked::after {
+  content: '';
+  position: absolute;
+  inset: 2px;
+  border-radius: 50%;
+  background: #2563eb;
+}
+.batch-option-name {
+  font-weight: 600;
+  color: #334155;
+  font-size: 13px;
+}
+.batch-option.active .batch-option-name {
+  color: #1d4ed8;
+}
+.batch-option-meta {
+  font-size: 11.5px;
+  white-space: nowrap;
+}
+/* 批次明细：白底卡片 + 蓝色左边框 + 明确标题，与上方选择器区分 */
+.batch-detail {
+  margin-bottom: 12px;
+  overflow: hidden;
+  border-left: 4px solid #2563eb;
+  box-shadow: 0 2px 8px rgba(15, 23, 42, 0.06);
+}
+.batch-detail-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 9px 12px;
+  background: #f8fafc;
+  border-bottom: 1px solid #e5e7eb;
+}
+.batch-detail-title {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 13px;
+  font-weight: 600;
+  color: #0f172a;
+}
+.batch-detail-name {
+  color: #1d4ed8;
 }
 .snapshot-pre {
   background: #111827;
