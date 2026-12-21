@@ -503,7 +503,6 @@ function initCy() {
     container: container.value,
     elements: buildElements(),
     style: STYLE,
-    wheelSensitivity: 0.25,
     minZoom: 0.15,
     maxZoom: 4,
     boxSelectionEnabled: false,
