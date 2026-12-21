@@ -188,6 +188,20 @@ class NormalizerTests(unittest.TestCase):
         self.assertEqual(display_port("gei_1/1"), "GE1/1")
 
 
+class NetmikoPlatformTests(unittest.TestCase):
+    def test_telnet_device_types_use_telnet_driver(self):
+        """华为/H3C 等 Telnet 采集必须映射到 *_telnet 平台，不能复用 SSH 平台。"""
+        self.assertEqual(V.netmiko_device_type("huawei", "telnet"), "huawei_telnet")
+        self.assertEqual(V.netmiko_device_type("huawei", "ssh"), "huawei")
+        self.assertEqual(V.netmiko_device_type("h3c", "telnet"), "hp_comware_telnet")
+        self.assertEqual(V.netmiko_device_type("h3c", "ssh"), "hp_comware")
+        self.assertEqual(V.netmiko_device_type("cisco", "telnet"), "cisco_ios_telnet")
+        self.assertEqual(V.netmiko_device_type("zte", "telnet"), "zte_zxros_telnet")
+        self.assertEqual(V.netmiko_device_type("tplink", "telnet"), "tplink_jetstream_telnet")
+        # 未知厂商默认按华为处理，Telnet 同样必须使用 telnet 驱动
+        self.assertEqual(V.netmiko_device_type("unknown_vendor", "telnet"), "huawei_telnet")
+
+
 class ParserTests(unittest.TestCase):
     def test_vendor_detection(self):
         self.assertEqual(V.detect_vendor(HUAWEI_SAMPLE), "huawei")

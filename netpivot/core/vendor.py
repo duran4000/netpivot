@@ -246,9 +246,11 @@ def netmiko_device_type(vendor: str, protocol: str = "telnet") -> str:
     base = normalize_vendor(vendor)
     proto = (protocol or "telnet").lower()
     mapping = {
-        ("huawei", "telnet"): "huawei",
+        # 注意：netmiko 中 "huawei"/"hp_comware" 是 SSH 平台，Telnet 必须使用带 _telnet 后缀的平台，
+        # 否则 netmiko 会用 paramiko 发 SSH 握手，遇到 Telnet 协商字节 0xff 时报 “Error reading SSH protocol banner”
+        ("huawei", "telnet"): "huawei_telnet",
         ("huawei", "ssh"): "huawei",
-        ("h3c", "telnet"): "hp_comware",
+        ("h3c", "telnet"): "hp_comware_telnet",
         ("h3c", "ssh"): "hp_comware",
         ("cisco", "telnet"): "cisco_ios_telnet",
         ("cisco", "ssh"): "cisco_ios",
@@ -259,7 +261,9 @@ def netmiko_device_type(vendor: str, protocol: str = "telnet") -> str:
         ("linux", "telnet"): "generic_telnet",
         ("linux", "ssh"): "linux",
     }
-    return mapping.get((base, proto), "huawei")
+    if (base, proto) in mapping:
+        return mapping[(base, proto)]
+    return "generic_telnet" if proto == "telnet" else "huawei"
 
 
 def detect_vendor(content: str) -> str:
