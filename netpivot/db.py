@@ -702,15 +702,19 @@ def network_usage_stats() -> dict[str, dict[str, int]]:
 
     try:
         for r in query(
-            """SELECT n.name AS name, COUNT(nd.device_id) AS c
+            """SELECT n.name AS name, COUNT(d.id) AS c
                FROM networks n LEFT JOIN network_devices nd ON nd.network_id = n.id
+               LEFT JOIN devices d ON d.id = nd.device_id AND COALESCE(d.parent_ip, '') = ''
                GROUP BY n.id, n.name"""
         ):
             if r.get("name"):
                 slot(r["name"])["device_count"] = int(r.get("c") or 0)
         for r in query(
             """SELECT network_name AS name, COUNT(DISTINCT device_ip) AS c
-               FROM device_assets WHERE COALESCE(network_name, '') <> '' GROUP BY network_name"""
+               FROM device_assets
+               WHERE COALESCE(network_name, '') <> ''
+                 AND device_ip NOT IN (SELECT ip FROM devices WHERE COALESCE(parent_ip, '') <> '')
+               GROUP BY network_name"""
         ):
             if r.get("name"):
                 slot(r["name"])["parsed_devices"] = int(r.get("c") or 0)

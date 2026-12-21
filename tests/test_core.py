@@ -3423,6 +3423,16 @@ class AttachedIpTests(unittest.TestCase):
                     collector.normalize_device_ips(net, ["10.97.0.2"])
                 # 不再被分析（资产统计排除）
                 self.assertEqual(analysis.inventory(net)["total"], 2)
+                # 系统总览设备快照覆盖：已解析/已配置均排除附属 IP
+                from netpivot.services import health
+                h = health.compute(net, include_trends=False)
+                cov = next(d for d in h["dimensions"] if d["key"] == "coverage")
+                self.assertEqual(cov["value"], "2/2")
+                self.assertEqual(h["raw"]["configured"], 2)
+                self.assertEqual(h["raw"]["devices"], 2)
+                usage = db.network_usage_stats().get(net) or {}
+                self.assertEqual(usage.get("device_count"), 2)
+                self.assertEqual(usage.get("parsed_devices"), 2)
 
                 # 拓扑：附属 IP 不单独成节点，挂在主 IP 节点上；LLDP 对端也归并到主 IP
                 g = topo.build_graph(net)

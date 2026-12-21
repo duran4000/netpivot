@@ -81,18 +81,28 @@ def _raw_metrics(network: str | None) -> dict[str, Any]:
     nets = _scope_networks(network)
     where = " WHERE network_name = ?" if network else ""
     params = (network,) if network else ()
-    assets = db.query_one(f"SELECT COUNT(*) AS c FROM device_assets{where}", params)["c"]
+    # 附属 IP 归属到主设备，不计入已解析/已配置设备数
+    attached_sub = "SELECT ip FROM devices WHERE COALESCE(parent_ip, '') <> ''"
+    where_asset = (f"{where} AND " if where else " WHERE ") + f"device_ip NOT IN ({attached_sub})"
+    assets = db.query_one(f"SELECT COUNT(*) AS c FROM device_assets{where_asset}", params)["c"]
     lldp = db.query_one(f"SELECT COUNT(*) AS c FROM lldp_neighbors{where}", params)["c"]
     arp = db.query_one(f"SELECT COUNT(*) AS c FROM arp_table{where}", params)["c"]
     mac = db.query_one(f"SELECT COUNT(*) AS c FROM mac_table{where}", params)["c"]
-    last_parsed = db.query_one(f"SELECT MAX(updated_at) AS t FROM device_assets{where}", params)["t"] or ""
+    last_parsed = db.query_one(f"SELECT MAX(updated_at) AS t FROM device_assets{where_asset}", params)["t"] or ""
     if network:
         configured = db.query_one(
-            "SELECT COUNT(*) AS c FROM network_devices nd JOIN networks n ON n.id = nd.network_id WHERE n.name = ?",
+            """SELECT COUNT(*) AS c FROM network_devices nd
+               JOIN networks n ON n.id = nd.network_id
+               JOIN devices d ON d.id = nd.device_id
+               WHERE n.name = ? AND COALESCE(d.parent_ip, '') = ''""",
             (network,),
         )["c"]
     else:
-        configured = db.query_one("SELECT COUNT(DISTINCT device_id) AS c FROM network_devices")["c"]
+        configured = db.query_one(
+            """SELECT COUNT(DISTINCT nd.device_id) AS c FROM network_devices nd
+               JOIN devices d ON d.id = nd.device_id
+               WHERE COALESCE(d.parent_ip, '') = ''"""
+        )["c"]
     iface_stats = db.query_one(
         f"""SELECT
               SUM(CASE WHEN lower(COALESCE(phy_status,'')) IN ('up','connected') THEN 1 ELSE 0 END) AS up,
