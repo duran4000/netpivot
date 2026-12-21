@@ -59,14 +59,22 @@
             <span>{{ row.kind || '-' }}</span>
           </template>
         </el-table-column>
-        <el-table-column label="接入位置" min-width="150" show-overflow-tooltip>
+        <el-table-column label="接入设备" min-width="120" show-overflow-tooltip>
           <template #default="{ row }">
-            <template v-if="row.switch_ip">
-              <span>{{ row.switch_name || row.switch_ip }}</span>
-              <span class="mono" style="margin-left: 4px">{{ shortPort(row.interface) }}</span>
-              <span v-if="row.vlan" class="muted" style="margin-left: 4px">VLAN {{ row.vlan }}</span>
-            </template>
+            <span v-if="row.switch_ip">{{ row.switch_name || row.switch_ip }}</span>
             <span v-else class="muted">未定位</span>
+          </template>
+        </el-table-column>
+        <el-table-column label="端口" min-width="90" show-overflow-tooltip>
+          <template #default="{ row }">
+            <span v-if="row.switch_ip" class="mono">{{ shortPort(row.interface) || '-' }}</span>
+            <span v-else class="muted">-</span>
+          </template>
+        </el-table-column>
+        <el-table-column label="VLAN" min-width="70" show-overflow-tooltip>
+          <template #default="{ row }">
+            <span v-if="row.switch_ip">{{ row.vlan || '-' }}</span>
+            <span v-else class="muted">-</span>
           </template>
         </el-table-column>
         <el-table-column label="IPAM 状态" width="100">
