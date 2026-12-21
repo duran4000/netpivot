@@ -674,8 +674,29 @@ function onWindowResize() {
   }, 150)
 }
 
+// 自定义滚轮缩放：替代 Cytoscape 默认较慢的滚轮灵敏度，兼容鼠标滚轮与触控板，按滚动量平滑缩放
+function onWheelZoom(evt) {
+  if (!cy) return
+  evt.preventDefault()
+  evt.stopImmediatePropagation()
+  const delta = Number(evt.deltaY) || 0
+  if (!delta) return
+  const zoom = cy.zoom()
+  const factor = Math.max(0.55, Math.min(1.65, Math.exp(-delta * 0.002)))
+  const next = Math.max(cy.minZoom(), Math.min(cy.maxZoom(), zoom * factor))
+  if (next === zoom) return
+  const rect = container.value?.getBoundingClientRect()
+  if (!rect) return
+  cy.zoom({
+    level: next,
+    renderedPosition: { x: evt.clientX - rect.left, y: evt.clientY - rect.top },
+  })
+}
+
 onMounted(() => {
   window.addEventListener('resize', onWindowResize)
+  // 在初始化 Cytoscape 之前注册并捕获拦截，避免触发它自带的慢速滚轮缩放
+  container.value?.addEventListener('wheel', onWheelZoom, { passive: false, capture: true })
   nextTick(() => initCy())
 })
 
@@ -695,6 +716,7 @@ function ensureFlowTimer() {
 
 onBeforeUnmount(() => {
   window.removeEventListener('resize', onWindowResize)
+  container.value?.removeEventListener('wheel', onWheelZoom, { capture: true })
   if (resizeTimer) clearTimeout(resizeTimer)
   if (flowTimer) {
     clearInterval(flowTimer)
