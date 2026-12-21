@@ -265,6 +265,16 @@
           </div>
           <div class="graph-panel card" v-loading="loadingGraph">
             <div class="graph-hint">点击左侧发现项可在拓扑中高亮相关节点</div>
+            <div v-if="tab === 'audit' && audit.selected?.links?.length" class="audit-links-overlay">
+              <div class="audit-links-title">{{ audit.selected.title }} · 涉及链路（{{ audit.selected.links.length }}）</div>
+              <div v-for="(l, i) in audit.selected.links" :key="i" class="audit-link-row">
+                <span class="audit-link-node">{{ l.src }}</span>
+                <span class="audit-link-port">{{ l.srcPort || '端口未知' }}</span>
+                <span class="audit-link-sep">⇄</span>
+                <span class="audit-link-node">{{ l.dst }}</span>
+                <span class="audit-link-port">{{ l.dstPort || '端口未知' }}</span>
+              </div>
+            </div>
             <TopologyGraph v-if="graph && tab === 'audit'" :graph="graph" :highlights="currentHighlights" :focus="currentFocus" :layout="graphLayout" />
             <el-empty v-else-if="!graph" description="请选择网络" />
           </div>
@@ -739,6 +749,48 @@ onMounted(async () => {
   border-radius: 6px;
   padding: 2px 7px;
   pointer-events: none;
+}
+.audit-links-overlay {
+  position: absolute;
+  top: 10px;
+  left: 10px;
+  z-index: 3;
+  max-width: 58%;
+  max-height: 62%;
+  overflow: auto;
+  padding: 6px 8px;
+  background: rgba(255, 255, 255, 0.94);
+  border: 1px solid #fed7aa;
+  border-radius: 8px;
+  box-shadow: 0 2px 8px rgba(15, 23, 42, 0.08);
+  font-size: 11px;
+  line-height: 1.7;
+}
+.audit-links-title {
+  font-weight: 600;
+  color: #9a3412;
+  margin-bottom: 3px;
+}
+.audit-link-row {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  white-space: nowrap;
+}
+.audit-link-node {
+  color: #1f2937;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+}
+.audit-link-port {
+  color: #c2410c;
+  background: #fff7ed;
+  border: 1px solid #fdba74;
+  border-radius: 4px;
+  padding: 0 4px;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+}
+.audit-link-sep {
+  color: #9ca3af;
 }
 .graph-panel > :deep(.cy-container) {
   height: 100%;

@@ -109,7 +109,12 @@ const STYLE = [
   },
   { selector: 'edge.aggregated', style: { 'width': 3 } },
   { selector: 'edge.unmanaged-edge', style: { 'line-style': 'dashed', 'line-color': '#cbd5e1' } },
-  { selector: 'edge.hl', style: { 'line-color': '#16a34a', 'target-arrow-color': '#16a34a', 'width': 4, 'color': '#166534', 'label': 'data(label)' } },
+  { selector: 'edge.hl', style: {
+      'line-color': '#16a34a', 'target-arrow-color': '#16a34a', 'width': 4, 'color': '#166534',
+      'label': 'data(label)', 'font-size': 11, 'font-weight': 'bold',
+      'text-background-color': '#ffffff', 'text-background-opacity': 1, 'text-background-padding': '3px',
+      'z-index': 20,
+    } },
   { selector: 'edge.flow', style: { 'line-style': 'dashed', 'line-dash-pattern': [10, 6], 'width': 5 } },
   { selector: 'node.hl', style: { 'border-width': 5, 'border-style': 'solid', 'border-color': '#16a34a' } },
   { selector: 'node.group-box', style: {
