@@ -1080,12 +1080,7 @@ def audit(network: str) -> dict[str, Any]:
                 "severity": "warning", "type": "loop", "title": "存在环路/冗余路径",
                 "detail": " → ".join(c), "nodes": c,
             })
-    for b in bridges:
-        findings.append({
-            "severity": "warning", "type": "spof_link", "title": "单链路单点故障",
-            "detail": f"{nodes.get(b[0],{}).get('label', b[0])} — {nodes.get(b[1],{}).get('label', b[1])} 仅此一条链路",
-            "nodes": [nodes.get(b[0], {}).get("label", b[0]), nodes.get(b[1], {}).get("label", b[1])],
-        })
+    # 单链路仅为拓扑统计信息（接入树等场景属正常结构），不作为告警/发现项
     for a in articulations:
         if adj.get(a):
             findings.append({

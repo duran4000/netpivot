@@ -564,6 +564,9 @@ class TopologyAndAnalysisTests(unittest.TestCase):
         self.assertEqual(a["summary"]["bridges"], 1)
         self.assertEqual(a["summary"]["redundantPairs"], 0)
         self.assertEqual(a["summary"]["cycles"], 0)
+        # 单链路仅统计，不再作为告警/发现项
+        self.assertFalse(any(f.get("type") == "spof_link" for f in a["findings"]))
+        self.assertFalse(any(f.get("severity") == "warning" and "单链路" in f.get("title", "") for f in a["findings"]))
 
 
 class ApiSmokeTests(unittest.TestCase):

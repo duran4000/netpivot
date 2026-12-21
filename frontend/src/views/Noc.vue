@@ -173,8 +173,8 @@
               <span>注册申请待审批</span>
             </div>
             <div class="todo-card">
-              <b>{{ health?.raw?.topology?.bridges ?? 0 }}</b>
-              <span>单链路故障点</span>
+              <b>{{ health?.raw?.topology?.articulations ?? 0 }}</b>
+              <span>关键节点（割点）</span>
             </div>
             <div class="todo-card">
               <b>{{ health?.raw?.stp_blocking ?? 0 }}</b>

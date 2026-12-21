@@ -209,8 +209,9 @@ def compute(network: str | None = None, include_trends: bool = True) -> dict[str
 
     # 3) 拓扑健康
     topo = _topology_totals(nets)
-    topo_score = max(0.0, 100.0 - topo["cycles"] * 15 - min(topo["bridges"], 10) * 4 - topo["isolated"] * 10)
-    topo_detail = f"环路 {topo['cycles']} · 单链路故障 {topo['bridges']} · 孤立设备 {topo['isolated']}"
+    # 单链路不视为故障：不计入扣分与告警项
+    topo_score = max(0.0, 100.0 - topo["cycles"] * 15 - topo["isolated"] * 10)
+    topo_detail = f"环路 {topo['cycles']} · 孤立设备 {topo['isolated']}"
 
     # 4) 生成树
     blocking = _stp_blocking(network)
@@ -248,7 +249,7 @@ def compute(network: str | None = None, include_trends: bool = True) -> dict[str
          "detail": coverage_detail, "route": "/snapshots"},
         {"key": "freshness", "label": "数据新鲜度", "value": f"{fresh_score:.0f}", "score": round(fresh_score),
          "detail": fresh_detail, "route": "/collect"},
-        {"key": "topology", "label": "拓扑健康", "value": str(topo["cycles"] + topo["bridges"] + topo["isolated"]),
+        {"key": "topology", "label": "拓扑健康", "value": str(topo["cycles"] + topo["isolated"]),
          "score": round(topo_score), "detail": topo_detail, "route": "/analysis"},
         {"key": "stp", "label": "生成树", "value": str(len(blocking)), "score": round(stp_score),
          "detail": stp_detail, "route": "/analysis"},

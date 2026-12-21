@@ -234,7 +234,7 @@
                 <el-button type="primary" :loading="audit.loading" @click="loadAudit">
                   {{ audit.result ? '重新执行体检' : '执行拓扑体检' }}
                 </el-button>
-                <span class="hint" style="margin-top: 0">检测环路、单链路单点故障、关键节点、冗余链路与孤立设备</span>
+                <span class="hint" style="margin-top: 0">检测环路、关键节点、冗余链路与孤立设备（单链路仅作统计，不作为告警）</span>
               </div>
             </div>
             <template v-if="audit.result">
@@ -260,7 +260,7 @@
                 <el-table-column prop="title" label="类型" width="130" />
                 <el-table-column prop="detail" label="详情" min-width="220" show-overflow-tooltip />
               </el-table>
-              <el-empty v-else description="体检通过，未发现环路、单链路单点故障等问题" :image-size="56" />
+              <el-empty v-else description="体检通过，未发现环路、孤立设备等问题" :image-size="56" />
             </template>
           </div>
           <div class="graph-panel card" v-loading="loadingGraph">
@@ -371,7 +371,7 @@ const auditStats = computed(() => {
   const s = audit.result?.summary || {}
   return [
     { key: 'cycles', label: '环路', value: s.cycles || 0, warn: true },
-    { key: 'bridges', label: '单链路故障', value: s.bridges || 0, warn: true },
+    { key: 'bridges', label: '单链路（仅统计）', value: s.bridges || 0, warn: false },
     { key: 'articulations', label: '关键节点', value: s.articulations || 0, warn: false },
     { key: 'redundantPairs', label: '冗余链路组', value: s.redundantPairs || 0, warn: false },
     { key: 'isolated', label: '孤立设备', value: s.isolated || 0, warn: true },
