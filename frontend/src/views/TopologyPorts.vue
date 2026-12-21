@@ -58,7 +58,7 @@
     </div>
 
     <div v-if="graph" class="topo-body">
-      <div class="card graph-wrap" v-loading="loading">
+      <div ref="graphWrapRef" class="card graph-wrap" v-loading="loading">
         <PortTopologyX6
           ref="canvasRef"
           :key="canvasKey"
@@ -77,7 +77,15 @@
           @device-action="onDeviceAction"
           @edge-action="onEdgeAction"
         />
-        <div class="graph-legend">
+        <div
+          v-if="legend.visible"
+          ref="legendRef"
+          class="graph-legend"
+          :class="{ dragging: dragType === 'legend' }"
+          :style="{ left: legend.x + 'px', top: legend.y + 'px' }"
+          title="按住拖动可调整图例位置"
+          @mousedown="startDrag('legend', $event)"
+        >
           <span class="legend-item"><i class="dot up"></i>UP</span>
           <span class="legend-item"><i class="dot down"></i>DOWN</span>
           <span class="legend-item"><i class="dot unknown"></i>未知</span>
@@ -88,10 +96,20 @@
           <span class="legend-item"><i class="line manual"></i>手工链路</span>
           <span class="legend-item"><i class="line transit"></i>经传输补充链路</span>
           <span class="legend-tip">拖节点调整 · 空白处拖动平移 · 滚轮缩放 · Ctrl+Z 撤销</span>
+          <button type="button" class="legend-close" title="隐藏图例" @mousedown.stop @click="hideLegend">×</button>
         </div>
+        <el-button v-else class="legend-restore" size="small" round title="显示图例" @click="showLegend">显示图例</el-button>
       </div>
 
-      <div class="card detail-panel">
+      <div
+        class="card detail-panel"
+        :class="{ 'fs-hidden': fsMode && detailHidden, 'fs-floating': fsMode }"
+        :style="fsMode ? { transform: `translate(${detailOffset.x}px, ${detailOffset.y}px)` } : undefined"
+      >
+        <div v-if="fsMode" class="panel-dragbar" title="按住拖动可移动详情面板" @mousedown="startDrag('detail', $event)">
+          <span class="drag-grip">⠿ 拖动面板</span>
+          <el-button link size="small" @mousedown.stop @click="detailHidden = true">隐藏</el-button>
+        </div>
         <template v-if="selectedNode">
           <div class="detail-title">
             <span class="detail-name">{{ selectedNode.label }}</span>
@@ -231,6 +249,15 @@
           </ul>
         </template>
       </div>
+
+      <el-button
+        v-if="fsMode && detailHidden"
+        class="detail-restore"
+        type="primary"
+        size="small"
+        round
+        @click="detailHidden = false"
+      >显示设备详情</el-button>
     </div>
 
     <div v-else-if="!loading" class="card card-pad empty-guide">
@@ -296,6 +323,22 @@ const canvasRef = ref<InstanceType<typeof PortTopologyX6> | null>(null)
 const fsRoot = ref<HTMLElement | null>(null)
 const fsMode = ref(false)
 let usingNativeFs = false
+// 图例浮层（可拖拽 / 隐藏，位置持久化到本地）与全屏模式下的详情面板浮层（可拖拽 / 隐藏）
+const graphWrapRef = ref<HTMLElement | null>(null)
+const legendRef = ref<HTMLElement | null>(null)
+const legend = reactive({ visible: true, x: 14, y: 12 })
+const detailHidden = ref(false)
+const detailOffset = reactive({ x: 0, y: 0 })
+const dragType = ref<'' | 'legend' | 'detail'>('')
+const LEGEND_PREF_KEY = 'np_port_topo_legend_v1'
+let dragState: {
+  type: 'legend' | 'detail'
+  startX: number
+  startY: number
+  baseX: number
+  baseY: number
+  rect?: DOMRect
+} | null = null
 const manualDialog = ref(false)
 const connectMode = ref(false)
 const connectDialog = reactive({
@@ -615,13 +658,116 @@ function onFullscreenChange() {
   }
 }
 
+function loadLegendPref() {
+  try {
+    const saved = JSON.parse(localStorage.getItem(LEGEND_PREF_KEY) || '{}')
+    if (typeof saved.x === 'number' && Number.isFinite(saved.x)) legend.x = saved.x
+    if (typeof saved.y === 'number' && Number.isFinite(saved.y)) legend.y = saved.y
+    if (typeof saved.visible === 'boolean') legend.visible = saved.visible
+  } catch {
+    /* ignore */
+  }
+}
+
+function saveLegendPref() {
+  try {
+    localStorage.setItem(LEGEND_PREF_KEY, JSON.stringify({ x: legend.x, y: legend.y, visible: legend.visible }))
+  } catch {
+    /* ignore */
+  }
+}
+
+function clampLegend() {
+  const wrap = graphWrapRef.value?.getBoundingClientRect()
+  const el = legendRef.value
+  if (!wrap || !el) return
+  const w = el.offsetWidth || 240
+  const h = el.offsetHeight || 36
+  legend.x = Math.min(Math.max(4, legend.x), Math.max(4, wrap.width - w - 4))
+  legend.y = Math.min(Math.max(4, legend.y), Math.max(4, wrap.height - h - 4))
+}
+
+function hideLegend() {
+  legend.visible = false
+  saveLegendPref()
+}
+
+function showLegend() {
+  legend.visible = true
+  nextTick(() => {
+    clampLegend()
+    saveLegendPref()
+  })
+}
+
 function refitCanvas() {
-  nextTick(() => setTimeout(() => canvasRef.value?.fit?.(), 140))
+  nextTick(() =>
+    setTimeout(() => {
+      clampLegend()
+      canvasRef.value?.fit?.()
+    }, 140),
+  )
+}
+
+function onDragMove(e: MouseEvent) {
+  if (!dragState) return
+  const dx = e.clientX - dragState.startX
+  const dy = e.clientY - dragState.startY
+  if (dragState.type === 'legend') {
+    const wrap = graphWrapRef.value?.getBoundingClientRect()
+    const el = legendRef.value
+    const w = el?.offsetWidth || 240
+    const h = el?.offsetHeight || 36
+    const maxX = wrap ? Math.max(4, wrap.width - w - 4) : Math.max(4, window.innerWidth - w - 4)
+    const maxY = wrap ? Math.max(4, wrap.height - h - 4) : Math.max(4, window.innerHeight - h - 4)
+    legend.x = Math.min(Math.max(4, dragState.baseX + dx), maxX)
+    legend.y = Math.min(Math.max(4, dragState.baseY + dy), maxY)
+  } else {
+    const rect = dragState.rect
+    if (!rect) return
+    const minDx = 8 - rect.left
+    const maxDx = window.innerWidth - rect.width - 8 - rect.left
+    const minDy = 8 - rect.top
+    const maxDy = window.innerHeight - rect.height - 8 - rect.top
+    detailOffset.x = dragState.baseX + Math.min(Math.max(dx, minDx), Math.max(minDx, maxDx))
+    detailOffset.y = dragState.baseY + Math.min(Math.max(dy, minDy), Math.max(minDy, maxDy))
+  }
+}
+
+function onDragEnd() {
+  if (dragState?.type === 'legend') saveLegendPref()
+  dragState = null
+  dragType.value = ''
+  window.removeEventListener('mousemove', onDragMove)
+  window.removeEventListener('mouseup', onDragEnd)
+}
+
+function startDrag(type: 'legend' | 'detail', e: MouseEvent) {
+  if (e.button !== 0) return
+  if (type === 'detail' && !fsMode.value) return
+  e.preventDefault()
+  const el = type === 'legend'
+    ? legendRef.value
+    : ((e.currentTarget as HTMLElement | null)?.closest('.detail-panel') as HTMLElement | null)
+  dragState = {
+    type,
+    startX: e.clientX,
+    startY: e.clientY,
+    baseX: type === 'legend' ? legend.x : detailOffset.x,
+    baseY: type === 'legend' ? legend.y : detailOffset.y,
+    rect: type === 'detail' && el ? el.getBoundingClientRect() : undefined,
+  }
+  dragType.value = type
+  window.addEventListener('mousemove', onDragMove)
+  window.addEventListener('mouseup', onDragEnd)
 }
 
 function enterFullscreen() {
   fsMode.value = true
   usingNativeFs = false
+  detailHidden.value = false
+  detailOffset.x = 0
+  detailOffset.y = 0
   document.addEventListener('fullscreenchange', onFullscreenChange)
   const el = fsRoot.value
   if (el?.requestFullscreen) {
@@ -634,6 +780,9 @@ function exitFullscreen() {
   if (document.fullscreenElement) document.exitFullscreen?.().catch(() => {})
   usingNativeFs = false
   fsMode.value = false
+  detailHidden.value = false
+  detailOffset.x = 0
+  detailOffset.y = 0
   document.removeEventListener('fullscreenchange', onFullscreenChange)
   refitCanvas()
 }
@@ -799,6 +948,10 @@ function onExport(cmd: string) {
   else if (cmd === 'svg') canvasRef.value?.exportSVG(`${safe}-ports.svg`)
 }
 
+watch(graph, (g) => {
+  if (g) nextTick(() => clampLegend())
+})
+
 watch(
   () => appState.currentNetwork,
   (val) => {
@@ -811,6 +964,7 @@ watch(
 
 onMounted(async () => {
   window.addEventListener('keydown', onGlobalKeydown)
+  loadLegendPref()
   if (!appState.networks.length) {
     try {
       await refreshOverview()
@@ -826,6 +980,8 @@ onMounted(async () => {
 
 onBeforeUnmount(() => {
   window.removeEventListener('keydown', onGlobalKeydown)
+  window.removeEventListener('mousemove', onDragMove)
+  window.removeEventListener('mouseup', onDragEnd)
   document.removeEventListener('fullscreenchange', onFullscreenChange)
   if (document.fullscreenElement) document.exitFullscreen?.().catch(() => {})
 })
@@ -858,8 +1014,42 @@ onBeforeUnmount(() => {
 .topology-page.fs-mode .graph-wrap {
   height: 100%;
 }
+/* 全屏模式下详情面板浮在画布上方，可拖动标题条移动或隐藏 */
 .topology-page.fs-mode .detail-panel {
-  max-height: 100%;
+  position: fixed;
+  right: 16px;
+  top: 78px;
+  width: 340px;
+  max-height: calc(100vh - 98px);
+  z-index: 2120;
+  box-shadow: 0 12px 32px rgba(15, 23, 42, 0.18);
+}
+.topology-page.fs-mode .detail-panel.fs-hidden {
+  display: none;
+}
+.panel-dragbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin: -6px -2px 10px;
+  padding: 2px 4px 6px;
+  border-bottom: 1px dashed #e5e7eb;
+  color: #6b7280;
+  font-size: 12px;
+  cursor: move;
+  user-select: none;
+  touch-action: none;
+}
+.panel-dragbar .drag-grip {
+  letter-spacing: 1px;
+}
+.detail-restore {
+  position: fixed;
+  right: 18px;
+  bottom: 20px;
+  z-index: 2121;
+  box-shadow: 0 6px 18px rgba(37, 99, 235, 0.28);
 }
 .toolbar-card {
   margin-bottom: 10px;
@@ -900,6 +1090,36 @@ onBeforeUnmount(() => {
   padding: 5px 10px;
   font-size: 12px;
   color: #374151;
+  cursor: grab;
+  user-select: none;
+  touch-action: none;
+  box-shadow: 0 2px 8px rgba(15, 23, 42, 0.06);
+}
+.graph-legend.dragging {
+  cursor: grabbing;
+  box-shadow: 0 6px 18px rgba(15, 23, 42, 0.14);
+}
+.legend-close {
+  border: none;
+  background: transparent;
+  color: #6b7280;
+  font-size: 16px;
+  line-height: 1;
+  padding: 0 4px;
+  margin-left: 2px;
+  cursor: pointer;
+  border-radius: 4px;
+}
+.legend-close:hover {
+  color: #ef4444;
+  background: #fee2e2;
+}
+.legend-restore {
+  position: absolute;
+  left: 14px;
+  top: 12px;
+  z-index: 9;
+  box-shadow: 0 2px 8px rgba(15, 23, 42, 0.1);
 }
 .graph-legend .legend-tip {
   color: #9ca3af;
