@@ -1,5 +1,5 @@
 <template>
-  <div class="page topology-page">
+  <div ref="fsRoot" class="page topology-page" :class="{ 'fs-mode': fsMode }">
     <div class="page-header">
       <div>
         <h2 class="page-title">端口拓扑</h2>
@@ -41,6 +41,9 @@
         设备 {{ stat.devices }} · 端口 {{ stat.ports }} · 链路 {{ stat.links }}
         <template v-if="stat.manual"> · 手工/补充 {{ stat.manual }}</template>
       </span>
+      <el-button size="default" :icon="FullScreen" :title="fsMode ? '退出全屏 (Esc)' : '全屏显示端口拓扑'" @click="toggleFullscreen">
+        {{ fsMode ? '退出全屏' : '全屏' }}
+      </el-button>
       <el-dropdown @command="onExport">
         <el-button type="primary" size="default" :icon="Download">
           导出<el-icon class="el-icon--right"><ArrowDown /></el-icon>
@@ -269,7 +272,7 @@
 import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { ElMessage, ElMessageBox } from 'element-plus'
-import { Refresh, Search, Download, ArrowDown, Connection } from '@element-plus/icons-vue'
+import { Refresh, Search, Download, ArrowDown, Connection, FullScreen } from '@element-plus/icons-vue'
 import PortTopologyX6 from '../components/PortTopologyX6.vue'
 import ManualLinksDialog from '../components/ManualLinksDialog.vue'
 import { get, post, put, del, qs, shortPort, ROLE_COLORS, ROLE_LABELS } from '../api'
@@ -290,6 +293,9 @@ const showUnmanaged = ref(false)
 const selectedNode = ref<DeviceSpec | null>(null)
 const selectedEdge = ref<LinkSpec | null>(null)
 const canvasRef = ref<InstanceType<typeof PortTopologyX6> | null>(null)
+const fsRoot = ref<HTMLElement | null>(null)
+const fsMode = ref(false)
+let usingNativeFs = false
 const manualDialog = ref(false)
 const connectMode = ref(false)
 const connectDialog = reactive({
@@ -600,8 +606,51 @@ async function copyText(text: string) {
   }
 }
 
+function onFullscreenChange() {
+  // 浏览器原生全屏被 Esc 或系统退出时，同步退出页面全屏模式
+  if (!document.fullscreenElement && fsMode.value && usingNativeFs) {
+    usingNativeFs = false
+    fsMode.value = false
+    refitCanvas()
+  }
+}
+
+function refitCanvas() {
+  nextTick(() => setTimeout(() => canvasRef.value?.fit?.(), 140))
+}
+
+function enterFullscreen() {
+  fsMode.value = true
+  usingNativeFs = false
+  document.addEventListener('fullscreenchange', onFullscreenChange)
+  const el = fsRoot.value
+  if (el?.requestFullscreen) {
+    el.requestFullscreen().then(() => { usingNativeFs = true }).catch(() => { usingNativeFs = false })
+  }
+  refitCanvas()
+}
+
+function exitFullscreen() {
+  if (document.fullscreenElement) document.exitFullscreen?.().catch(() => {})
+  usingNativeFs = false
+  fsMode.value = false
+  document.removeEventListener('fullscreenchange', onFullscreenChange)
+  refitCanvas()
+}
+
+function toggleFullscreen() {
+  if (fsMode.value) exitFullscreen()
+  else enterFullscreen()
+}
+
 function onGlobalKeydown(e: KeyboardEvent) {
   if (e.key !== 'Escape') return
+  // 全屏模式下 Esc 优先退出全屏（原生全屏已由 fullscreenchange 处理）
+  if (fsMode.value && !document.fullscreenElement) {
+    exitFullscreen()
+    e.preventDefault()
+    return
+  }
   if (connectMode.value) {
     connectMode.value = false
     connectDialog.visible = false
@@ -777,6 +826,8 @@ onMounted(async () => {
 
 onBeforeUnmount(() => {
   window.removeEventListener('keydown', onGlobalKeydown)
+  document.removeEventListener('fullscreenchange', onFullscreenChange)
+  if (document.fullscreenElement) document.exitFullscreen?.().catch(() => {})
 })
 </script>
 
@@ -785,6 +836,30 @@ onBeforeUnmount(() => {
   display: flex;
   flex-direction: column;
   overflow: hidden;
+}
+/* 页面全屏模式：固定覆盖整个视口，隐藏页面标题，最大化拓扑画布（即使浏览器不支持原生全屏也可用） */
+.topology-page.fs-mode {
+  position: fixed;
+  inset: 0;
+  z-index: 2100;
+  margin: 0;
+  padding: 10px 14px;
+  background: var(--el-bg-color-page, #f5f7fa);
+  height: auto;
+  max-width: none;
+  overflow: hidden;
+}
+.topology-page.fs-mode .page-header {
+  display: none;
+}
+.topology-page.fs-mode .topo-body {
+  min-height: 0;
+}
+.topology-page.fs-mode .graph-wrap {
+  height: 100%;
+}
+.topology-page.fs-mode .detail-panel {
+  max-height: 100%;
 }
 .toolbar-card {
   margin-bottom: 10px;
