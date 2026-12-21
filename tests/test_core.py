@@ -3081,6 +3081,13 @@ class BatchDeviceTests(unittest.TestCase):
                 nets = {r["network_id"] for r in db.query(
                     "SELECT network_id FROM network_devices WHERE device_id = ?", (did,))}
                 self.assertEqual(nets, {nids[1]})
+                # 默认模式为“仅保留所选网络（替换原归属）”
+                c.post("/api/devices/batch", json={
+                    "action": "network", "ids": [did], "network_ids": [nids[0]],
+                }, headers=ah)
+                nets = {r["network_id"] for r in db.query(
+                    "SELECT network_id FROM network_devices WHERE device_id = ?", (did,))}
+                self.assertEqual(nets, {nids[0]})
                 self.assertEqual(c.post("/api/devices/batch", json={
                     "action": "network", "ids": [did], "network_ids": []}, headers=ah).status_code, 400)
                 self.assertEqual(c.post("/api/devices/batch", json={

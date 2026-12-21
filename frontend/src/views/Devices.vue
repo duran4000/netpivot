@@ -292,8 +292,8 @@
         </el-form-item>
         <el-form-item label="方式">
           <el-radio-group v-model="batchNet.mode">
+            <el-radio value="set">仅保留所选网络（替换原归属，默认）</el-radio>
             <el-radio value="add">加入所选网络（保留原有归属）</el-radio>
-            <el-radio value="set">仅保留所选网络（替换原归属）</el-radio>
           </el-radio-group>
         </el-form-item>
       </el-form>
@@ -564,10 +564,10 @@ async function importDiscovered() {
     ElMessage.error(e.message)
   }
 }
-const batchNet = reactive({ visible: false, saving: false, network_ids: [], mode: 'add' })
+const batchNet = reactive({ visible: false, saving: false, network_ids: [], mode: 'set' })
 function openBatchNet() {
   Object.assign(batchNet, {
-    visible: true, saving: false, mode: 'add',
+    visible: true, saving: false, mode: 'set',
     network_ids: deviceFilter.network_id ? [deviceFilter.network_id] : [],
   })
 }
