@@ -115,6 +115,46 @@ def sync_from_ledger(network: str = "", operator: str = "system") -> dict[str, A
     return {"scanned": len(rows), "inserted": inserted, "updated": updated}
 
 
+def sync_mapping_from_ledger(conn, network: str, ip: str, *, mac_address: str = "", owner: str = "",
+                             org: str = "", phone: str = "", note: str = "", operator: str = "",
+                             now: str | None = None) -> None:
+    """IP 台账分配/修改/释放后同步对应关系表。
+
+    有使用人/单位/电话信息时新增或更新对应关系；全部为空时删除该 IP 的旧对应关系，避免残留。
+    """
+    if not network or not ip:
+        return
+    now = now or _now()
+    existing = conn.execute(
+        "SELECT id, note FROM ip_user_mappings WHERE network_name = ? AND ip_address = ?", (network, ip),
+    ).fetchone()
+    if not (owner or org or phone):
+        if existing:
+            conn.execute("DELETE FROM ip_user_mappings WHERE id = ?", (existing["id"],))
+        return
+    if existing:
+        conn.execute(
+            """UPDATE ip_user_mappings SET mac_address=?, owner=?, org=?, phone=?, note=?, source='ledger',
+               updated_by=?, updated_at=? WHERE id=?""",
+            (mac_address or "", owner or "", org or "", phone or "",
+             note if note else (existing["note"] or ""), operator or "", now, existing["id"]),
+        )
+    else:
+        try:
+            conn.execute(
+                """INSERT INTO ip_user_mappings(network_name, ip_address, mac_address, owner, org, phone,
+                   note, source, updated_by, created_at, updated_at) VALUES (?,?,?,?,?,?,?,'ledger',?,?,?)""",
+                (network, ip, mac_address or "", owner or "", org or "", phone or "", note or "",
+                 operator or "", now, now),
+            )
+        except Exception:  # noqa: BLE001  并发下记录已存在时回退为更新
+            conn.execute(
+                """UPDATE ip_user_mappings SET mac_address=?, owner=?, org=?, phone=?, note=?, updated_at=?
+                   WHERE network_name = ? AND ip_address = ?""",
+                (mac_address or "", owner or "", org or "", phone or "", note or "", now, network, ip),
+            )
+
+
 def _match_keyword(row: dict[str, Any], keyword: str) -> bool:
     vals = [
         row.get("network_name"), row.get("ip_address"), row.get("mac_address"), row.get("owner"),

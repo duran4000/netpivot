@@ -136,7 +136,12 @@ def reserve_ip(payload: dict[str, Any] = Body(...), user: dict[str, Any] = Depen
 def import_ips(payload: dict[str, Any] = Body(...), user: dict[str, Any] = Depends(get_current_user)):
     try:
         res = ipam.import_csv(int(payload.get("subnet_id") or 0), payload.get("csv", ""), operator=_operator(user))
-        audit.log("批量导入 IP 台账", f"网段 #{payload.get('subnet_id', '')}", f"导入结果 {res}", user)
+        audit.log(
+            "批量导入 IP 台账", f"网段 #{payload.get('subnet_id', '')}",
+            f"新增 {res.get('imported', 0)}，更新 {res.get('updated', 0)}，跳过 {res.get('skipped', 0)}，"
+            f"失败 {res.get('failed', 0)}，提醒 {res.get('warning_count', 0)}",
+            user,
+        )
         return res
     except ValueError as exc:
         raise HTTPException(400, str(exc)) from exc

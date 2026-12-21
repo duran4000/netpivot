@@ -3588,6 +3588,109 @@ class UserMappingAndAliasTests(unittest.TestCase):
                         conn.execute("DELETE FROM network_devices WHERE network_id = ?", (net_id,))
                         conn.execute("DELETE FROM networks WHERE id = ?", (net_id,))
 
+    def test_ipam_lifecycle_syncs_mapping_and_subnet_guard(self):
+        """IP 台账生命周期操作与对应关系表双向同步；网关占用与网段重叠启用校验。"""
+        import uuid
+        from fastapi.testclient import TestClient
+        from netpivot import db
+        from netpivot.app import app
+
+        s = uuid.uuid4().hex[:6]
+        net = f"UTSYNC2_{s}"
+        o = uuid.uuid4().int % 200 + 10
+        net_id = None
+        with TestClient(app) as c:
+            ah = OpsFeatureTests._admin(c)
+            try:
+                net_id = c.post("/api/networks", json={"name": net}, headers=ah).json()["id"]
+                r = c.post("/api/ipam/subnets", json={
+                    "network_name": net, "cidr": f"10.89.{o}.0/29", "gateway": f"10.89.{o}.1",
+                }, headers=ah)
+                self.assertEqual(r.status_code, 200, r.text)
+                sid = r.json()["id"]
+                ip = f"10.89.{o}.2"
+                # 手工分配 → 自动生成对应关系
+                r = c.post("/api/ipam/ips/allocate", json={
+                    "network_name": net, "ip_address": ip, "mac_address": "00e0-fc89-0002",
+                    "owner": "甲", "org": "信息部", "phone": "13800000011",
+                }, headers=ah)
+                self.assertEqual(r.status_code, 200, r.text)
+                ip_id = r.json()["id"]
+                m = c.get("/api/ipam/user-mappings", params={"network": net, "q": ip}, headers=ah).json()["items"]
+                self.assertEqual(len(m), 1)
+                self.assertEqual(m[0]["owner"], "甲")
+                self.assertEqual(m[0]["org"], "信息部")
+                self.assertEqual(m[0]["mac_address"], "00e0fc890002")
+                # 编辑台账 → 同步对应关系
+                r = c.put(f"/api/ipam/ips/{ip_id}", json={"owner": "乙", "org": "财务部", "phone": "13800000022"}, headers=ah)
+                self.assertEqual(r.status_code, 200, r.text)
+                m = c.get("/api/ipam/user-mappings", params={"network": net, "q": ip}, headers=ah).json()["items"]
+                self.assertEqual(m[0]["owner"], "乙")
+                self.assertEqual(m[0]["org"], "财务部")
+                self.assertEqual(m[0]["phone"], "13800000022")
+                # 解绑/绑定 MAC → 同步
+                self.assertEqual(c.post(f"/api/ipam/ips/{ip_id}/unbind", headers=ah).status_code, 200)
+                m = c.get("/api/ipam/user-mappings", params={"network": net, "q": ip}, headers=ah).json()["items"]
+                self.assertEqual(m[0]["mac_address"], "")
+                self.assertEqual(c.post(f"/api/ipam/ips/{ip_id}/bind", json={"mac_address": "00-e0-fc-89-00-03"}, headers=ah).status_code, 200)
+                m = c.get("/api/ipam/user-mappings", params={"network": net, "q": ip}, headers=ah).json()["items"]
+                self.assertEqual(m[0]["mac_address"], "00e0fc890003")
+                # 清空使用人信息 → 对应关系移除
+                r = c.put(f"/api/ipam/ips/{ip_id}", json={"owner": "", "org": "", "phone": ""}, headers=ah)
+                self.assertEqual(r.status_code, 200, r.text)
+                self.assertEqual(c.get("/api/ipam/user-mappings", params={"network": net, "q": ip}, headers=ah).json()["total"], 0)
+                # 重新填写后释放 → 对应关系移除，不残留旧使用人
+                r = c.put(f"/api/ipam/ips/{ip_id}", json={"owner": "丙", "org": "工程部"}, headers=ah)
+                self.assertEqual(r.status_code, 200, r.text)
+                self.assertEqual(c.get("/api/ipam/user-mappings", params={"network": net, "q": ip}, headers=ah).json()["total"], 1)
+                self.assertEqual(c.post(f"/api/ipam/ips/{ip_id}/release", headers=ah).status_code, 200)
+                self.assertEqual(c.get("/api/ipam/user-mappings", params={"network": net, "q": ip}, headers=ah).json()["total"], 0)
+
+                # 网关地址已被台账分配占用时，禁止作为新网段网关
+                occupied = f"10.88.{o}.1"
+                r = c.post("/api/ipam/ips/import", json={
+                    "subnet_id": sid,
+                    "csv": f"IP地址,使用人,所属部门\n{occupied},占用测试,信息部\n",
+                }, headers=ah)
+                self.assertEqual(r.status_code, 200, r.text)
+                self.assertEqual(r.json()["imported"], 1)
+                r = c.post("/api/ipam/subnets", json={
+                    "network_name": net, "cidr": f"10.88.{o}.0/29", "gateway": occupied,
+                }, headers=ah)
+                self.assertEqual(r.status_code, 400)
+                self.assertIn("网关", r.json()["detail"])
+
+                # 禁用网段启用时校验与已启用网段重叠
+                net2 = f"UTOVL_{s}"
+                nid2 = c.post("/api/networks", json={"name": net2}, headers=ah).json()["id"]
+                try:
+                    r = c.post("/api/ipam/subnets", json={
+                        "network_name": net2, "cidr": f"10.87.{o}.0/29", "enabled": False,
+                    }, headers=ah)
+                    self.assertEqual(r.status_code, 200, r.text)
+                    bid = r.json()["id"]
+                    r = c.post("/api/ipam/subnets", json={
+                        "network_name": net2, "cidr": f"10.87.{o}.0/28", "enabled": True,
+                    }, headers=ah)
+                    self.assertEqual(r.status_code, 200, r.text)
+                    r = c.put(f"/api/ipam/subnets/{bid}", json={"enabled": True}, headers=ah)
+                    self.assertEqual(r.status_code, 400)
+                    self.assertIn("重叠", r.json()["detail"])
+                finally:
+                    with db.session() as conn:
+                        conn.execute("DELETE FROM ip_subnets WHERE network_name = ?", (net2,))
+                        conn.execute("DELETE FROM network_devices WHERE network_id = ?", (nid2,))
+                        conn.execute("DELETE FROM networks WHERE id = ?", (nid2,))
+            finally:
+                with db.session() as conn:
+                    conn.execute("DELETE FROM ip_user_mappings WHERE network_name = ?", (net,))
+                    conn.execute("DELETE FROM ip_history WHERE network_name = ?", (net,))
+                    conn.execute("DELETE FROM ip_addresses WHERE network_name = ?", (net,))
+                    conn.execute("DELETE FROM ip_subnets WHERE network_name = ?", (net,))
+                    if net_id:
+                        conn.execute("DELETE FROM network_devices WHERE network_id = ?", (net_id,))
+                        conn.execute("DELETE FROM networks WHERE id = ?", (net_id,))
+
     def test_ip_user_mapping_import_terminal_locate_and_device_alias(self):
         import uuid
         from fastapi.testclient import TestClient

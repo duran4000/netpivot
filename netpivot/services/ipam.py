@@ -10,6 +10,7 @@ from typing import Any
 
 from .. import db
 from ..core.normalizer import format_mac, is_valid_ipv4, normalize_mac
+from .ip_user import parse_table, sync_mapping_from_ledger
 
 STATUS_FREE = "free"
 STATUS_ALLOCATED = "allocated"
@@ -320,6 +321,7 @@ def create_subnet(payload: dict[str, Any], operator: str = "") -> dict[str, Any]
         if info["net"].overlaps(net):
             raise ValueError(f"网段与已有网段 {info['row']['cidr']} 重叠")
     gateway = _validate_gateway(payload.get("gateway") or "", net)
+    _check_gateway_available(network, gateway)
     reserved_ranges = (payload.get("reserved_ranges") or "").strip()
     _parse_ranges(reserved_ranges, net)  # 校验
     now = _now()
@@ -334,6 +336,24 @@ def create_subnet(payload: dict[str, Any], operator: str = "") -> dict[str, Any]
     if gateway:
         _ensure_gateway_row(row, operator)
     return next(x for x in list_subnets(network) if x["id"] == row_id)
+
+
+def _check_gateway_available(network: str, gateway: str, exclude_subnet_id: int | None = None) -> None:
+    """校验网关地址是否被已分配/已保留的台账记录占用。"""
+    gw = (gateway or "").strip()
+    if not gw:
+        return
+    row = db.query_one("SELECT * FROM ip_addresses WHERE network_name = ? AND ip_address = ?", (network, gw))
+    if not row:
+        return
+    if row["status"] == STATUS_ALLOCATED:
+        raise ValueError(f"网关地址 {gw} 已被分配（使用人：{row.get('owner') or '-'}），请先释放或更换网关")
+    if row["status"] == STATUS_RESERVED:
+        auto_gw = row.get("note") == "自动保留的网关地址" and row.get("source") == "auto"
+        if not auto_gw:
+            raise ValueError(f"网关地址 {gw} 已被保留，请先释放或更换网关")
+        if exclude_subnet_id and row.get("subnet_id") not in (None, exclude_subnet_id):
+            raise ValueError(f"网关地址 {gw} 已被其他网段作为网关自动保留")
 
 
 def _ensure_gateway_row(subnet: dict[str, Any], operator: str = "") -> None:
@@ -371,10 +391,17 @@ def update_subnet(subnet_id: int, payload: dict[str, Any], operator: str = "") -
             raise ValueError("网段 CIDR 创建后不可修改，如需调整请新建网段")
     net = ipaddress.ip_network(row["cidr"], strict=False)
     gateway = _validate_gateway(payload.get("gateway", row.get("gateway") or ""), net)
+    _check_gateway_available(row["network_name"], gateway, exclude_subnet_id=subnet_id)
     reserved_ranges = (payload.get("reserved_ranges", row.get("reserved_ranges") or "") or "").strip()
     _parse_ranges(reserved_ranges, net)
     now = _now()
     enabled = 1 if payload.get("enabled", bool(row["enabled"])) else 0
+    if enabled:
+        for info in _enabled_infos(row["network_name"]):
+            if info["row"]["id"] == subnet_id:
+                continue
+            if info["net"].overlaps(net):
+                raise ValueError(f"启用失败：网段与已启用网段 {info['row']['cidr']} 重叠")
     with db.session() as conn:
         conn.execute(
             """UPDATE ip_subnets SET name=?, vlan=?, gateway=?, purpose=?, reserved_ranges=?, description=?,
@@ -477,6 +504,7 @@ def summary() -> dict[str, Any]:
     errors = [c for c in conflicts if c["severity"] == "error"]
     warnings = [c for c in conflicts if c["severity"] == "warning" and c["type"] != "unregistered"]
     unregistered = sum(1 for c in conflicts if c["type"] == "unregistered")
+    out_of_subnet = sum(1 for c in conflicts if c["type"] == "out_of_subnet")
     total = sum(s["usable_total"] for s in subs)
     allocated = sum(s["allocated"] for s in subs)
     reserved = sum(s["reserved"] for s in subs)
@@ -488,6 +516,7 @@ def summary() -> dict[str, Any]:
         "utilization": round((allocated + observed) / max(total, 1) * 100, 1),
         "conflicts": len(errors) + len(warnings), "error_count": len(errors),
         "warning_count": len(warnings), "unregistered": unregistered,
+        "out_of_subnet": out_of_subnet,
     }
 
 
@@ -737,6 +766,10 @@ def allocate_ip(network_name: str, ip_address: str, *, mac_address: str = "", ho
             row_id = cur.lastrowid
         detail = history_detail or f"分配给 {owner.strip() or '未填写'}" + (f"（MAC {format_mac(mac)}）" if mac else "") + f"，来源：{SOURCE_LABELS.get(source, source)}"
         _log(conn, row_id, network, ip, "allocate", detail, operator)
+        sync_mapping_from_ledger(
+            conn, network, ip, mac_address=mac, owner=owner.strip(), org=org.strip(),
+            phone=phone.strip(), note=note.strip(), operator=operator, now=now,
+        )
     return _entry_from_row(_get_row(row_id), subnet, network, ip)
 
 
@@ -772,6 +805,10 @@ def reserve_ip(network_name: str, ip_address: str, *, owner: str = "", org: str 
             )
             row_id = cur.lastrowid
         _log(conn, row_id, network, ip, "reserve", f"保留：{purpose.strip() or purpose or '未填写用途'}", operator)
+        sync_mapping_from_ledger(
+            conn, network, ip, mac_address="", owner=owner.strip(), org=org.strip(),
+            phone="", note=note.strip(), operator=operator, now=now,
+        )
     return _entry_from_row(_get_row(row_id), subnet, network, ip)
 
 
@@ -797,6 +834,8 @@ def release_ip(ip_id: int, operator: str = "", detail: str = "") -> dict[str, An
             (new_status, now, operator, now, ip_id),
         )
         _log(conn, ip_id, row["network_name"], row["ip_address"], "release", detail or old_detail, operator)
+        # 释放后清空对应关系表中的使用者信息，避免终端追踪仍显示旧使用人
+        sync_mapping_from_ledger(conn, row["network_name"], row["ip_address"], operator=operator, now=now)
     return _entry_from_row(_get_row(ip_id), info["row"] if info else None, row["network_name"], row["ip_address"])
 
 
@@ -813,6 +852,11 @@ def _bind_row(row: dict[str, Any], mac_address: str, operator: str, detail: str 
                      (mac, operator, now, row["id"]))
         _log(conn, row["id"], row["network_name"], row["ip_address"], "bind",
              detail or f"绑定 MAC {format_mac(mac)}", operator)
+        sync_mapping_from_ledger(
+            conn, row["network_name"], row["ip_address"], mac_address=mac,
+            owner=row.get("owner") or "", org=row.get("org") or "", phone=row.get("phone") or "",
+            note=row.get("note") or "", operator=operator, now=now,
+        )
     info, _ = _find_covering(row["network_name"], row["ip_address"])
     return _entry_from_row(_get_row(row["id"]), info["row"] if info else None, row["network_name"], row["ip_address"])
 
@@ -832,6 +876,11 @@ def unbind_mac(ip_id: int, operator: str = "") -> dict[str, Any]:
                      (operator, now, ip_id))
         _log(conn, ip_id, row["network_name"], row["ip_address"], "unbind",
              f"解绑 MAC {format_mac(old_mac)}", operator)
+        sync_mapping_from_ledger(
+            conn, row["network_name"], row["ip_address"], mac_address="",
+            owner=row.get("owner") or "", org=row.get("org") or "", phone=row.get("phone") or "",
+            note=row.get("note") or "", operator=operator, now=now,
+        )
     info, _ = _find_covering(row["network_name"], row["ip_address"])
     return _entry_from_row(_get_row(ip_id), info["row"] if info else None, row["network_name"], row["ip_address"])
 
@@ -871,6 +920,12 @@ def update_ip(ip_id: int, payload: dict[str, Any], operator: str = "") -> dict[s
     with db.session() as conn:
         conn.execute(f"UPDATE ip_addresses SET {sets} WHERE id = ?", params)
         _log(conn, ip_id, row["network_name"], row["ip_address"], "update", "修改台账：" + "；".join(changes), operator)
+        merged = {k: updates.get(k, row.get(k) or "") for k in ("mac_address", "owner", "org", "phone", "note")}
+        sync_mapping_from_ledger(
+            conn, row["network_name"], row["ip_address"],
+            mac_address=merged["mac_address"] or "", owner=merged["owner"] or "", org=merged["org"] or "",
+            phone=merged["phone"] or "", note=merged["note"] or "", operator=operator, now=now,
+        )
     info, _ = _find_covering(row["network_name"], row["ip_address"])
     return _entry_from_row(_get_row(ip_id), info["row"] if info else None, row["network_name"], row["ip_address"])
 
@@ -930,6 +985,11 @@ def unbind_for_request(network: str, ip: str = "", mac: str = "", *, request_id:
                      (operator, now, row["id"]))
         _log(conn, row["id"], row["network_name"], row["ip_address"], "unbind",
              f"网络申请 #{request_id} 解绑 MAC {format_mac(old_mac)}", operator)
+        sync_mapping_from_ledger(
+            conn, row["network_name"], row["ip_address"], mac_address="",
+            owner=row.get("owner") or "", org=row.get("org") or "", phone=row.get("phone") or "",
+            note=row.get("note") or "", operator=operator, now=now,
+        )
     info, _ = _find_covering(row["network_name"], row["ip_address"])
     return _entry_from_row(_get_row(row["id"]), info["row"] if info else None, row["network_name"], row["ip_address"])
 
@@ -1089,8 +1149,6 @@ def ip_grid(network: str = "", subnet_id: int | None = None) -> dict[str, Any]:
 
 # ================= 导入导出 =================
 def import_csv(subnet_id: int, csv_text: str, operator: str = "") -> dict[str, Any]:
-    from .ip_user import parse_table
-
     subnet = db.query_one("SELECT * FROM ip_subnets WHERE id = ?", (subnet_id,))
     if not subnet:
         raise ValueError("网段不存在")

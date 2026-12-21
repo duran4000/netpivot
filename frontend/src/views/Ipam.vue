@@ -8,8 +8,8 @@
       <div class="page-actions">
         <el-button :icon="Refresh" :loading="loading" @click="reloadAll">刷新</el-button>
         <el-button v-if="isAdmin" :icon="Aim" :loading="reconciling" @click="doReconcile">与快照对账</el-button>
-        <el-button :icon="Download" @click="exportCsv">导出 CSV</el-button>
-        <el-button v-if="isAdmin" :icon="Upload" @click="openImport">导入 CSV</el-button>
+        <el-button :icon="Download" @click="exportCsv">导出 IP 台账</el-button>
+        <el-button v-if="isAdmin" :icon="Upload" @click="openImport">导入 IP 台账</el-button>
         <el-button v-if="isAdmin" type="primary" :icon="Plus" @click="openSubnetDialog()">新增网段</el-button>
       </div>
     </div>
@@ -23,7 +23,9 @@
       <div class="stat-card">
         <div class="stat-label">已分配 IP</div>
         <div class="stat-value">{{ summary.allocated || 0 }}</div>
-        <div class="stat-hint">保留 {{ summary.reserved || 0 }} · 未登记占用 {{ summary.observed || 0 }}</div>
+        <div class="stat-hint">
+          保留 {{ summary.reserved || 0 }} · 未登记占用 {{ summary.observed || 0 }}<template v-if="summary.out_of_subnet"> · 网段外台账 {{ summary.out_of_subnet }}</template>
+        </div>
       </div>
       <div class="stat-card">
         <div class="stat-label">IP 使用率</div>
@@ -243,7 +245,7 @@
             批量删除
           </el-button>
           <el-button v-if="isAdmin" plain @click="syncMappingsFromLedger">从 IP 台账同步</el-button>
-          <el-button plain @click="exportMappingsCsv">导出 CSV</el-button>
+          <el-button plain @click="exportMappingsCsv">导出对应关系</el-button>
           <el-button v-if="isAdmin" :icon="Upload" @click="openMappingImport">导入对应关系</el-button>
           <el-button v-if="isAdmin" type="primary" :icon="Plus" @click="openMappingDialog()">新增对应</el-button>
         </div>
@@ -1209,6 +1211,7 @@ async function removeMapping(row) {
     )
     await del(`/api/ipam/user-mappings/${row.id}`)
     ElMessage.success('已删除')
+    mappingPage.value = 1
     await reloadAll()
   } catch (e) {
     if (e !== 'cancel' && e !== 'close') ElMessage.error(e.message || String(e))
@@ -1300,6 +1303,7 @@ async function batchRemoveMappings() {
       ...batchSelectionPayload(),
     })
     ElMessage.success(`已删除 ${res.affected ?? 0} 条对应关系`)
+    mappingPage.value = 1
     await reloadAll()
   } catch (e) {
     if (e !== 'cancel' && e !== 'close') ElMessage.error(e.message || String(e))
