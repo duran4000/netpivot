@@ -31,11 +31,11 @@
         <span class="muted">共 {{ data.total || 0 }} 条</span>
       </div>
       <el-table :data="data.items || []" size="small" v-loading="loading" max-height="calc(100vh - 380px)">
-        <el-table-column label="MAC" width="150">
-          <template #default="{ row }"><span class="mono">{{ row.mac_display }}</span></template>
-        </el-table-column>
         <el-table-column label="IP" width="135">
           <template #default="{ row }"><span class="mono">{{ row.ip || '-' }}</span></template>
+        </el-table-column>
+        <el-table-column label="MAC" width="150">
+          <template #default="{ row }"><span class="mono">{{ row.mac_display }}</span></template>
         </el-table-column>
         <el-table-column label="主机名" min-width="150" show-overflow-tooltip>
           <template #default="{ row }">
