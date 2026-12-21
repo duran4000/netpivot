@@ -59,12 +59,12 @@
             <span>{{ row.kind || '-' }}</span>
           </template>
         </el-table-column>
-        <el-table-column label="接入位置" min-width="220" show-overflow-tooltip>
+        <el-table-column label="接入位置" min-width="150" show-overflow-tooltip>
           <template #default="{ row }">
             <template v-if="row.switch_ip">
               <span>{{ row.switch_name || row.switch_ip }}</span>
-              <span class="mono" style="margin-left: 6px">{{ row.interface }}</span>
-              <el-tag v-if="row.vlan" size="small" effect="plain" style="margin-left: 4px">VLAN {{ row.vlan }}</el-tag>
+              <span class="mono" style="margin-left: 4px">{{ shortPort(row.interface) }}</span>
+              <span v-if="row.vlan" class="muted" style="margin-left: 4px">VLAN {{ row.vlan }}</span>
             </template>
             <span v-else class="muted">未定位</span>
           </template>
@@ -94,7 +94,7 @@
 import { computed, onMounted, ref } from 'vue'
 import { ElMessage } from 'element-plus'
 import { Refresh, Search } from '@element-plus/icons-vue'
-import { get, qs } from '../api'
+import { get, qs, shortPort } from '../api'
 import { appState } from '../store'
 
 const networks = computed(() => appState.networks || [])
