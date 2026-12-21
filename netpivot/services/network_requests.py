@@ -47,7 +47,7 @@ def available_networks() -> list[str]:
     rows = db.query(
         "SELECT DISTINCT network_name AS n FROM device_assets UNION SELECT DISTINCT name AS n FROM networks"
     )
-    return sorted({r["n"] for r in rows if r.get("n")})
+    return db.sort_network_names({r["n"] for r in rows if r.get("n")})
 
 
 def network_exists(name: str) -> bool:

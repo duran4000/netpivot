@@ -670,6 +670,49 @@ def attach_default_network(conn: sqlite3.Connection, device_id: int) -> None:
     )
 
 
+def network_usage_stats() -> dict[str, dict[str, int]]:
+    """各网络常用度统计：归属设备数（network_devices）与已解析设备数（device_assets）。"""
+    stats: dict[str, dict[str, int]] = {}
+
+    def slot(name: str) -> dict[str, int]:
+        return stats.setdefault(name, {"device_count": 0, "parsed_devices": 0})
+
+    try:
+        for r in query(
+            """SELECT n.name AS name, COUNT(nd.device_id) AS c
+               FROM networks n LEFT JOIN network_devices nd ON nd.network_id = n.id
+               GROUP BY n.id, n.name"""
+        ):
+            if r.get("name"):
+                slot(r["name"])["device_count"] = int(r.get("c") or 0)
+        for r in query(
+            """SELECT network_name AS name, COUNT(DISTINCT device_ip) AS c
+               FROM device_assets WHERE COALESCE(network_name, '') <> '' GROUP BY network_name"""
+        ):
+            if r.get("name"):
+                slot(r["name"])["parsed_devices"] = int(r.get("c") or 0)
+    except Exception:  # noqa: BLE001
+        return {}
+    return stats
+
+
+def sort_network_names(names, stats: dict[str, dict[str, int]] | None = None) -> list[str]:
+    """网络列表统一排序：常用网络（归属设备多、已解析多）在前，default 默认网络始终最后。"""
+    if stats is None:
+        stats = network_usage_stats()
+
+    def key(name: str):
+        s = stats.get(name) or {}
+        return (
+            1 if name == DEFAULT_NETWORK else 0,
+            -int(s.get("device_count", 0)),
+            -int(s.get("parsed_devices", 0)),
+            name,
+        )
+
+    return sorted({str(n) for n in (names or []) if n}, key=key)
+
+
 def init_db() -> None:
     config.ensure_dirs()
     with session() as conn:

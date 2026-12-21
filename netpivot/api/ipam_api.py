@@ -25,7 +25,8 @@ def get_summary(user: dict[str, Any] = Depends(get_current_user)):
 @router.get("/networks")
 def network_options(user: dict[str, Any] = Depends(get_current_user)):
     rows = db.query("SELECT DISTINCT network_name AS n FROM device_assets UNION SELECT DISTINCT name AS n FROM networks UNION SELECT DISTINCT network_name AS n FROM ip_subnets")
-    return {"networks": sorted({r["n"] for r in rows if r.get("n")})}
+    names = {r["n"] for r in rows if r.get("n")}
+    return {"networks": db.sort_network_names(names)}
 
 
 # ================= 网段 =================

@@ -974,11 +974,12 @@ def audit(network: str) -> dict[str, Any]:
 
 
 def network_overview() -> list[dict[str, Any]]:
-    """总览：每个网络的关键指标。"""
+    """总览：每个网络的关键指标（按常用度排序：归属设备多、已解析多的在前，default 最后）。"""
     nets = db.query(
         "SELECT DISTINCT network_name FROM device_assets UNION SELECT DISTINCT name FROM networks"
     )
-    names = sorted({r.get("network_name") or r.get("name") for r in nets if (r.get("network_name") or r.get("name"))})
+    raw_names = {r.get("network_name") or r.get("name") for r in nets if (r.get("network_name") or r.get("name"))}
+    names = db.sort_network_names(raw_names)
     result = []
     for name in names:
         assets = db.query_one("SELECT COUNT(*) AS c FROM device_assets WHERE network_name = ?", (name,))["c"]

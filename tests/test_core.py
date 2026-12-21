@@ -3148,6 +3148,52 @@ class BatchDeviceTests(unittest.TestCase):
                     db.execute("DELETE FROM devices WHERE id = ?", (did,))
 
 
+    def test_network_lists_put_common_first_and_default_last(self):
+        """所有网络列表：设备多的常用网络排前，default 永远在最后。"""
+        import uuid
+        from fastapi.testclient import TestClient
+        from netpivot import db
+        from netpivot.app import app
+
+        s = uuid.uuid4().hex[:6]
+        busy, quiet = f"UTBUSY_{s}", f"UTQUIET_{s}"
+        nids: list[int] = []
+        dids: list[int] = []
+        with TestClient(app) as c:
+            ah = OpsFeatureTests._admin(c)
+            try:
+                for name in (quiet, busy):
+                    nids.append(c.post("/api/networks", json={"name": name}, headers=ah).json()["id"])
+                # busy 挂 3 台设备，quiet 挂 1 台
+                for i in range(3):
+                    r = c.post("/api/devices", json={
+                        "name": f"{busy}-{i}", "ip": f"10.95.{i + 1}.{uuid.uuid4().int % 200 + 10}",
+                        "network_ids": [nids[1]],
+                    }, headers=ah)
+                    dids.append(r.json()["id"])
+                r = c.post("/api/devices", json={
+                    "name": f"{quiet}-0", "ip": f"10.95.9.{uuid.uuid4().int % 200 + 10}",
+                    "network_ids": [nids[0]],
+                }, headers=ah)
+                dids.append(r.json()["id"])
+                nets = [n["name"] for n in c.get("/api/networks", headers=ah).json()]
+                self.assertLess(nets.index(busy), nets.index(quiet))
+                self.assertEqual(nets[-1], "default")
+                ov = [n["network"] for n in c.get("/api/overview", headers=ah).json()["networks"]]
+                self.assertLess(ov.index(busy), ov.index(quiet))
+                self.assertEqual(ov[-1], "default")
+                ipam_nets = c.get("/api/ipam/networks", headers=ah).json()["networks"]
+                self.assertLess(ipam_nets.index(busy), ipam_nets.index(quiet))
+                self.assertEqual(ipam_nets[-1], "default")
+            finally:
+                for did in dids:
+                    db.execute("DELETE FROM network_devices WHERE device_id = ?", (did,))
+                    db.execute("DELETE FROM devices WHERE id = ?", (did,))
+                for nid in nids:
+                    db.execute("DELETE FROM network_devices WHERE network_id = ?", (nid,))
+                    db.execute("DELETE FROM networks WHERE id = ?", (nid,))
+
+
 @unittest.skipUnless(REAL_SNAPSHOTS is not None and REAL_SNAPSHOTS.exists(),
                      "未设置 NETPIVOT_REAL_SNAPSHOTS 或目录不存在，跳过真实快照解析测试")
 class RealSnapshotTests(unittest.TestCase):

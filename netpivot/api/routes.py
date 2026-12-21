@@ -211,12 +211,15 @@ def delete_credential(cid: int):
 def list_networks():
     nets = db.query("SELECT * FROM networks ORDER BY name")
     disk = set(sync.list_networks_on_disk())
+    stats = db.network_usage_stats()
     for n in nets:
-        n["device_count"] = db.query_one(
-            "SELECT COUNT(*) AS c FROM network_devices WHERE network_id = ?", (n["id"],))["c"]
-        n["parsed_devices"] = db.query_one(
-            "SELECT COUNT(*) AS c FROM device_assets WHERE network_name = ?", (n["name"],))["c"]
+        st = stats.get(n["name"]) or {}
+        n["device_count"] = int(st.get("device_count", 0))
+        n["parsed_devices"] = int(st.get("parsed_devices", 0))
         n["on_disk"] = n["name"] in disk
+    # 常用网络（设备多的）排在前面，default 默认网络放最后
+    order = {name: i for i, name in enumerate(db.sort_network_names([n["name"] for n in nets], stats))}
+    nets.sort(key=lambda n: order.get(n["name"], 9999))
     return nets
 
 

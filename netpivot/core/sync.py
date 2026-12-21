@@ -29,20 +29,34 @@ def _batch_sort_key(batch: str) -> str:
     return batch
 
 
+def _order_network_dirs(dirs: list[Path]) -> list[Path]:
+    """按网络常用度排序快照目录（与系统网络列表保持一致：常用在前，default 最后）。"""
+    names = [p.name for p in dirs]
+    try:
+        ordered = db.sort_network_names(names)
+    except Exception:  # noqa: BLE001
+        ordered = sorted(names)
+    by_name = {p.name: p for p in dirs}
+    out = [by_name[n] for n in ordered if n in by_name]
+    seen = {p.name for p in out}
+    out.extend(p for p in dirs if p.name not in seen)
+    return out
+
+
 def list_networks_on_disk(root: Path | None = None) -> list[str]:
     root = root or get_snapshot_root()
     if not root.exists():
         return []
-    return sorted([p.name for p in root.iterdir() if p.is_dir()])
+    return [p.name for p in _order_network_dirs([p for p in root.iterdir() if p.is_dir()])]
 
 
 def scan_snapshot_tree(root: Path | None = None) -> list[dict[str, Any]]:
-    """扫描快照目录，返回层次结构：网络 -> 批次 -> 设备文件。"""
+    """扫描快照目录，返回层次结构：网络 -> 批次 -> 设备文件（网络按常用度排序）。"""
     root = root or get_snapshot_root()
     result: list[dict[str, Any]] = []
     if not root.exists():
         return result
-    for net_dir in sorted([p for p in root.iterdir() if p.is_dir()], key=lambda p: p.name):
+    for net_dir in _order_network_dirs([p for p in root.iterdir() if p.is_dir()]):
         batches: list[dict[str, Any]] = []
         # 批次目录（含时间戳命名）
         subdirs = sorted([p for p in net_dir.iterdir() if p.is_dir()], key=lambda p: _batch_sort_key(p.name), reverse=True)
