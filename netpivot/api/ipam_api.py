@@ -239,7 +239,7 @@ def update_user_mapping(mapping_id: int, payload: dict[str, Any] = Body(...),
 @router.delete("/user-mappings/{mapping_id}")
 def delete_user_mapping(mapping_id: int, user: dict[str, Any] = Depends(get_current_user)):
     try:
-        ip_user.delete_mapping(mapping_id)
+        ip_user.delete_mapping(mapping_id, operator=_operator(user))
     except ValueError as exc:
         raise HTTPException(404, str(exc)) from exc
     audit.log("删除 IP-使用者对应", f"#{mapping_id}", "", user)
@@ -277,7 +277,7 @@ def batch_user_mappings(payload: dict[str, Any] = Body(...), user: dict[str, Any
         raise HTTPException(400, "请选择至少一条对应关系记录")
     try:
         if action == "delete":
-            affected = ip_user.batch_delete_mappings(ids)
+            affected = ip_user.batch_delete_mappings(ids, operator=_operator(user))
             act_name, detail = "批量删除 IP-使用者对应", f"{affected} 条"
         elif action == "update":
             fields = payload.get("fields") if isinstance(payload.get("fields"), dict) else {}

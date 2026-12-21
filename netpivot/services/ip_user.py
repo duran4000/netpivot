@@ -155,6 +155,32 @@ def sync_mapping_from_ledger(conn, network: str, ip: str, *, mac_address: str = 
             )
 
 
+def _clear_ledger_usage(conn, network: str, ip: str, operator: str, now: str) -> None:
+    """删除对应关系时清空台账中的使用者/设备信息（不释放 IP，网关自动保留行不受影响）。"""
+    if not network or not ip:
+        return
+    row = conn.execute(
+        "SELECT * FROM ip_addresses WHERE network_name = ? AND ip_address = ?", (network, ip),
+    ).fetchone()
+    if not row:
+        return
+    if row["status"] == "reserved" and row["source"] == "auto":
+        return
+    had_usage = any((row[k] or "") for k in ("mac_address", "hostname", "owner", "org", "phone", "note", "purpose"))
+    conn.execute(
+        """UPDATE ip_addresses SET mac_address='', hostname='', owner='', org='', phone='', note='', purpose='',
+           updated_at=? WHERE id=?""",
+        (now, row["id"]),
+    )
+    if had_usage:
+        conn.execute(
+            "INSERT INTO ip_history(ip_address_id, network_name, ip_address, action, detail, operator, created_at) "
+            "VALUES (?,?,?,?,?,?,?)",
+            (row["id"], network, ip, "update", "删除IP-使用者对应关系，同步清空台账中的 MAC/主机名/使用人/单位/电话等信息（未释放 IP）",
+             operator or "", now),
+        )
+
+
 def _match_keyword(row: dict[str, Any], keyword: str) -> bool:
     vals = [
         row.get("network_name"), row.get("ip_address"), row.get("mac_address"), row.get("owner"),
@@ -254,16 +280,14 @@ def save_mapping(payload: dict[str, Any], operator: str = "", mapping_id: int | 
     return _public(row)
 
 
-def delete_mapping(mapping_id: int) -> None:
+def delete_mapping(mapping_id: int, operator: str = "") -> None:
     row = db.query_one("SELECT id, network_name, ip_address FROM ip_user_mappings WHERE id = ?", (mapping_id,))
     if not row:
         raise ValueError("对应关系记录不存在")
     now = _now()
     with db.session() as conn:
         conn.execute("DELETE FROM ip_user_mappings WHERE id = ?", (mapping_id,))
-        # 删除对应关系时清空台账中的使用人信息（不释放 IP、不移除 MAC/主机名）
-        _sync_ledger(conn, row.get("network_name") or "", row.get("ip_address") or "",
-                     {"owner": "", "org": "", "phone": "", "note": ""}, now)
+        _clear_ledger_usage(conn, row.get("network_name") or "", row.get("ip_address") or "", operator, now)
 
 
 def batch_update_mappings(ids: list[int], fields: dict[str, str], operator: str = "") -> int:
@@ -292,8 +316,8 @@ def batch_update_mappings(ids: list[int], fields: dict[str, str], operator: str 
         return len(rows)
 
 
-def batch_delete_mappings(ids: list[int]) -> int:
-    """批量删除对应关系，并清空同步台账中的使用人信息。"""
+def batch_delete_mappings(ids: list[int], operator: str = "") -> int:
+    """批量删除对应关系，并清空同步台账中的使用者/设备信息。"""
     if not ids:
         return 0
     now = _now()
@@ -306,8 +330,7 @@ def batch_delete_mappings(ids: list[int]) -> int:
             return 0
         conn.execute(f"DELETE FROM ip_user_mappings WHERE id IN ({ph})", ids)
         for r in rows:
-            _sync_ledger(conn, r["network_name"] or "", r["ip_address"] or "",
-                         {"owner": "", "org": "", "phone": "", "note": ""}, now)
+            _clear_ledger_usage(conn, r["network_name"] or "", r["ip_address"] or "", operator, now)
         return len(rows)
 
 

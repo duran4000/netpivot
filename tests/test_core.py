@@ -3445,6 +3445,8 @@ class UserMappingAndAliasTests(unittest.TestCase):
                 by_ip4 = {x["ip_address"]: x for x in ips5}
                 self.assertEqual(by_ip4[f"10.91.{o}.2"]["owner"], "")
                 self.assertEqual(by_ip4[f"10.91.{o}.2"]["org"], "")
+                self.assertEqual(by_ip4[f"10.91.{o}.2"]["mac_address"], "")
+                self.assertEqual(by_ip4[f"10.91.{o}.2"]["hostname"], "")
                 self.assertEqual(by_ip4[f"10.91.{o}.2"]["status"], "allocated")
 
                 # 表头缺少 IP 列时给出明确提示

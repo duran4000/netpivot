@@ -251,7 +251,7 @@
         </div>
         <div class="muted" style="margin-bottom: 10px">
           导入 IP 与使用者的对应关系（IP、MAC、使用人姓名、使用人单位）后，在「终端追踪」中可直接按 IP、MAC、使用人姓名或单位定位终端接入位置并显示使用人信息。
-          由「IP 台账导入 / 分配」产生的使用人信息会自动同步到本表；在此编辑、批量修改所属单位或删除，也会同步更新 IP 台账中的使用人信息（删除不会释放 IP）。
+          由「IP 台账导入 / 分配」产生的使用人信息会自动同步到本表；在此编辑、批量修改所属单位会同步更新 IP 台账。删除对应关系会同时清空 IP 台账中该 IP 的登记 MAC、主机名、使用人、单位、电话、用途等信息（不会释放 IP）。
         </div>
         <div v-if="allMatchingSelected" class="muted" style="margin-bottom: 8px; color: #2563eb">
           已全选当前筛选条件下的全部 {{ mappingTotal }} 条匹配记录（不受分页限制）
@@ -1206,7 +1206,7 @@ async function saveMapping() {
 async function removeMapping(row) {
   try {
     await ElMessageBox.confirm(
-      `确定删除 ${row.ip_address} 的使用者对应关系（${row.owner || row.org || '-'}）吗？删除后将同时清空 IP 台账中的使用人/单位信息（不会释放 IP）。`,
+      `确定删除 ${row.ip_address} 的使用者对应关系（${row.owner || row.org || '-'}）吗？删除后将同时清空 IP 台账中该 IP 的登记 MAC、主机名、使用人、单位、电话等信息（不会释放 IP）。`,
       '删除确认', { type: 'warning' },
     )
     await del(`/api/ipam/user-mappings/${row.id}`)
@@ -1295,7 +1295,7 @@ async function batchRemoveMappings() {
   }
   try {
     await ElMessageBox.confirm(
-      `确定删除选中的 ${mappingSelectedCount.value} 条对应关系吗？删除后将同时清空 IP 台账中对应 IP 的使用人/单位/电话信息（不会释放 IP）。`,
+      `确定删除选中的 ${mappingSelectedCount.value} 条对应关系吗？删除后将同时清空 IP 台账中对应 IP 的登记 MAC、主机名、使用人、单位、电话等信息（不会释放 IP）。`,
       '批量删除确认', { type: 'warning' },
     )
     const res = await post('/api/ipam/user-mappings/batch', {
