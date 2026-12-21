@@ -9,7 +9,6 @@
         <el-select v-model="filterNetwork" placeholder="全部网络" clearable style="width: 160px">
           <el-option v-for="n in tree" :key="n.network" :label="n.network" :value="n.network" />
         </el-select>
-        <el-checkbox v-model="showAllBatches">显示历史批次</el-checkbox>
         <el-button :icon="Refresh" @click="load">刷新</el-button>
         <el-button v-if="canManage" type="primary" :icon="MagicStick" :loading="parsing" @click="parseLatest()">解析全部最新快照</el-button>
       </div>
@@ -63,17 +62,54 @@
           </div>
         </template>
 
-        <div v-for="(batch, bi) in visibleBatches(net)" :key="batch.name" class="batch-card card">
+        <div class="batch-list-title muted">
+          快照批次列表（共 {{ net.batches.length }} 个），点击任意批次查看该批次的设备文件与解析状态
+        </div>
+        <el-table
+          :data="net.batches"
+          size="small"
+          row-key="name"
+          max-height="240"
+          highlight-current-row
+          :current-row-key="activeBatchName(net)"
+          class="batch-table"
+          @row-click="(row) => selectBatch(net, row)"
+        >
+          <el-table-column label="批次名称" min-width="280">
+            <template #default="{ row, $index }">
+              <span class="mono">{{ row.name }}</span>
+              <el-tag v-if="$index === 0" size="small" type="success" style="margin-left: 6px">最新</el-tag>
+              <el-tag v-if="activeBatchName(net) === row.name" size="small" type="primary" effect="plain" style="margin-left: 6px">当前查看</el-tag>
+            </template>
+          </el-table-column>
+          <el-table-column label="设备文件" width="90" align="center">
+            <template #default="{ row }">{{ row.devices.length }}</template>
+          </el-table-column>
+          <el-table-column label="已解析" width="100" align="center">
+            <template #default="{ row }">{{ parsedInBatch(row) }} / {{ row.devices.length }}</template>
+          </el-table-column>
+          <el-table-column label="操作" width="110">
+            <template #default="{ row, $index }">
+              <el-button v-if="canManage && $index === 0" link type="primary" size="small" :loading="parsing" @click.stop="parseLatest(net.network)">
+                解析本批
+              </el-button>
+              <span v-else class="muted">-</span>
+            </template>
+          </el-table-column>
+        </el-table>
+
+        <div v-if="activeBatch(net)" class="batch-card card" style="margin-top: 10px">
           <div class="batch-head">
-            <span class="batch-name mono">{{ batch.name }}</span>
-            <el-tag v-if="bi === 0" size="small" type="success">最新</el-tag>
-            <span class="muted">{{ batch.devices.length }} 个设备文件</span>
+            <span class="batch-name mono">{{ activeBatch(net).name }}</span>
+            <el-tag v-if="activeBatch(net).name === net.batches[0]?.name" size="small" type="success">最新</el-tag>
+            <el-tag v-else size="small" type="warning" effect="plain">历史批次</el-tag>
+            <span class="muted">{{ activeBatch(net).devices.length }} 个设备文件</span>
             <div class="flex1"></div>
-            <el-button v-if="canManage && bi === 0" link type="primary" size="small" :loading="parsing" @click="parseLatest(net.network)">
+            <el-button v-if="canManage && activeBatch(net).name === net.batches[0]?.name" link type="primary" size="small" :loading="parsing" @click="parseLatest(net.network)">
               解析本批
             </el-button>
           </div>
-          <el-table :data="batch.devices" size="small">
+          <el-table :data="activeBatch(net).devices" size="small">
             <el-table-column prop="ip" label="设备 IP" width="140" />
             <el-table-column prop="file" label="文件名" min-width="160" show-overflow-tooltip />
             <el-table-column label="大小" width="80">
@@ -95,9 +131,6 @@
             </el-table-column>
           </el-table>
         </div>
-        <div v-if="!showAllBatches && net.batches.length > 1" class="muted" style="padding: 0 4px 6px">
-          已隐藏 {{ net.batches.length - 1 }} 个历史批次，勾选顶部「显示历史批次」可查看全部
-        </div>
       </el-collapse-item>
       <el-empty v-if="!filteredTree.length" description="该网络暂无快照" :image-size="64" />
     </el-collapse>
@@ -118,7 +151,7 @@
 </template>
 
 <script setup>
-import { computed, onMounted, ref, watch } from 'vue'
+import { computed, onMounted, reactive, ref, watch } from 'vue'
 import { useRoute } from 'vue-router'
 import { ElMessage } from 'element-plus'
 import { Refresh, MagicStick, CopyDocument } from '@element-plus/icons-vue'
@@ -132,7 +165,7 @@ const tree = ref([])
 const loading = ref(false)
 const parsing = ref(false)
 const filterNetwork = ref('')
-const showAllBatches = ref(false)
+const selectedBatch = reactive({})
 const activeNames = ref([])
 const previewVisible = ref(false)
 const previewData = ref(null)
@@ -151,8 +184,20 @@ function latestDevices(net) {
 function parsedCount(net) {
   return latestDevices(net).filter((d) => d.parsed).length
 }
-function visibleBatches(net) {
-  return showAllBatches.value ? net.batches : net.batches.slice(0, 1)
+function activeBatchName(net) {
+  const picked = selectedBatch[net.network]
+  if (picked && (net.batches || []).some((b) => b.name === picked)) return picked
+  return net.batches?.[0]?.name || ''
+}
+function activeBatch(net) {
+  const name = activeBatchName(net)
+  return (net.batches || []).find((b) => b.name === name) || net.batches?.[0] || null
+}
+function selectBatch(net, batch) {
+  if (batch?.name) selectedBatch[net.network] = batch.name
+}
+function parsedInBatch(batch) {
+  return (batch?.devices || []).filter((d) => d.parsed).length
 }
 function fmtSize(n) {
   if (n < 1024) return `${n} B`
@@ -280,6 +325,17 @@ onMounted(load)
   font-size: 15px;
   font-weight: 600;
   color: #111827;
+}
+.batch-list-title {
+  font-size: 12px;
+  margin-bottom: 6px;
+}
+.batch-table {
+  margin-bottom: 4px;
+  cursor: pointer;
+}
+.batch-table :deep(.el-table__row) {
+  cursor: pointer;
 }
 .batch-card {
   margin-bottom: 12px;
