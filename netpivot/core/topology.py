@@ -130,8 +130,12 @@ def build_graph(network: str) -> dict[str, Any]:
     def ensure_node(hostname: str, ip: str, *, managed: bool, vendor: str = "", model: str = "",
                     role: str = "", vendor_hint: str = "", model_hint: str = "") -> str:
         norm = normalize_device_name(hostname) or ip
-        # 优先通过 IP 或归一化名称复用已有节点
-        nid = by_ip.get(ip) or by_name.get(norm)
+        # 优先按归一化名称复用节点；按 IP 复用需为已纳管节点，避免不同设备上报相同默认管理 IP 被合并成假节点
+        nid = by_name.get(norm)
+        if nid is None and ip:
+            cand = by_ip.get(ip)
+            if cand and (managed or (nodes.get(cand) or {}).get("managed")):
+                nid = cand
         if nid is None:
             nid = f"n{len(nodes) + 1}"
         node = nodes.get(nid)
@@ -171,7 +175,7 @@ def build_graph(network: str) -> dict[str, Any]:
                     node["vendor"] = vendor_hint
                 if model_hint and not node["model"]:
                     node["model"] = model_hint
-        if ip:
+        if ip and (managed or ip not in by_ip):
             by_ip[ip] = nid
         if norm:
             by_name[norm] = nid
@@ -183,11 +187,27 @@ def build_graph(network: str) -> dict[str, Any]:
                     vendor=a.get("vendor", ""), model=a.get("model", ""),
                     role=(configured.get(a["device_ip"], "") or ""))
 
+    assets_by_ip: dict[str, dict[str, Any]] = {}
+    assets_by_name: dict[str, dict[str, Any]] = {}
+    for a in assets:
+        aip = canonical_ip(a.get("device_ip") or "")
+        if aip:
+            assets_by_ip[aip] = a
+        an = normalize_device_name(a.get("hostname") or "")
+        if an:
+            assets_by_name.setdefault(an, a)
+    # 反向 LLDP 索引：归一化本端端口 -> 上报该端口的 LLDP 记录（用于用邻居侧的数据纠正本端错误/默认的邻居名或管理 IP）
+    lldp_by_local_iface: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    for row in lldp_rows:
+        key = normalize_interface(row.get("local_interface") or "")
+        if key:
+            lldp_by_local_iface[key].append(row)
+
     # 2) LLDP 有向记录
     directed: list[dict[str, Any]] = []
     for r in lldp_rows:
         src_ip = canonical_ip(r["device_ip"])
-        src_asset = next((a for a in assets if canonical_ip(a["device_ip"]) == src_ip), None)
+        src_asset = assets_by_ip.get(src_ip)
         src_name = (src_asset or {}).get("hostname") or src_ip
         src_nid = ensure_node(src_name, src_ip, managed=src_asset is not None,
                               vendor=(src_asset or {}).get("vendor", ""),
@@ -196,28 +216,60 @@ def build_graph(network: str) -> dict[str, Any]:
         remote_ip = canonical_ip(r.get("remote_ip") or "")
         if not remote_name and not remote_ip:
             continue
-        # 解析对端节点
+        rn = normalize_device_name(remote_name)
         dst_nid = None
-        if remote_name and normalize_device_name(remote_name) in by_name:
-            dst_nid = by_name[normalize_device_name(remote_name)]
-        elif remote_ip and remote_ip in by_ip:
+        # 1) 优先匹配已纳管的名称/IP
+        if rn and rn in by_name and (nodes.get(by_name[rn]) or {}).get("managed"):
+            dst_nid = by_name[rn]
+        if dst_nid is None and remote_ip and remote_ip in by_ip and (nodes.get(by_ip[remote_ip]) or {}).get("managed"):
             dst_nid = by_ip[remote_ip]
+        if dst_nid is None and rn and rn in assets_by_name:
+            match = assets_by_name[rn]
+            mip = canonical_ip(match.get("device_ip") or "")
+            dst_nid = ensure_node(match.get("hostname") or mip, mip, managed=True,
+                                  vendor=match.get("vendor", ""), model=match.get("model", ""),
+                                  role=configured.get(mip, ""))
+        if dst_nid is None and remote_ip and remote_ip in assets_by_ip:
+            match = assets_by_ip[remote_ip]
+            mip = canonical_ip(match.get("device_ip") or "")
+            dst_nid = ensure_node(match.get("hostname") or mip, mip, managed=True,
+                                  vendor=match.get("vendor", ""), model=match.get("model", ""),
+                                  role=configured.get(mip, ""))
+        # 2) 反向 LLDP 校验：部分设备（如 TP-Link）上报的邻居 sysname/管理 IP 与实际不一致，
+        #    此时根据邻居设备自己上报的「本端端口 -> 当前设备」记录确认对端真实身份，避免生成假节点和假环路
         if dst_nid is None:
-            # 尝试通过对端 IP 或主机名匹配资产
-            match = None
-            if remote_ip:
-                match = next((a for a in assets if a["device_ip"] == remote_ip), None)
-            if match is None and remote_name:
-                rn = normalize_device_name(remote_name)
-                match = next((a for a in assets if normalize_device_name(a.get("hostname", "")) == rn), None)
-            if match is not None:
-                dst_nid = ensure_node(match.get("hostname") or match["device_ip"], match["device_ip"], managed=True,
-                                      vendor=match.get("vendor", ""), model=match.get("model", ""),
-                                      role=configured.get(match["device_ip"], ""))
-            else:
-                dst_nid = ensure_node(remote_name, remote_ip, managed=False,
-                                      vendor_hint=r.get("remote_vendor_hint", ""),
-                                      model_hint=r.get("remote_model_hint", ""))
+            rev_remote_port = normalize_interface(r.get("remote_interface") or "")
+            rev_local_port = normalize_interface(r.get("local_interface") or "")
+            src_norm = normalize_device_name((src_asset or {}).get("hostname") or src_ip)
+            if rev_remote_port:
+                for other in lldp_by_local_iface.get(rev_remote_port, ()):
+                    other_ip = canonical_ip(other.get("device_ip") or "")
+                    if not other_ip or other_ip == src_ip:
+                        continue
+                    other_asset = assets_by_ip.get(other_ip)
+                    if other_asset is None:
+                        continue
+                    other_remote_port = normalize_interface(other.get("remote_interface") or "")
+                    if rev_local_port and other_remote_port and other_remote_port != rev_local_port:
+                        continue
+                    other_remote_name = normalize_device_name(other.get("remote_device_name") or "")
+                    other_remote_ip = canonical_ip(other.get("remote_ip") or "")
+                    # 对端设备必须明确声称自己连接的是当前设备（按名称或 IP），端口号一致仅作辅助校验
+                    claims_src = (
+                        (other_remote_name and other_remote_name == src_norm)
+                        or (other_remote_ip and other_remote_ip == src_ip)
+                    )
+                    if not claims_src:
+                        continue
+                    dst_nid = ensure_node(other_asset.get("hostname") or other_ip, other_ip, managed=True,
+                                          vendor=other_asset.get("vendor", ""), model=other_asset.get("model", ""),
+                                          role=configured.get(other_ip, ""))
+                    break
+        # 3) 仍无法确认时按上报信息生成/复用未纳管节点
+        if dst_nid is None:
+            dst_nid = ensure_node(remote_name, remote_ip, managed=False,
+                                  vendor_hint=r.get("remote_vendor_hint", ""),
+                                  model_hint=r.get("remote_model_hint", ""))
         if src_nid == dst_nid:
             continue  # 堆叠/自环不计入拓扑边
         dst_ip = (nodes.get(dst_nid) or {}).get("ip") or ""

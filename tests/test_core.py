@@ -376,6 +376,39 @@ class TopologyAndAnalysisTests(unittest.TestCase):
         self.assertIn("GigabitEthernet0/0/1", ports)
         self.assertIn("Ethernet0/0/48", ports)
 
+    def test_lldp_reverse_resolves_misreported_neighbor(self):
+        # TP-Link 等设备上报的邻居 sysname/管理 IP 与实际不一致（如默认 192.168.1.253），
+        # 应通过邻居侧的反向 LLDP 记录还原真实对端，避免生成假节点和假环路
+        net = "T_REV"
+        try:
+            with db.session() as conn:
+                for table in ("device_assets", "lldp_neighbors"):
+                    conn.execute(f"DELETE FROM {table} WHERE network_name = ?", (net,))
+                conn.execute("""INSERT INTO device_assets(network_name, device_ip, hostname, vendor, model)
+                                VALUES (?,'10.18.0.1','AGG-A','Huawei','S5335')""", (net,))
+                conn.execute("""INSERT INTO device_assets(network_name, device_ip, hostname, vendor, model)
+                                VALUES (?,'10.18.0.2','ACC-B','tplink','TL-SG3428')""", (net,))
+                # 汇聚设备侧正常上报
+                conn.execute("""INSERT INTO lldp_neighbors(network_name, device_ip, local_interface,
+                                remote_device_name, remote_interface, remote_ip) VALUES (?,?,?,?,?,?)""",
+                             (net, "10.18.0.1", "XGigabitEthernet0/0/1", "ACC-B", "GE1/0/28", "10.18.0.2"))
+                # TP-Link 侧上报错误的邻居名与默认管理 IP
+                conn.execute("""INSERT INTO lldp_neighbors(network_name, device_ip, local_interface,
+                                remote_device_name, remote_interface, remote_ip) VALUES (?,?,?,?,?,?)""",
+                             (net, "10.18.0.2", "Gi1/0/28", "WRONG-NAME", "XGigabitEthernet0/0/1", "192.168.1.253"))
+            g = topology.build_graph(net)
+            self.assertEqual({n["ip"] for n in g["nodes"]}, {"10.18.0.1", "10.18.0.2"})
+            self.assertEqual(len(g["edges"]), 1)
+            e = g["edges"][0]
+            self.assertTrue(e["mutual"])
+            self.assertEqual({e["sourcePort"], e["targetPort"]},
+                             {"XGigabitEthernet0/0/1", "GE1/0/28"})
+            self.assertEqual(analysis.audit(net)["summary"]["cycles"], 0)
+        finally:
+            with db.session() as conn:
+                for table in ("device_assets", "lldp_neighbors"):
+                    conn.execute(f"DELETE FROM {table} WHERE network_name = ?", (net,))
+
     def test_build_graph_dedups_abbreviated_duplicate_links(self):
         net = "T_DUP"
         try:
