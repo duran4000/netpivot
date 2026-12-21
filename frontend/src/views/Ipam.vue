@@ -239,6 +239,7 @@
           <el-button v-if="isAdmin" size="small" type="danger" plain :disabled="!mappingSelected.length" @click="batchRemoveMappings">
             批量删除
           </el-button>
+          <el-button v-if="isAdmin" plain @click="syncMappingsFromLedger">从 IP 台账同步</el-button>
           <el-button plain @click="exportMappingsCsv">导出 CSV</el-button>
           <el-button v-if="isAdmin" :icon="Upload" @click="openMappingImport">导入对应关系</el-button>
           <el-button v-if="isAdmin" type="primary" :icon="Plus" @click="openMappingDialog()">新增对应</el-button>
@@ -1180,6 +1181,18 @@ async function removeMapping(row) {
     await reloadAll()
   } catch (e) {
     if (e !== 'cancel' && e !== 'close') ElMessage.error(e.message || String(e))
+  }
+}
+async function syncMappingsFromLedger() {
+  try {
+    const res = await post('/api/ipam/user-mappings/sync-from-ledger', {
+      network: mappingFilter.network || undefined,
+    })
+    ElMessage.success(`同步完成：新增 ${res.inserted ?? 0} 条，补全 ${res.updated ?? 0} 条`)
+    mappingPage.value = 1
+    await reloadAll()
+  } catch (e) {
+    ElMessage.error(e.message)
   }
 }
 function openBatchMappingOrg() {

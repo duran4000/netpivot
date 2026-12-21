@@ -11,7 +11,7 @@ from typing import Any
 from .. import db
 from ..core.normalizer import format_mac, is_valid_ipv4, normalize_mac
 
-SOURCE_LABELS = {"manual": "手工登记", "import": "批量导入"}
+SOURCE_LABELS = {"manual": "手工登记", "import": "批量导入", "ledger": "台账同步"}
 
 # CSV/TSV 表头别名（统一转小写、去空格后匹配；兼容 Excel 导出的表头）
 _HEADER_ALIASES: dict[str, tuple[str, ...]] = {
@@ -69,6 +69,50 @@ def _sync_ledger(conn, network: str, ip: str, fields: dict[str, str], now: str) 
         )
     except Exception:  # noqa: BLE001
         pass
+
+
+def sync_from_ledger(network: str = "", operator: str = "system") -> dict[str, Any]:
+    """把 IP 台账中已登记的使用人信息补齐到对应关系表。
+
+    仅插入缺失记录、为空字段补值，不覆盖对应关系表中已人工维护的内容（幂等）。
+    """
+    sql = ("SELECT network_name, ip_address, mac_address, owner, org, phone, note, status FROM ip_addresses "
+           "WHERE status <> 'free' AND (COALESCE(owner, '') <> '' OR COALESCE(org, '') <> '' OR COALESCE(phone, '') <> '')")
+    params: list[Any] = []
+    if network:
+        sql += " AND network_name = ?"
+        params.append(network)
+    rows = db.query(sql, params)
+    now = _now()
+    inserted = updated = 0
+    with db.session() as conn:
+        for r in rows:
+            net_k = r.get("network_name") or ""
+            ip = r.get("ip_address") or ""
+            if not ip:
+                continue
+            existing = conn.execute(
+                "SELECT * FROM ip_user_mappings WHERE network_name = ? AND ip_address = ?", (net_k, ip),
+            ).fetchone()
+            if not existing:
+                conn.execute(
+                    """INSERT INTO ip_user_mappings(network_name, ip_address, mac_address, owner, org, phone,
+                       note, source, updated_by, created_at, updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?)""",
+                    (net_k, ip, r.get("mac_address") or "", r.get("owner") or "", r.get("org") or "",
+                     r.get("phone") or "", r.get("note") or "", "ledger", operator or "", now, now),
+                )
+                inserted += 1
+            else:
+                fills = {f: (r.get(f) or "") for f in ("mac_address", "owner", "org", "phone", "note")
+                         if not (existing[f] or "") and (r.get(f) or "")}
+                if fills:
+                    sets = ", ".join(f"{k}=?" for k in fills) + ", updated_at=?"
+                    conn.execute(
+                        f"UPDATE ip_user_mappings SET {sets} WHERE id=?",
+                        list(fills.values()) + [now, existing["id"]],
+                    )
+                    updated += 1
+    return {"scanned": len(rows), "inserted": inserted, "updated": updated}
 
 
 def _match_keyword(row: dict[str, Any], keyword: str) -> bool:

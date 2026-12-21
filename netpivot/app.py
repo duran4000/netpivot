@@ -17,6 +17,7 @@ from .services import auth as auth_service
 from .services import crypto as crypto_service
 from .services import guard
 from .services import ipam as ipam_service
+from .services import ip_user as ip_user_service
 from .services import observability
 from .services.scheduler import scheduler
 
@@ -39,6 +40,14 @@ async def lifespan(app: FastAPI):
         ipam_service.reconcile()
     except Exception as exc:  # noqa: BLE001
         logger.warning("IPAM 启动对账失败: %s", exc)
+    try:
+        # 历史台账中的使用人信息补齐到「IP-使用者对应」表（幂等，不覆盖已人工维护的内容）
+        res = ip_user_service.sync_from_ledger()
+        if res.get("inserted") or res.get("updated"):
+            logger.info("已从 IP 台账同步使用者对应关系：新增 %s，补全 %s",
+                        res.get("inserted"), res.get("updated"))
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("IP 台账使用者信息同步失败: %s", exc)
     scheduler.start()
     try:
         sys_cfg = observability.syslog_settings()

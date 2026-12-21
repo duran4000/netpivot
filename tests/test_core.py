@@ -3464,6 +3464,78 @@ class UserMappingAndAliasTests(unittest.TestCase):
                         conn.execute("DELETE FROM network_devices WHERE network_id = ?", (net_id,))
                         conn.execute("DELETE FROM networks WHERE id = ?", (net_id,))
 
+    def test_sync_from_ledger_backfill_is_idempotent(self):
+        """历史 IP 台账中的使用人信息可补齐到对应关系表，且不覆盖人工维护的内容。"""
+        import uuid
+        from fastapi.testclient import TestClient
+        from netpivot import db
+        from netpivot.app import app
+
+        s = uuid.uuid4().hex[:6]
+        net = f"UTSYNC_{s}"
+        o = uuid.uuid4().int % 200 + 10
+        ip1, ip2 = f"10.92.{o}.10", f"10.92.{o}.11"
+        net_id = None
+        with TestClient(app) as c:
+            ah = OpsFeatureTests._admin(c)
+            try:
+                net_id = c.post("/api/networks", json={"name": net}, headers=ah).json()["id"]
+                # 模拟历史数据：台账中已有使用人信息，但对应关系表没有记录
+                with db.session() as conn:
+                    conn.execute("DELETE FROM ip_user_mappings WHERE network_name = ?", (net,))
+                    conn.execute("DELETE FROM ip_addresses WHERE network_name = ?", (net,))
+                    conn.execute(
+                        """INSERT INTO ip_addresses(network_name, ip_address, status, mac_address, hostname, owner,
+                           org, phone, source, assigned_at, created_at, updated_at)
+                           VALUES (?,?, 'allocated', '00e0-fc92-0010', 'PC-A', '王五', '信息部', '13800000001',
+                           'import', '2026-01-01 00:00:00', '2026-01-01 00:00:00', '2026-01-01 00:00:00')""",
+                        (net, ip1),
+                    )
+                    conn.execute(
+                        """INSERT INTO ip_addresses(network_name, ip_address, status, mac_address, hostname, owner,
+                           org, phone, source, assigned_at, created_at, updated_at)
+                           VALUES (?,?, 'allocated', '00e0-fc92-0011', 'PC-B', '赵六', '财务部', '13800000002',
+                           'import', '2026-01-01 00:00:00', '2026-01-01 00:00:00', '2026-01-01 00:00:00')""",
+                        (net, ip2),
+                    )
+                self.assertEqual(
+                    c.get("/api/ipam/user-mappings", params={"network": net}, headers=ah).json()["total"], 0)
+
+                r = c.post("/api/ipam/user-mappings/sync-from-ledger", json={"network": net}, headers=ah)
+                self.assertEqual(r.status_code, 200, r.text)
+                self.assertEqual(r.json()["inserted"], 2)
+                items = c.get("/api/ipam/user-mappings", params={"network": net}, headers=ah).json()["items"]
+                by_ip = {x["ip_address"]: x for x in items}
+                self.assertEqual(by_ip[ip1]["owner"], "王五")
+                self.assertEqual(by_ip[ip1]["org"], "信息部")
+                self.assertEqual(by_ip[ip1]["source"], "ledger")
+                self.assertEqual(by_ip[ip2]["owner"], "赵六")
+
+                # 重复同步幂等，不重复新增
+                r = c.post("/api/ipam/user-mappings/sync-from-ledger", json={"network": net}, headers=ah)
+                self.assertEqual(r.json()["inserted"], 0)
+                self.assertEqual(r.json()["updated"], 0)
+
+                # 人工维护的单位不会被台账旧值覆盖
+                mid = by_ip[ip1]["id"]
+                r = c.put(f"/api/ipam/user-mappings/{mid}", json={
+                    "network_name": net, "ip_address": ip1, "owner": "王五", "org": "集团信息中心",
+                    "phone": "13800000001", "note": "",
+                }, headers=ah)
+                self.assertEqual(r.status_code, 200, r.text)
+                r = c.post("/api/ipam/user-mappings/sync-from-ledger", json={"network": net}, headers=ah)
+                self.assertEqual(r.json()["inserted"], 0)
+                after = c.get("/api/ipam/user-mappings", params={"network": net, "q": ip1}, headers=ah).json()["items"][0]
+                self.assertEqual(after["org"], "集团信息中心")
+            finally:
+                with db.session() as conn:
+                    conn.execute("DELETE FROM ip_user_mappings WHERE network_name = ?", (net,))
+                    conn.execute("DELETE FROM ip_history WHERE network_name = ?", (net,))
+                    conn.execute("DELETE FROM ip_addresses WHERE network_name = ?", (net,))
+                    if net_id:
+                        conn.execute("DELETE FROM network_devices WHERE network_id = ?", (net_id,))
+                        conn.execute("DELETE FROM networks WHERE id = ?", (net_id,))
+
     def test_ip_user_mapping_import_terminal_locate_and_device_alias(self):
         import uuid
         from fastapi.testclient import TestClient

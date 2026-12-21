@@ -241,6 +241,16 @@ def delete_user_mapping(mapping_id: int, user: dict[str, Any] = Depends(get_curr
     return {"ok": True}
 
 
+@router.post("/user-mappings/sync-from-ledger")
+def sync_user_mappings_from_ledger(payload: dict[str, Any] = Body(default={}),
+                                   user: dict[str, Any] = Depends(get_current_user)):
+    network = str(payload.get("network") or "").strip()
+    res = ip_user.sync_from_ledger(network, operator=_operator(user))
+    audit.log("从 IP 台账同步使用者对应关系", network or "全部网络",
+              f"新增 {res.get('inserted', 0)}，补全 {res.get('updated', 0)}", user)
+    return res
+
+
 @router.post("/user-mappings/batch")
 def batch_user_mappings(payload: dict[str, Any] = Body(...), user: dict[str, Any] = Depends(get_current_user)):
     action = str(payload.get("action") or "").strip().lower()
