@@ -3303,6 +3303,78 @@ class CollectionLoggingTests(unittest.TestCase):
 class UserMappingAndAliasTests(unittest.TestCase):
     """IP-使用者对应关系导入/终端定位 与 设备别名（友好中文名称）。"""
 
+    def test_smart_header_and_tsv_import(self):
+        """Excel 制表符表格 + 中英文表头（含是否开机/设备名称/所属部门等列）智能识别导入。"""
+        import uuid
+        from fastapi.testclient import TestClient
+        from netpivot import db
+        from netpivot.app import app
+
+        s = uuid.uuid4().hex[:6]
+        net = f"UTTSV_{s}"
+        o = uuid.uuid4().int % 200 + 10
+        net_id = None
+        with TestClient(app) as c:
+            ah = OpsFeatureTests._admin(c)
+            try:
+                net_id = c.post("/api/networks", json={"name": net}, headers=ah).json()["id"]
+                header = "是否开机\tIP地址\tMAC地址\t设备名称\t使用人\t所属部门\t联系电话"
+                csv_text = header + "\n" + (
+                    f"已关机\t10.91.{o}.10\tFA:16:3E:98:97:5C\tDESKTOP-1\t王五\t中国移动/信息部\t13797119880\n"
+                    f"开机\t10.91.{o}.11\tFA:16:3E:98:97:5D\tDESKTOP-2\t赵六\t中国移动/网络部\t15969771988\n"
+                )
+                r = c.post("/api/ipam/user-mappings/import", json={"csv": csv_text, "network": net}, headers=ah)
+                self.assertEqual(r.status_code, 200, r.text)
+                res = r.json()
+                self.assertEqual(res["total"], 2)
+                self.assertEqual(res["created"], 2)
+                self.assertEqual(res["failed"], 0, res)
+                items = c.get("/api/ipam/user-mappings", params={"network": net}, headers=ah).json()["items"]
+                by_ip = {x["ip_address"]: x for x in items}
+                self.assertEqual(by_ip[f"10.91.{o}.10"]["owner"], "王五")
+                self.assertEqual(by_ip[f"10.91.{o}.10"]["org"], "中国移动/信息部")
+                self.assertEqual(by_ip[f"10.91.{o}.10"]["phone"], "13797119880")
+                self.assertEqual(by_ip[f"10.91.{o}.10"]["mac_address"], "fa163e98975c")
+
+                # IP 台账导入同样智能识别表头与制表符分隔
+                r = c.post("/api/ipam/subnets", json={
+                    "network_name": net, "cidr": f"10.91.{o}.0/29", "gateway": f"10.91.{o}.1",
+                }, headers=ah)
+                self.assertEqual(r.status_code, 200, r.text)
+                sid = r.json()["id"]
+                csv2 = header + "\n" + (
+                    f"开机\t10.91.{o}.2\tFA:16:3E:98:97:5E\tPC-1\t张三\t信息部\t13800000001\n"
+                    f"开机\t10.91.{o}.3\tFA:16:3E:98:97:5F\tPC-2\t李四\t财务部\t13800000002\n"
+                )
+                r = c.post("/api/ipam/ips/import", json={"subnet_id": sid, "csv": csv2}, headers=ah)
+                self.assertEqual(r.status_code, 200, r.text)
+                res = r.json()
+                self.assertEqual(res["imported"], 2, res)
+                self.assertEqual(res["failed"], 0, res)
+                ips = c.get("/api/ipam/ips", params={"subnet_id": sid}, headers=ah).json()["items"]
+                by_ip2 = {x["ip_address"]: x for x in ips}
+                self.assertEqual(by_ip2[f"10.91.{o}.2"]["owner"], "张三")
+                self.assertEqual(by_ip2[f"10.91.{o}.2"]["org"], "信息部")
+                self.assertEqual(by_ip2[f"10.91.{o}.2"]["phone"], "13800000001")
+                self.assertEqual(by_ip2[f"10.91.{o}.2"]["hostname"], "PC-1")
+
+                # 表头缺少 IP 列时给出明确提示
+                bad = "姓名,联系电话\n张三,13800000000\n"
+                r = c.post("/api/ipam/user-mappings/import", json={"csv": bad}, headers=ah)
+                self.assertEqual(r.status_code, 400)
+                self.assertIn("IP", r.json()["detail"])
+                r = c.post("/api/ipam/ips/import", json={"subnet_id": sid, "csv": bad}, headers=ah)
+                self.assertEqual(r.status_code, 400)
+            finally:
+                with db.session() as conn:
+                    conn.execute("DELETE FROM ip_user_mappings WHERE network_name = ?", (net,))
+                    conn.execute("DELETE FROM ip_history WHERE network_name = ?", (net,))
+                    conn.execute("DELETE FROM ip_addresses WHERE network_name = ?", (net,))
+                    conn.execute("DELETE FROM ip_subnets WHERE network_name = ?", (net,))
+                    if net_id:
+                        conn.execute("DELETE FROM network_devices WHERE network_id = ?", (net_id,))
+                        conn.execute("DELETE FROM networks WHERE id = ?", (net_id,))
+
     def test_ip_user_mapping_import_terminal_locate_and_device_alias(self):
         import uuid
         from fastapi.testclient import TestClient

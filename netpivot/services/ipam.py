@@ -1085,38 +1085,42 @@ def ip_grid(network: str = "", subnet_id: int | None = None) -> dict[str, Any]:
 
 # ================= 导入导出 =================
 def import_csv(subnet_id: int, csv_text: str, operator: str = "") -> dict[str, Any]:
+    from .ip_user import parse_table
+
     subnet = db.query_one("SELECT * FROM ip_subnets WHERE id = ?", (subnet_id,))
     if not subnet:
         raise ValueError("网段不存在")
-    text = (csv_text or "").lstrip("\ufeff").strip()
-    if not text:
-        raise ValueError("CSV 内容为空")
-    reader = csv.reader(io.StringIO(text))
-    rows = [r for r in reader if any((c or "").strip() for c in r)]
-    if not rows:
-        raise ValueError("CSV 内容为空")
-    start = 0
-    header = [c.strip().lower() for c in rows[0]]
-    if header and header[0] in ("ip", "ip_address", "ip地址", "ip 地址"):
-        start = 1
+    data_rows, header_map, has_header = parse_table(csv_text)
+    if header_map is None:
+        # 无表头固定列顺序：ip,mac,hostname,owner,org,purpose,note
+        col_map = {"ip": 0, "mac": 1, "hostname": 2, "owner": 3, "org": 4, "purpose": 5, "note": 6}
+    else:
+        col_map = header_map
+    if "ip" not in col_map:
+        raise ValueError("表头缺少 IP 列（支持：IP地址、IP）")
     imported = 0
     errors: list[str] = []
-    for idx, r in enumerate(rows[start:], start=start + 1):
-        def col(n: int) -> str:
-            return (r[n] if n < len(r) else "").strip()
-        ip, mac, hostname, owner, org, purpose = col(0), col(1), col(2), col(3), col(4), col(5)
-        note = col(6)
+    for idx, r in enumerate(data_rows, start=2 if has_header else 1):
+        def cell(key: str) -> str:
+            n = col_map.get(key)
+            if n is None or n >= len(r):
+                return ""
+            return (r[n] or "").strip()
+
+        ip = cell("ip")
         if not ip:
             errors.append(f"第 {idx} 行：缺少 IP")
             continue
         try:
-            allocate_ip(subnet["network_name"], ip, mac_address=mac, hostname=hostname, owner=owner, org=org,
-                        purpose=purpose or "批量导入", note=note, source="import", operator=operator,
+            allocate_ip(subnet["network_name"], ip, mac_address=cell("mac"), hostname=cell("hostname"),
+                        owner=cell("owner"), org=cell("org"), phone=cell("phone"),
+                        purpose=cell("purpose") or "批量导入", note=cell("note"),
+                        source="import", operator=operator,
                         history_detail=f"批量导入分配（网段 {subnet['cidr']}）")
             imported += 1
         except ValueError as exc:
             errors.append(f"第 {idx} 行 {ip}：{exc}")
-    return {"total": len(rows) - start, "imported": imported, "failed": len(errors), "errors": errors[:100]}
+    return {"total": len(data_rows), "imported": imported, "failed": len(errors), "errors": errors[:100]}
 
 
 def export_csv(network: str = "", subnet_id: int | None = None, status: str = "", q: str = "") -> str:

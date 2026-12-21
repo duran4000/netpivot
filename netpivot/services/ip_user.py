@@ -5,6 +5,7 @@ import csv
 import datetime
 import io
 import ipaddress
+import re
 from typing import Any
 
 from .. import db
@@ -12,14 +13,19 @@ from ..core.normalizer import format_mac, is_valid_ipv4, normalize_mac
 
 SOURCE_LABELS = {"manual": "手工登记", "import": "批量导入"}
 
-# CSV 表头别名（统一转小写、去空格后匹配）
+# CSV/TSV 表头别名（统一转小写、去空格后匹配；兼容 Excel 导出的表头）
 _HEADER_ALIASES: dict[str, tuple[str, ...]] = {
-    "ip": ("ip", "ip_address", "ipaddress", "ip地址", "ip 地址", "地址", "ipv4", "ipv4地址"),
-    "mac": ("mac", "mac_address", "macaddress", "mac地址", "mac 地址", "物理地址"),
-    "owner": ("owner", "name", "user", "username", "使用人", "使用人姓名", "姓名", "用户名", "用户", "人员", "使用者"),
-    "org": ("org", "unit", "company", "department", "dept", "单位", "使用人单位", "所属单位", "部门", "所属部门", "组织"),
-    "phone": ("phone", "mobile", "tel", "telephone", "电话", "手机", "联系电话", "手机号"),
+    "ip": ("ip", "ip_address", "ipaddress", "ip地址", "地址", "ipv4", "ipv4地址"),
+    "mac": ("mac", "mac_address", "macaddress", "mac地址", "物理地址", "网卡地址", "mac物理地址"),
+    "hostname": ("hostname", "host", "host name", "设备名称", "设备名", "主机名", "计算机名", "计算机名称",
+                 "终端名称", "终端名", "名称"),
+    "owner": ("owner", "name", "user", "username", "使用人", "使用人姓名", "姓名", "用户名", "用户", "人员",
+              "使用者", "责任人", "领用人"),
+    "org": ("org", "unit", "company", "department", "dept", "单位", "使用人单位", "所属单位", "部门",
+            "所属部门", "组织", "公司", "处室"),
+    "phone": ("phone", "mobile", "tel", "telephone", "电话", "手机", "联系电话", "手机号", "电话号码"),
     "network": ("network", "net", "网络", "所属网络", "网络名称"),
+    "purpose": ("purpose", "用途", "使用用途"),
     "note": ("note", "remark", "comment", "description", "备注", "说明", "描述"),
 }
 
@@ -139,56 +145,109 @@ def delete_mapping(mapping_id: int) -> None:
 
 
 def _header_key(cell: str) -> str:
-    text = (cell or "").strip().lower().replace("　", "")
+    text = re.sub(r"\s+", "", (cell or "").replace("\ufeff", "")).lower()
+    if not text:
+        return ""
     for key, aliases in _HEADER_ALIASES.items():
         if text in aliases:
             return key
+    # 兼容带后缀说明的表头，如「IP地址（必填）」「使用人姓名*」
+    if text.startswith("ip") and ("地址" in text or "address" in text):
+        return "ip"
+    if text.startswith("mac"):
+        return "mac"
+    if "ip地址" in text:
+        return "ip"
+    if "mac地址" in text or "物理地址" in text:
+        return "mac"
+    if "使用人" in text or "使用者" in text or "领用人" in text:
+        return "owner"
+    if "部门" in text or "单位" in text or "处室" in text:
+        return "org"
+    if "电话" in text or "手机" in text:
+        return "phone"
+    if "设备名称" in text or "主机名" in text or "计算机名" in text:
+        return "hostname"
+    if "备注" in text or "说明" in text:
+        return "note"
+    if "用途" in text:
+        return "purpose"
     return ""
+
+
+def detect_delimiter(text: str) -> str:
+    """根据首个非空行自动识别分隔符：制表符（Excel 复制/TSV）、逗号、分号、中文逗号。"""
+    for line in (text or "").splitlines():
+        if not line.strip():
+            continue
+        if "\t" in line:
+            return "\t"
+        if "," in line:
+            return ","
+        if ";" in line:
+            return ";"
+        if "，" in line:
+            return "，"
+        break
+    return ","
+
+
+def parse_table(text: str) -> tuple[list[list[str]], dict[str, int] | None, bool]:
+    """解析导入文本，返回 (数据行, 表头列映射或 None, 是否含表头)。
+
+    支持逗号 / 制表符分隔与中英文表头别名，未知列自动忽略；无表头时要求首列为 IP。
+    """
+    cleaned = (text or "").lstrip("\ufeff").strip()
+    if not cleaned:
+        raise ValueError("表格内容为空")
+    if "\ufffd" in cleaned:
+        raise ValueError("内容包含乱码（编码不匹配，常见于 Excel 导出的 GBK/ANSI 文件）。请使用文件选择重新导入（自动识别 UTF-8 / GBK），或另存为 UTF-8 编码后重试")
+    delimiter = detect_delimiter(cleaned)
+    reader = csv.reader(io.StringIO(cleaned), delimiter=delimiter)
+    rows = [r for r in reader if any((c or "").strip() for c in r)]
+    if not rows:
+        raise ValueError("表格内容为空")
+    first = rows[0]
+    recognized: dict[str, int] = {}
+    for idx, cell in enumerate(first):
+        key = _header_key(cell)
+        if key and key not in recognized:
+            recognized[key] = idx
+    if recognized:
+        if "ip" not in recognized:
+            raise ValueError("未在表头中找到 IP 列，请确保表头包含「IP地址」或「IP」列（列之间支持逗号或制表符分隔）")
+        return rows[1:], recognized, True
+    first_cell = (first[0] if first else "").strip()
+    if is_valid_ipv4(first_cell):
+        return rows, None, False
+    sample = "、".join((c or "").strip() for c in first[:6] if (c or "").strip()) or "空"
+    raise ValueError(f"无法识别表头（首行：{sample}）。请确保表头包含「IP地址」列，列之间使用逗号或制表符（Tab）分隔")
 
 
 def import_csv(csv_text: str, default_network: str = "", operator: str = "") -> dict[str, Any]:
     """导入 IP-使用者对应关系表。
 
-    支持带表头（列名兼容中英文，如 IP/MAC/使用人/单位）或固定列顺序
-    （ip,mac,owner,org,phone,network,note）。同一（网络, IP）已存在时更新非空字段。
+    支持带表头（列名兼容中英文，如 IP/MAC/使用人/所属部门/联系电话）或固定列顺序
+    （ip,mac,owner,org,phone,network,note）；自动识别逗号 / 制表符分隔。
+    同一（网络, IP）已存在时更新非空字段。
     """
-    text = (csv_text or "").lstrip("\ufeff").strip()
-    if not text:
-        raise ValueError("CSV 内容为空")
-    if "\ufffd" in text:
-        raise ValueError("CSV 内容包含乱码（编码不匹配，常见于 Excel 导出的 GBK/ANSI 文件）。请使用文件选择重新导入（自动识别 UTF-8 / GBK），或另存为 UTF-8 编码后重试")
-    reader = csv.reader(io.StringIO(text))
-    rows = [r for r in reader if any((c or "").strip() for c in r)]
-    if not rows:
-        raise ValueError("CSV 内容为空")
-
-    col_map: dict[str, int] = {}
-    first = rows[0]
-    header_hits = {idx: _header_key(cell) for idx, cell in enumerate(first)}
-    if any(header_hits.values()):
-        for idx, key in header_hits.items():
-            if key and key not in col_map:
-                col_map[key] = idx
-        data_rows = list(enumerate(rows[1:], start=2))
+    data_rows, header_map, has_header = parse_table(csv_text)
+    if header_map is None:
+        defaults = ["ip", "mac", "owner", "org", "phone", "network", "note"]
+        col_map = {key: i for i, key in enumerate(defaults)}
     else:
-        first_cell = (first[0] if first else "").strip()
-        if is_valid_ipv4(first_cell):
-            # 无表头且首行就是数据，按固定列顺序解析
-            defaults = ["ip", "mac", "owner", "org", "phone", "network", "note"]
-            col_map = {key: i for i, key in enumerate(defaults)}
-            data_rows = list(enumerate(rows, start=1))
-        else:
-            raise ValueError("CSV 缺少可识别的表头，请至少包含 IP 列（支持：IP、MAC、使用人、单位）")
+        col_map = header_map
     if "ip" not in col_map:
-        raise ValueError("CSV 表头缺少 IP 列（支持：IP、MAC、使用人、单位）")
+        raise ValueError("表头缺少 IP 列（支持：IP地址、IP）")
+    rows_with_no = list(enumerate(data_rows, start=2 if has_header else 1))
 
-    stats: dict[str, Any] = {"total": len(data_rows), "created": 0, "updated": 0, "failed": 0, "errors": []}
-    if len(data_rows) > 20000:
+    stats: dict[str, Any] = {"total": len(rows_with_no), "created": 0, "updated": 0, "failed": 0, "errors": []}
+    if len(rows_with_no) > 20000:
         raise ValueError("单次导入不超过 20000 行")
     default_net = _clean(default_network)[:100]
     now = _now()
     with db.session() as conn:
-        for line_no, row in data_rows:
+        for line_no, row in rows_with_no:
             def cell(key: str) -> str:
                 idx = col_map.get(key)
                 if idx is None or idx >= len(row):

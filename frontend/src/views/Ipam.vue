@@ -403,12 +403,18 @@
           </el-select>
         </el-form-item>
         <el-form-item label="选择文件">
-          <input type="file" accept=".csv,text/csv" @change="onImportFile" />
+          <input type="file" accept=".csv,.tsv,.txt,text/csv,text/tab-separated-values" @change="onImportFile" />
         </el-form-item>
         <el-form-item label="CSV 内容">
           <el-input v-model="importDialog.csv" type="textarea" :rows="9" class="mono"
-                    placeholder="ip,mac,hostname,owner,org,purpose,note&#10;10.0.0.10,00-e0-fc-00-00-10,host-a,张三,信息部,办公终端" />
-          <div class="hint">首行表头可选；列顺序固定：ip,mac,hostname,owner,org,purpose,note。已分配/保留/已被快照观测占用的 IP 会跳过并在结果中提示。</div>
+                    placeholder="IP地址,MAC地址,设备名称,使用人,所属部门,联系电话&#10;10.0.0.10,00-e0-fc-00-00-10,host-a,张三,信息部,13800000000" />
+          <div class="hint">
+            自动识别表头（支持中英文列名与任意列顺序，如 IP地址 / MAC地址 / 设备名称 / 使用人 / 所属部门 / 联系电话，多余列自动忽略）与分隔符（逗号或 Excel 制表符），无需表头时按固定顺序 ip,mac,hostname,owner,org,purpose,note。已分配/保留/已被快照观测占用的 IP 会跳过并在结果中提示。
+          </div>
+          <div class="hint">
+            仅需导入 IP-使用者对应关系（无需选择网段、不影响 IP 分配状态）？
+            <el-button link type="primary" size="small" @click="switchToMappingImport">前往「IP-使用者对应」导入</el-button>
+          </div>
         </el-form-item>
       </el-form>
       <el-alert v-if="importDialog.result" :type="importDialog.result.failed ? 'warning' : 'success'" :closable="false" show-icon
@@ -423,7 +429,7 @@
     <!-- 导入 IP-使用者对应关系 -->
     <el-dialog v-model="mappingImportDialog.visible" title="导入 IP-使用者对应关系（CSV）" width="680px">
       <div class="muted" style="margin-bottom: 8px">
-        表头支持中英文：<span class="mono">IP、MAC、使用人、单位、联系电话、网络、备注</span>（如 IP地址 / MAC地址 / 使用人姓名 / 使用人单位 等也可识别，自动忽略多余列；也支持无表头固定列顺序 <span class="mono">ip,mac,owner,org,phone,network,note</span>）。同一网络下同一 IP 再次导入会更新非空字段。选择文件时自动识别 UTF-8 / GBK（Excel 默认 ANSI 编码）避免乱码。
+        自动识别表头与分隔符（逗号 / Excel 制表符）：表头支持中英文 <span class="mono">IP、MAC、使用人、所属部门/单位、联系电话、网络、备注</span>（如 IP地址 / MAC地址 / 设备名称 / 使用人 / 所属部门 等任意列顺序均可识别，未知列如「是否开机」自动忽略；也支持无表头固定列顺序 <span class="mono">ip,mac,owner,org,phone,network,note</span>）。同一网络下同一 IP 再次导入会更新非空字段。选择文件时自动识别 UTF-8 / GBK（Excel 默认 ANSI 编码）避免乱码。
       </div>
       <el-form label-width="90px">
         <el-form-item label="默认网络">
@@ -433,11 +439,12 @@
           <div class="hint">CSV 中「网络」列优先；未填写时使用此处所选网络，留空则为全局对应关系（适用于任意网络）。</div>
         </el-form-item>
         <el-form-item label="选择文件">
-          <input type="file" accept=".csv,.txt,text/csv" @change="onMappingImportFile" />
+          <input type="file" accept=".csv,.tsv,.txt,text/csv,text/tab-separated-values" @change="onMappingImportFile" />
         </el-form-item>
         <el-form-item label="CSV 内容">
           <el-input v-model="mappingImportDialog.csv" type="textarea" :rows="9" class="mono"
-                    placeholder="IP地址,MAC地址,使用人姓名,使用人单位&#10;192.168.1.10,00e0-fc09-bcf9,张三,信息部&#10;192.168.1.11,00e0-fc09-bcfa,李四,财务部" />
+                    placeholder="是否开机&#9;IP地址&#9;MAC地址&#9;设备名称&#9;使用人&#9;所属部门&#9;联系电话&#10;开机&#9;192.168.1.10&#9;00e0-fc09-bcf9&#9;PC-A&#9;张三&#9;信息部&#9;13800000000" />
+          <div class="hint">支持直接粘贴 Excel 表格（制表符分隔）或 CSV（逗号分隔）；「是否开机」「设备名称」等无关列会自动忽略。</div>
         </el-form-item>
       </el-form>
       <el-alert v-if="mappingImportDialog.result" :type="mappingImportDialog.result.failed ? 'warning' : 'success'" :closable="false" show-icon
@@ -1048,6 +1055,17 @@ function openMappingImport() {
   mappingImportDialog.csv = ''
   mappingImportDialog.result = null
   mappingImportDialog.visible = true
+}
+function switchToMappingImport() {
+  const csv = importDialog.csv
+  importDialog.visible = false
+  tab.value = 'users'
+  mappingFilter.network = filter.network || ''
+  mappingImportDialog.network = filter.network || ''
+  mappingImportDialog.csv = csv || ''
+  mappingImportDialog.result = null
+  mappingImportDialog.visible = true
+  loadMappings(1)
 }
 async function onMappingImportFile(ev) {
   const file = ev.target.files?.[0]
