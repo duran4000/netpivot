@@ -45,6 +45,20 @@ CREATE TABLE IF NOT EXISTS network_devices (
     PRIMARY KEY (network_id, device_id)
 );
 
+-- 设备硬件指纹：序列号 / LLDP 机箱 ID / 管理 MAC，用于 IP 与 sysname 变化后识别同一台设备
+CREATE TABLE IF NOT EXISTS device_fingerprints (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    device_id INTEGER NOT NULL REFERENCES devices(id) ON DELETE CASCADE,
+    kind TEXT NOT NULL,
+    value TEXT NOT NULL,
+    source TEXT DEFAULT '',
+    network_name TEXT DEFAULT '',
+    first_seen TEXT DEFAULT (datetime('now', 'localtime')),
+    last_seen TEXT DEFAULT (datetime('now', 'localtime')),
+    UNIQUE(device_id, kind, value)
+);
+CREATE INDEX IF NOT EXISTS idx_device_fp_value ON device_fingerprints(kind, value);
+
 CREATE TABLE IF NOT EXISTS backup_tasks (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     network_id INTEGER NOT NULL REFERENCES networks(id) ON DELETE CASCADE,

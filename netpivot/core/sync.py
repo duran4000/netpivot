@@ -297,6 +297,15 @@ def sync_snapshots(emit: Callable[[str], None] | None = None, progress: Callable
                     log(f"[{net}] 记录端口指标历史 {metrics} 条")
             except Exception:  # noqa: BLE001
                 pass
+            try:
+                from ..services import device_identity
+
+                device_identity.refresh_fingerprints(net)
+                dup = device_identity.detect_duplicates(net, refresh=False)
+                if dup.get("total"):
+                    log(f"[{net}] 检测到 {dup['total']} 组疑似重复设备（IP/sysname 变化但硬件指纹一致），已生成告警")
+            except Exception:  # noqa: BLE001
+                pass
         except Exception as exc:  # noqa: BLE001
             log(f"[{net}] 变更记录/拓扑快照生成失败: {exc}")
     log(f"同步完成：成功 {success}，失败 {failed}")

@@ -2848,6 +2848,82 @@ class DeviceIdentityTests(unittest.TestCase):
                     db.execute("DELETE FROM networks WHERE id = ?", (n["id"],))
 
 
+    def test_duplicate_detection_and_merge_by_hardware_fingerprint(self):
+        import uuid
+        from fastapi.testclient import TestClient
+        from netpivot import db
+        from netpivot.app import app
+        from netpivot.services import device_identity
+
+        with TestClient(app) as c:
+            ah = OpsFeatureTests._admin(c)
+            net = f"UTDUP_{uuid.uuid4().hex[:6]}"
+            old_id = new_id = None
+            try:
+                nid = c.post("/api/networks", json={"name": net}, headers=ah).json()["id"]
+                old = c.post("/api/devices", json={
+                    "name": "OLD-SW", "ip": "10.82.0.1", "network_ids": [nid],
+                }, headers=ah).json()
+                old_id = old["id"]
+                old_uid = old["device_uid"]
+                # 旧设备在位时：邻居 LLDP 机箱 ID + ARP 管理 MAC
+                with db.session() as conn:
+                    conn.execute("""INSERT INTO lldp_neighbors(network_name, device_ip, local_interface, remote_device_name,
+                                    remote_interface, remote_ip, remote_chassis)
+                                    VALUES (?, '10.82.0.254', 'GE0/0/1', 'OLD-SW', 'GE0/0/24', '10.82.0.1', '4827-c537-3c81')""", (net,))
+                    conn.execute("""INSERT INTO arp_table(network_name, device_ip, ip_address, mac_address, interface)
+                                    VALUES (?, '10.82.0.254', '10.82.0.1', '4827-c537-3c88', 'GE0/0/1')""", (net,))
+                first = device_identity.detect_duplicates(net, refresh=True)
+                self.assertEqual(first["total"], 0)
+                # 设备更换 IP 与 sysname，作为新设备纳管并采集解析
+                new = c.post("/api/devices", json={
+                    "name": "NEW-SW", "ip": "10.82.0.2", "network_ids": [nid],
+                }, headers=ah).json()
+                new_id = new["id"]
+                with db.session() as conn:
+                    conn.execute("UPDATE lldp_neighbors SET remote_device_name = 'NEW-SW', remote_ip = '10.82.0.2' WHERE network_name = ?", (net,))
+                    conn.execute("UPDATE arp_table SET ip_address = '10.82.0.2' WHERE network_name = ?", (net,))
+                res = c.get(f"/api/devices/duplicates?network={net}", headers=ah)
+                self.assertEqual(res.status_code, 200, res.text)
+                items = res.json()["items"]
+                self.assertEqual(len(items), 1)
+                pair = items[0]
+                self.assertEqual(pair["existing"]["id"], old_id)
+                self.assertEqual(pair["duplicate"]["id"], new_id)
+                kinds = {m["kind"] for m in pair["matched"]}
+                self.assertIn("chassis", kinds)
+                self.assertIn("mac", kinds)
+                self.assertEqual(pair["confidence"], "high")
+                alert = db.query_one("SELECT * FROM alerts WHERE rule_key = 'device_duplicate' AND object_id = '10.82.0.2' AND status = 'open'")
+                self.assertIsNotNone(alert)
+                # 合并：保留旧设备标识，IP / 名称更新为新设备的值
+                merged = c.post("/api/devices/merge", json={"keep_id": old_id, "drop_id": new_id}, headers=ah)
+                self.assertEqual(merged.status_code, 200, merged.text)
+                self.assertTrue(merged.json()["ok"])
+                kept = db.query_one("SELECT * FROM devices WHERE id = ?", (old_id,))
+                self.assertEqual(kept["device_uid"], old_uid)
+                self.assertEqual(kept["ip"], "10.82.0.2")
+                self.assertEqual(kept["name"], "NEW-SW")
+                self.assertIsNone(db.query_one("SELECT 1 AS x FROM devices WHERE id = ?", (new_id,)))
+                new_id = None
+                after = c.get(f"/api/devices/duplicates?network={net}", headers=ah).json()
+                self.assertEqual(after["total"], 0)
+            finally:
+                db.execute("DELETE FROM lldp_neighbors WHERE network_name = ?", (net,))
+                db.execute("DELETE FROM arp_table WHERE network_name = ?", (net,))
+                db.execute("DELETE FROM alerts WHERE network_name = ?", (net,))
+                db.execute("DELETE FROM device_fingerprints WHERE network_name = ?", (net,))
+                for did in (old_id, new_id):
+                    if did:
+                        db.execute("DELETE FROM network_devices WHERE device_id = ?", (did,))
+                        db.execute("DELETE FROM device_fingerprints WHERE device_id = ?", (did,))
+                        db.execute("DELETE FROM devices WHERE id = ?", (did,))
+                n = db.query_one("SELECT id FROM networks WHERE name = ?", (net,))
+                if n:
+                    db.execute("DELETE FROM network_devices WHERE network_id = ?", (n["id"],))
+                    db.execute("DELETE FROM networks WHERE id = ?", (n["id"],))
+
+
 @unittest.skipUnless(REAL_SNAPSHOTS is not None and REAL_SNAPSHOTS.exists(),
                      "未设置 NETPIVOT_REAL_SNAPSHOTS 或目录不存在，跳过真实快照解析测试")
 class RealSnapshotTests(unittest.TestCase):

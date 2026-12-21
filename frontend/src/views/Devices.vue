@@ -46,6 +46,7 @@
           <el-button size="small" plain @click="exportDevicesCsv">导出 CSV</el-button>
           <el-button size="small" plain @click="openCsvDialog">导入 CSV</el-button>
           <el-button size="small" plain @click="openDiscover">自动发现</el-button>
+          <el-button size="small" plain @click="openDuplicates">重复检测</el-button>
           <el-button type="primary" :icon="Plus" @click="openDeviceDialog()">新建设备</el-button>
         </div>
         <el-table v-if="devices.length" :data="devices" size="small" v-loading="loading" @selection-change="(rows) => (selectedDevices = rows)">
@@ -273,6 +274,35 @@
       </template>
       <template #footer><el-button @click="disc.visible = false">关闭</el-button></template>
     </el-dialog>
+
+    <!-- 重复设备检测 -->
+    <el-dialog v-model="dup.visible" title="疑似重复设备（硬件指纹匹配）" width="860px">
+      <div class="muted" style="margin-bottom: 10px">
+        系统通过序列号 / LLDP 机箱 ID / ARP 管理 MAC 判断不同设备记录是否属于同一台硬件（IP 与 sysname 同时变化也能识别）。合并后保留旧设备的唯一标识，并将其 IP、名称更新为新设备的最新值。
+      </div>
+      <div v-if="dup.loading" class="muted" style="padding: 12px 0">正在检测...</div>
+      <el-empty v-else-if="!dup.items.length" description="未检测到重复设备" :image-size="60" />
+      <div v-for="(it, i) in dup.items" :key="i" class="dup-card">
+        <div class="dup-head">
+          <b>{{ it.existing.name }}</b>
+          <span class="mono muted">{{ it.existing.ip }}</span>
+          <el-tag size="small" type="info" effect="plain">{{ it.existing.device_uid }}</el-tag>
+          <span class="muted">⇄</span>
+          <b>{{ it.duplicate.name }}</b>
+          <span class="mono muted">{{ it.duplicate.ip }}</span>
+          <el-tag size="small" type="info" effect="plain">{{ it.duplicate.device_uid }}</el-tag>
+          <el-tag size="small" :type="it.confidence === 'high' ? 'danger' : 'warning'" effect="dark">{{ it.confidence === 'high' ? '高置信' : '中置信' }}</el-tag>
+        </div>
+        <div class="dup-fp">
+          匹配指纹：
+          <el-tag v-for="m in it.matched" :key="m.kind + m.value" size="small" effect="plain" style="margin-right: 6px">{{ m.label }}: {{ m.value }}</el-tag>
+        </div>
+        <el-button size="small" type="primary" plain :loading="dup.merging === it.duplicate.id" @click="mergeDup(it)">
+          合并到旧设备（保留 {{ it.existing.name }} 的设备标识）
+        </el-button>
+      </div>
+      <template #footer><el-button @click="dup.visible = false">关闭</el-button></template>
+    </el-dialog>
   </div>
 </template>
 
@@ -306,6 +336,43 @@ const netDialog = reactive({ visible: false, saving: false, form: {} })
 const deviceDialog = reactive({ visible: false, saving: false, form: {} })
 const credDialog = reactive({ visible: false, saving: false, form: {} })
 const csvDlg = reactive({ visible: false, saving: false, text: '', result: null })
+const dup = reactive({ visible: false, loading: false, items: [], merging: 0 })
+async function openDuplicates() {
+  dup.visible = true
+  dup.loading = true
+  dup.items = []
+  try {
+    const net = networks.value.find((n) => n.id === deviceFilter.network_id)?.name || ''
+    const res = await get(`/api/devices/duplicates${qs({ network: net })}`)
+    dup.items = res.items || []
+  } catch (e) {
+    ElMessage.error(e.message)
+  } finally {
+    dup.loading = false
+  }
+}
+async function mergeDup(it) {
+  try {
+    await ElMessageBox.confirm(
+      `确定将「${it.duplicate.name}」（${it.duplicate.ip}）合并到「${it.existing.name}」吗？将保留旧设备标识 ${it.existing.device_uid}，并把旧设备的 IP/名称更新为最新值。`,
+      '合并重复设备', { type: 'warning', confirmButtonText: '确认合并', cancelButtonText: '取消' },
+    )
+  } catch {
+    return
+  }
+  dup.merging = it.duplicate.id
+  try {
+    await post('/api/devices/merge', { keep_id: it.existing.id, drop_id: it.duplicate.id })
+    ElMessage.success('已合并为同一台设备')
+    await loadAll()
+    refreshOverview().catch(() => {})
+    await openDuplicates()
+  } catch (e) {
+    ElMessage.error(e.message)
+  } finally {
+    dup.merging = 0
+  }
+}
 const disc = reactive({ visible: false, cidr: '', timeout: '0.6', scanning: false, result: null })
 function openDiscover() {
   disc.visible = true
@@ -557,6 +624,9 @@ onMounted(loadAll)
   letter-spacing: 0.2px;
 }
 .uid-text:hover { text-decoration: underline; }
+.dup-card { border: 1px solid #e5e7eb; border-radius: 8px; padding: 10px 12px; margin-bottom: 10px; }
+.dup-head { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; font-size: 13px; }
+.dup-fp { margin: 8px 0; font-size: 13px; }
 .flow-strip {
   display: flex;
   align-items: center;

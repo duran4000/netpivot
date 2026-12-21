@@ -22,6 +22,7 @@ RULE_LABELS = {
     "syslog_keyword": "Syslog 关键字告警",
     "asset_eol": "资产 EOL 到期",
     "asset_warranty": "资产保修到期",
+    "device_duplicate": "疑似重复设备",
 }
 
 

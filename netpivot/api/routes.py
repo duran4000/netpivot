@@ -358,6 +358,30 @@ def batch_devices(payload: dict[str, Any] = Body(...)):
     return {"ok": True}
 
 
+# ================= 设备重复检测与合并（基于硬件指纹） =================
+@router.get("/devices/duplicates")
+def device_duplicates(network: str = ""):
+    from ..services import device_identity
+
+    return device_identity.detect_duplicates(network, refresh=True)
+
+
+@router.post("/devices/merge")
+def device_merge(payload: dict[str, Any] = Body(...)):
+    from ..services import device_identity
+
+    try:
+        keep_id = int(payload.get("keep_id") or 0)
+        drop_id = int(payload.get("drop_id") or 0)
+        res = device_identity.merge_devices(keep_id, drop_id)
+    except (ValueError, TypeError) as exc:
+        raise HTTPException(400, str(exc)) from exc
+    dev = res.get("device") or {}
+    audit.log("合并重复设备", f"保留 {dev.get('name')}（{dev.get('device_uid')}）",
+              f"合并设备 #{drop_id}，IP 更新为 {dev.get('ip')}")
+    return res
+
+
 # ================= 快照 =================
 def _safe_under(root: Path, target: str) -> Path:
     p = Path(target).resolve()
