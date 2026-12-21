@@ -217,15 +217,25 @@
             <template #default="{ row }"><span class="mono">{{ row.ip_address }}</span></template>
           </el-table-column>
           <el-table-column prop="message" label="说明" min-width="260" show-overflow-tooltip />
-          <el-table-column label="操作" width="260" fixed="right">
+          <el-table-column label="操作" width="280" fixed="right">
             <template #default="{ row }">
               <el-button v-if="row.row_id" link size="small" @click="openDetail(row.row_id)">详情</el-button>
               <template v-if="isAdmin">
                 <template v-if="row.type === 'mac_mismatch'">
-                  <el-button link size="small" type="primary"
-                             @click="resolveConflict(row, 'adopt_snapshot_mac', `确定采纳快照观测 MAC ${fmtMac(row.observed_mac)}，覆盖登记 MAC ${fmtMac(row.mac_address)} 吗？`)">采纳快照 MAC</el-button>
-                  <el-button link size="small"
-                             @click="resolveConflict(row, 'keep_ledger_mac', `确定保留登记 MAC ${fmtMac(row.mac_address)}，忽略本次快照观测 ${fmtMac(row.observed_mac)} 吗？后续观测值变化时会重新提示。`)">保留登记 MAC</el-button>
+                  <template v-if="conflictConfirm && conflictConfirm.key === `${row.row_id}:adopt_snapshot_mac`">
+                    <span style="font-size: 12px; color: #b45309; margin-right: 4px">采纳快照 MAC {{ fmtMac(row.observed_mac) }}？</span>
+                    <el-button link size="small" type="primary" @click="doResolveConflict">确认采纳</el-button>
+                    <el-button link size="small" @click="cancelResolveConflict">取消</el-button>
+                  </template>
+                  <template v-else-if="conflictConfirm && conflictConfirm.key === `${row.row_id}:keep_ledger_mac`">
+                    <span style="font-size: 12px; color: #b45309; margin-right: 4px">保留登记 MAC {{ fmtMac(row.mac_address) }}？</span>
+                    <el-button link size="small" type="primary" @click="doResolveConflict">确认保留</el-button>
+                    <el-button link size="small" @click="cancelResolveConflict">取消</el-button>
+                  </template>
+                  <template v-else>
+                    <el-button link size="small" type="primary" @click="askResolveConflict(row, 'adopt_snapshot_mac')">采纳快照 MAC</el-button>
+                    <el-button link size="small" @click="askResolveConflict(row, 'keep_ledger_mac')">保留登记 MAC</el-button>
+                  </template>
                 </template>
                 <template v-else-if="row.type === 'duplicate_mac'">
                   <el-button link size="small" type="primary"
@@ -909,12 +919,32 @@ async function loadGrid() {
 async function loadConflicts() {
   conflictLoading.value = true
   conflictPage.value = 1
+  conflictConfirm.value = null
   try {
     conflicts.value = (await get(`/api/ipam/conflicts${qs({ network: filter.network || undefined })}`)).items || []
   } catch (e) {
     ElMessage.error(e.message)
   } finally {
     conflictLoading.value = false
+  }
+}
+const conflictConfirm = ref(null)
+function askResolveConflict(row, action) {
+  conflictConfirm.value = { key: `${row.row_id}:${action}`, row, action }
+}
+function cancelResolveConflict() {
+  conflictConfirm.value = null
+}
+async function doResolveConflict() {
+  const cur = conflictConfirm.value
+  if (!cur || !cur.row) return
+  conflictConfirm.value = null
+  try {
+    const res = await post('/api/ipam/conflicts/resolve', { ip_id: cur.row.row_id, action: cur.action })
+    ElMessage.success(res.message || '已处理')
+    await reloadAll()
+  } catch (e) {
+    ElMessage.error(e.message)
   }
 }
 function fmtMac(mac) {
