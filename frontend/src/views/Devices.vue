@@ -269,13 +269,22 @@
       <div class="muted" style="margin-bottom: 8px">扫描方式：对网段内主机并发探测 TCP 22/23/80/443/161 端口，并与设备台账比对；不会对设备做登录或修改。</div>
       <template v-if="disc.result">
         <div class="toolbar-row" style="margin-bottom: 8px">
-          <span>网段 <b class="mono">{{ disc.result.cidr }}</b>：存活 {{ disc.result.found }} 台，未纳管 {{ disc.result.unknown }} 台</span>
-          <el-button v-if="disc.result.unknown" size="small" type="primary" plain @click="importDiscovered">将未纳管设备批量导入台账</el-button>
+          <span>
+            网段 <b class="mono">{{ disc.result.cidr }}</b>：存活 {{ (disc.result.items || []).length }} 台，已纳管 {{ discManagedCount() }} 台，未纳管 {{ discUnknownCount() }} 台
+          </span>
+          <el-tag v-if="disc.result.imported" size="small" type="success" effect="plain">本次已纳管 {{ disc.result.imported }} 台</el-tag>
+          <el-button v-if="discUnknownCount()" size="small" type="primary" plain @click="importDiscovered">
+            将未纳管设备批量导入台账（{{ discUnknownCount() }} 台）
+          </el-button>
         </div>
         <el-table :data="disc.result.items" size="small" max-height="340">
           <el-table-column prop="ip" label="IP" width="140" />
           <el-table-column label="开放端口" min-width="140"><template #default="{ row }">{{ (row.ports || []).join(', ') }}</template></el-table-column>
-          <el-table-column label="状态" width="90"><template #default="{ row }"><el-tag size="small" :type="row.managed ? 'success' : 'warning'">{{ row.managed ? '已纳管' : '未纳管' }}</el-tag></template></el-table-column>
+          <el-table-column label="状态" width="110">
+            <template #default="{ row }">
+              <el-tag size="small" :type="row.managed ? 'success' : 'warning'">{{ row.managed ? (row.imported ? '本次已纳管' : '已纳管') : '未纳管' }}</el-tag>
+            </template>
+          </el-table-column>
           <el-table-column label="推测类型" width="110"><template #default="{ row }">{{ row.guess || '-' }}</template></el-table-column>
           <el-table-column prop="mac" label="ARP MAC" width="150" />
           <el-table-column prop="vendor" label="厂商" width="100" />
@@ -533,6 +542,12 @@ function openDiscover() {
 function discNetworkName() {
   return networks.value.find((n) => n.id === disc.network_id)?.name || ''
 }
+function discUnknownCount() {
+  return (disc.result?.items || []).filter((x) => !x.managed).length
+}
+function discManagedCount() {
+  return (disc.result?.items || []).filter((x) => x.managed).length
+}
 async function runDiscover() {
   const net = discNetworkName()
   if (!net) return ElMessage.warning('请先选择设备所属网络')
@@ -560,9 +575,24 @@ async function importDiscovered() {
   }
   try {
     const res = await post('/api/assets/devices/import', { csv: lines.join('\n'), network: net })
-    ElMessage.success(`已导入未纳管设备：新增 ${res.created}，关联网络 ${net} ${res.linked} 台`)
+    // 导入完成后不自动重新扫描：直接把本次成功导入的设备在扫描结果里标记为已纳管，保持小结准确
+    const errorLines = new Set((res.errors || []).map((e) => e.line))
+    let marked = 0
+    rows.forEach((row, idx) => {
+      if (!errorLines.has(idx + 2)) {
+        row.managed = true
+        row.imported = true
+        marked += 1
+      }
+    })
+    if (disc.result) {
+      disc.result.imported = (disc.result.imported || 0) + marked
+      disc.result.unknown = discUnknownCount()
+    }
+    const left = discUnknownCount()
+    ElMessage.success(`本次已纳管 ${marked} 台（新增 ${res.created}，关联网络 ${net} ${res.linked} 台）${left ? `，仍有 ${left} 台未纳管` : ''}`)
     await loadAll()
-    runDiscover()
+    refreshOverview().catch(() => {})
   } catch (e) {
     ElMessage.error(e.message)
   }
