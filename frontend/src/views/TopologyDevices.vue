@@ -96,6 +96,7 @@
           :group-by-floor="groupByFloor"
           :highlights="topoHighlights"
           :focus="false"
+          show-minimap
           @select-node="onSelectNode"
           @select-edge="onSelectEdge"
         />

@@ -1,5 +1,10 @@
 <template>
-  <div ref="container" class="cy-container"></div>
+  <div class="cy-container">
+    <div ref="container" class="cy-canvas"></div>
+    <div v-if="showMinimap" class="cy-minimap" title="缩略图：点击或拖动快速定位">
+      <canvas ref="miniCanvas" class="cy-minimap-canvas" @mousedown.prevent="onMiniPointerDown"></canvas>
+    </div>
+  </div>
 </template>
 
 <script setup>
@@ -7,7 +12,7 @@ import { onMounted, onBeforeUnmount, watch, ref, nextTick } from 'vue'
 import cytoscape from 'cytoscape'
 import dagre from 'cytoscape-dagre'
 import cytoscapeSvg from 'cytoscape-svg'
-import { ROLE_LABELS, shortPort } from '../api'
+import { ROLE_LABELS, ROLE_COLORS, shortPort } from '../api'
 
 let extRegistered = false
 function registerExtensions() {
@@ -33,10 +38,13 @@ const props = defineProps({
   groupByFloor: { type: Boolean, default: false },
   // 高亮链路流动动画（路径追踪/终端定位）
   flow: { type: Boolean, default: false },
+  // 右下角缩略图（点击/拖动定位）
+  showMinimap: { type: Boolean, default: false },
 })
 const emit = defineEmits(['select-node', 'select-edge', 'ready'])
 
 const container = ref(null)
+const miniCanvas = ref(null)
 let cy = null
 
 const STYLE = [
@@ -451,6 +459,7 @@ function runLayeredLayout(direction = 'TB') {
     }
   })
   cy.fit(undefined, 36)
+  scheduleMiniRender()
 }
 
 function layoutOptions(name) {
@@ -477,6 +486,7 @@ function runLayout(name = props.layout) {
     return
   }
   cy.layout(layoutOptions(name)).run()
+  cy.one('layoutstop', scheduleMiniRender)
 }
 
 function applySavedPositions() {
@@ -490,6 +500,7 @@ function applySavedPositions() {
     if (p && typeof p.x === 'number' && typeof p.y === 'number') n.position({ x: p.x, y: p.y })
   })
   cy.fit(undefined, 36)
+  scheduleMiniRender()
 }
 
 function initCy() {
@@ -518,6 +529,7 @@ function initCy() {
       emit('select-edge', null)
     }
   })
+  cy.on('viewport pan zoom layoutstop add remove position', scheduleMiniRender)
   const hasSaved = !props.groupByFloor && Object.keys(props.positions || {}).length > 0
   if (hasSaved) {
     cy.layout(layoutOptions(props.layout)).run()
@@ -526,6 +538,7 @@ function initCy() {
     runLayout(props.layout)
   }
   applyHighlights()
+  scheduleMiniRender()
   emit('ready', cy)
 }
 
@@ -653,6 +666,7 @@ function getPositions() {
 
 function fit() {
   if (cy) cy.fit(undefined, 36)
+  scheduleMiniRender()
 }
 
 function exportPngDataUrl(scale = 2) {
@@ -667,6 +681,135 @@ function exportSvgString() {
 
 defineExpose({ getCy, fit, runLayout, getPositions, exportPngDataUrl, exportSvgString, searchNow: applySearch })
 
+// ---------- 缩略图 ----------
+const MINI_W = 184
+const MINI_H = 124
+const MINI_PAD = 8
+let miniRaf = 0
+let miniTransform = { scale: 1, ox: 0, oy: 0 }
+
+function scheduleMiniRender() {
+  if (!props.showMinimap || miniRaf) return
+  miniRaf = requestAnimationFrame(() => {
+    miniRaf = 0
+    renderMinimap()
+  })
+}
+
+function renderMinimap() {
+  if (!props.showMinimap || !cy) return
+  const cv = miniCanvas.value
+  if (!cv) return
+  const dpr = window.devicePixelRatio || 1
+  const cw = Math.round(MINI_W * dpr)
+  const ch = Math.round(MINI_H * dpr)
+  if (cv.width !== cw || cv.height !== ch) {
+    cv.width = cw
+    cv.height = ch
+  }
+  const ctx = cv.getContext('2d')
+  if (!ctx) return
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0)
+  ctx.clearRect(0, 0, MINI_W, MINI_H)
+  const nodes = cy.nodes().filter((n) => !n.hasClass('group-box'))
+  if (!nodes.length) return
+  let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity
+  nodes.forEach((n) => {
+    const p = n.position()
+    const hw = (n.outerWidth() || 0) / 2 + 24
+    const hh = (n.outerHeight() || 0) / 2 + 24
+    minX = Math.min(minX, p.x - hw); maxX = Math.max(maxX, p.x + hw)
+    minY = Math.min(minY, p.y - hh); maxY = Math.max(maxY, p.y + hh)
+  })
+  const worldW = Math.max(1, maxX - minX)
+  const worldH = Math.max(1, maxY - minY)
+  const scale = Math.min((MINI_W - MINI_PAD * 2) / worldW, (MINI_H - MINI_PAD * 2) / worldH)
+  const ox = (MINI_W - worldW * scale) / 2 - minX * scale
+  const oy = (MINI_H - worldH * scale) / 2 - minY * scale
+  miniTransform = { scale, ox, oy }
+  const toX = (x) => x * scale + ox
+  const toY = (y) => y * scale + oy
+  // 链路
+  ctx.strokeStyle = 'rgba(148,163,184,0.7)'
+  ctx.lineWidth = 1
+  cy.edges().forEach((e) => {
+    if (e.source().hasClass('group-box') || e.target().hasClass('group-box')) return
+    const s = e.source().position()
+    const t = e.target().position()
+    ctx.beginPath()
+    ctx.moveTo(toX(s.x), toY(s.y))
+    ctx.lineTo(toX(t.x), toY(t.y))
+    ctx.stroke()
+  })
+  // 节点
+  nodes.forEach((n) => {
+    const p = n.position()
+    const role = String(n.data('role') || 'unknown')
+    const unmanaged = n.hasClass('unmanaged')
+    ctx.fillStyle = unmanaged ? '#ffffff' : (ROLE_COLORS[role] || '#adb5bd')
+    ctx.strokeStyle = unmanaged ? '#868e96' : 'rgba(71,85,105,0.75)'
+    ctx.lineWidth = unmanaged ? 0.8 : 1
+    const w = Math.max(5, (n.outerWidth() || 60) * scale)
+    const h = Math.max(3.5, (n.outerHeight() || 30) * scale)
+    ctx.beginPath()
+    ctx.rect(toX(p.x) - w / 2, toY(p.y) - h / 2, w, h)
+    ctx.fill()
+    ctx.stroke()
+  })
+  // 当前视口范围
+  if (container.value) {
+    const rect = container.value.getBoundingClientRect()
+    const zoom = cy.zoom()
+    const pan = cy.pan()
+    const vx1 = (0 - pan.x) / zoom
+    const vy1 = (0 - pan.y) / zoom
+    const vx2 = (rect.width - pan.x) / zoom
+    const vy2 = (rect.height - pan.y) / zoom
+    const rx = toX(vx1), ry = toY(vy1)
+    const rw = Math.max(4, (vx2 - vx1) * scale), rh = Math.max(4, (vy2 - vy1) * scale)
+    ctx.fillStyle = 'rgba(37,99,235,0.10)'
+    ctx.fillRect(rx, ry, rw, rh)
+    ctx.strokeStyle = '#2563eb'
+    ctx.lineWidth = 1.2
+    ctx.strokeRect(rx, ry, rw, rh)
+  }
+}
+
+function miniEventToWorld(clientX, clientY) {
+  const cv = miniCanvas.value
+  if (!cv) return null
+  const rect = cv.getBoundingClientRect()
+  if (!rect.width || !rect.height) return null
+  const x = (clientX - rect.left) * (MINI_W / rect.width)
+  const y = (clientY - rect.top) * (MINI_H / rect.height)
+  const scale = miniTransform.scale || 1
+  return { x: (x - miniTransform.ox) / scale, y: (y - miniTransform.oy) / scale }
+}
+
+function centerOnWorld(wx, wy) {
+  if (!cy || !container.value) return
+  const zoom = cy.zoom()
+  const rect = container.value.getBoundingClientRect()
+  cy.pan({ x: rect.width / 2 - wx * zoom, y: rect.height / 2 - wy * zoom })
+  scheduleMiniRender()
+}
+
+function onMiniPointerDown(evt) {
+  evt.preventDefault()
+  evt.stopPropagation()
+  const move = (e) => {
+    const w = miniEventToWorld(e.clientX, e.clientY)
+    if (w) centerOnWorld(w.x, w.y)
+  }
+  move(evt)
+  const up = () => {
+    window.removeEventListener('mousemove', move)
+    window.removeEventListener('mouseup', up)
+  }
+  window.addEventListener('mousemove', move)
+  window.addEventListener('mouseup', up)
+}
+
 let resizeTimer = null
 function onWindowResize() {
   if (resizeTimer) clearTimeout(resizeTimer)
@@ -674,6 +817,7 @@ function onWindowResize() {
     if (!cy) return
     cy.resize()
     cy.fit(undefined, 36)
+    scheduleMiniRender()
   }, 150)
 }
 
@@ -782,15 +926,45 @@ watch(
   () => props.search,
   () => applySearch(),
 )
+
+watch(
+  () => props.showMinimap,
+  (val) => { if (val) scheduleMiniRender() },
+)
 </script>
 
 <style scoped>
 .cy-container {
+  position: relative;
   width: 100%;
   height: 100%;
   min-height: 300px;
   background: #fbfcfe;
   border-radius: 8px;
   border: 1px solid #e5e7eb;
+  overflow: hidden;
+}
+.cy-canvas {
+  width: 100%;
+  height: 100%;
+}
+.cy-minimap {
+  position: absolute;
+  right: 10px;
+  bottom: 10px;
+  z-index: 5;
+  width: 184px;
+  height: 124px;
+  border: 1px solid #dbe3ee;
+  border-radius: 8px;
+  background: rgba(255, 255, 255, 0.94);
+  box-shadow: 0 2px 10px rgba(15, 23, 42, 0.12);
+  overflow: hidden;
+}
+.cy-minimap-canvas {
+  display: block;
+  width: 100%;
+  height: 100%;
+  cursor: pointer;
 }
 </style>
