@@ -3,14 +3,15 @@
     <div class="guide-toolbar card card-pad">
       <div class="gt-title">
         <b>导览视图</b>
-        <span class="muted">按核心 / 汇聚 / 接入分区聚合展示；滚轮缩放、空白处拖拽平移</span>
+        <span class="muted">按核心 / 汇聚 / 末端分区聚合展示；自动按结构与宽高比排布，滚轮缩放、空白处拖拽平移</span>
       </div>
       <div class="flex1"></div>
       <el-button size="small" :icon="Refresh" :loading="loading" @click="loadData">刷新</el-button>
       <el-button size="small" @click="zoomOut">−</el-button>
       <span class="zoom-val">{{ Math.round(zoom * 100) }}%</span>
       <el-button size="small" @click="zoomIn">+</el-button>
-      <el-button size="small" @click="fitView">适应</el-button>
+      <el-button size="small" title="缩放到完整显示整张导览图" @click="fitView">适应</el-button>
+      <el-button size="small" title="按可视宽度缩放，纵向滚动查看" @click="fitWidth">适宽</el-button>
       <el-button size="small" :icon="Download" @click="downloadSvg">导出 SVG</el-button>
       <el-button size="small" :icon="Picture" @click="downloadPng">导出 PNG</el-button>
       <el-button size="small" :icon="FullScreen" :title="fsMode ? '退出全屏 (Esc)' : '全屏显示导览视图'"
@@ -231,11 +232,11 @@
             <!-- 页脚图例 -->
             <g>
               <line :x1="layout.marginX" :y1="layout.height - 54" :x2="layout.width - layout.marginX" :y2="layout.height - 54" stroke="#1e3a55" stroke-width="1" />
-              <g v-for="(c, i) in layout.cores" :key="'lg-' + i">
-                <line :x1="layout.marginX + i * 190" :y1="layout.height - 29" :x2="layout.marginX + 34 + i * 190" :y2="layout.height - 29" :stroke="c.color" stroke-width="2.4" />
-                <text :x="layout.marginX + 42 + i * 190" :y="layout.height - 25" fill="#8fb8d8" font-size="11.5">{{ truncate(c.node.label || c.node.ip, 18) }}</text>
+              <g v-for="(lg, i) in layout.legend" :key="'lg-' + i">
+                <line :x1="lg.x" :y1="layout.height - 29" :x2="lg.x + 34" :y2="layout.height - 29" :stroke="lg.color" stroke-width="2.4" />
+                <text :x="lg.x + 42" :y="layout.height - 25" fill="#8fb8d8" font-size="11.5">{{ lg.label }}</text>
               </g>
-              <text :x="layout.width - layout.marginX" :y="layout.height - 25" fill="#6f95b5" font-size="11.5" text-anchor="end">顶部走线为核心层互联，小图标代表接入设备</text>
+              <text :x="layout.width - layout.marginX" :y="layout.height - 25" fill="#6f95b5" font-size="11.5" text-anchor="end">顶部走线为核心层互联，小图标代表末端设备</text>
             </g>
           </svg>
         </div>
@@ -520,65 +521,81 @@ function computeLayout(data, netName = '') {
     }
   }
 
+  const byName = (a, b) => String(a.label || a.ip || '').localeCompare(String(b.label || b.ip || ''), 'zh', { numeric: true })
   let cores = allNodes.filter((n) => TIER_ROLES.has(n.role))
   if (!cores.length) {
     cores = [...allNodes]
       .sort((a, b) => (adj.get(b.id)?.length || 0) - (adj.get(a.id)?.length || 0))
       .slice(0, Math.min(2, allNodes.length))
   }
-  cores = cores.slice(0, 6)
+  // 根设备优先排在顶层首位；核心数量不再截断，超出时在几何阶段自动折行
+  const rootHint = data.root || {}
+  const rootNode = allNodes.find((n) => n.id === rootHint.id) || allNodes.find((n) => n.ip && n.ip === rootHint.ip) || null
+  if (rootNode) cores = [...cores].sort((a, b) => Number(b.id === rootNode.id) - Number(a.id === rootNode.id))
   const coreIds = new Set(cores.map((n) => n.id))
   const colorOfCore = new Map(cores.map((n, i) => [n.id, CORE_COLORS[i % CORE_COLORS.length]]))
 
-  let aggs = allNodes.filter((n) => n.role === 'aggregation' && !coreIds.has(n.id))
-  const aggIds = new Set(aggs.map((n) => n.id))
+  const hubs = allNodes.filter((n) => n.role === 'aggregation' && !coreIds.has(n.id))
+  const hubIds = new Set(hubs.map((n) => n.id))
 
-  // 其余设备按 LLDP 邻接归属到汇聚；没有汇聚邻居的归入未分组
-  const assigned = new Map() // aggId -> node[]
-  for (const a of aggs) assigned.set(a.id, [])
-  const leftovers = []
-  const otherNodes = allNodes.filter((n) => !coreIds.has(n.id) && !aggIds.has(n.id))
-  for (const n of otherNodes) {
-    const neighbors = adj.get(n.id) || []
-    const aggN = neighbors.find((id) => aggIds.has(id))
-    if (aggN) {
-      assigned.get(aggN).push(n)
-    } else {
-      const coreN = neighbors.find((id) => coreIds.has(id))
-      if (coreN) {
-        // 直连核心但没有汇聚的设备，归入对应核心的直属分组，用伪分汇聚展示
-        leftovers.push({ node: n, coreId: coreN })
-      } else {
-        leftovers.push({ node: n, coreId: '' })
+  // 向上追踪归属：优先直接相邻汇聚/核心，否则 BFS 找最近汇聚或核心，支持任意深度与树形结构
+  const findAnchor = (startId) => {
+    const visited = new Set([startId])
+    const queue = (adj.get(startId) || []).map((id) => ({ id, depth: 1 }))
+    let fallbackCore = ''
+    while (queue.length) {
+      const cur = queue.shift()
+      if (visited.has(cur.id)) continue
+      visited.add(cur.id)
+      if (hubIds.has(cur.id)) return { hubId: cur.id, coreId: '' }
+      if (coreIds.has(cur.id)) {
+        if (!fallbackCore) fallbackCore = cur.id
+        return { hubId: '', coreId: cur.id }
       }
+      if (cur.depth >= 6) continue
+      for (const nb of adj.get(cur.id) || []) {
+        if (!visited.has(nb)) queue.push({ id: nb, depth: cur.depth + 1 })
+      }
+    }
+    return { hubId: '', coreId: fallbackCore }
+  }
+
+  const assigned = new Map()
+  for (const h of hubs) assigned.set(h.id, [])
+  const directByCore = new Map()
+  const ungrouped = []
+  const otherNodes = allNodes.filter((n) => !coreIds.has(n.id) && !hubIds.has(n.id))
+  for (const n of otherNodes) {
+    const anchor = findAnchor(n.id)
+    if (anchor.hubId) {
+      assigned.get(anchor.hubId).push(n)
+    } else if (anchor.coreId) {
+      if (!directByCore.has(anchor.coreId)) directByCore.set(anchor.coreId, [])
+      directByCore.get(anchor.coreId).push(n)
+    } else {
+      ungrouped.push(n)
     }
   }
 
-  const ungrouped = leftovers.filter((x) => !x.coreId).map((x) => x.node)
-  const directByCore = new Map()
-  for (const x of leftovers) {
-    if (!x.coreId) continue
-    if (!directByCore.has(x.coreId)) directByCore.set(x.coreId, [])
-    directByCore.get(x.coreId).push(x.node)
-  }
-
-  // 汇聚分组按名称自然排序，未分组放在最后，避免顺序看起来随机
-  const rowsRaw = aggs
-    .map((a) => {
-      const neighbors = adj.get(a.id) || []
-      const coreId = cores.find((c) => neighbors.includes(c.id))?.id || cores[0]?.id || ''
-      return { node: a, groupLabel: '', groupSub: '', coreId, color: colorOfCore.get(coreId) || '#22d3ee', children: assigned.get(a.id) || [] }
-    })
-    .sort((a, b) => String(a.node.label || a.node.ip || '').localeCompare(String(b.node.label || b.node.ip || ''), 'zh', { numeric: true }))
+  // 汇聚分组按名称自然排序，未分组放在最后；只有真实相邻核心才绘制总线
+  const rowsRaw = hubs.map((h) => {
+    const neighbors = adj.get(h.id) || []
+    const coreLink = cores.find((c) => neighbors.includes(c.id))?.id || ''
+    const colorCore = coreLink || findAnchor(h.id).coreId || cores[0]?.id || ''
+    return {
+      node: h, groupLabel: '', groupSub: '', coreId: coreLink, busCoreId: coreLink,
+      color: colorOfCore.get(colorCore) || '#22d3ee',
+      children: assigned.get(h.id) || [],
+    }
+  })
+  rowsRaw.sort((a, b) => byName(a.node, b.node))
   if (ungrouped.length) {
     rowsRaw.push({
       node: null, groupLabel: '未分组设备', groupSub: '未识别到核心/汇聚归属的设备',
-      coreId: cores[0]?.id || '', color: '#94a3b8', children: ungrouped,
+      coreId: '', busCoreId: '', color: '#94a3b8', children: ungrouped,
     })
   }
 
-  const maxChildren = Math.max(1, ...rowsRaw.map((r) => r.children.length))
-  const maxCols = Math.min(16, maxChildren)
   const iconW = 30
   const iconH = 22
   // 末端设备每个占用更宽的横向空间，用于在图标下方展示名称与 IP
@@ -590,76 +607,120 @@ function computeLayout(data, netName = '') {
   const aggW = 220
   const aggH = 62
   const accessStartX = aggX + aggW + 50
-  let width = Math.max(1180, accessStartX + maxCols * cellW + 68 + marginX)
   const tierCardW = 250
   const tierCardH = 78
   const tierGap = 24
-  const tierTotalW = cores.length * tierCardW + Math.max(0, cores.length - 1) * tierGap
-  width = Math.max(width, tierTotalW + marginX * 2)
+  const tierGapY = 18
   const tierY = 164
-  const tierStartX = Math.max(marginX, (width - tierTotalW) / 2)
-  const coreCards = cores.map((n, i) => ({
-    node: n,
-    x: tierStartX + i * (tierCardW + tierGap),
-    y: tierY,
-    w: tierCardW,
-    h: tierCardH,
-    color: colorOfCore.get(n.id),
-    nameLines: wrapLinesPx(n.label || n.ip || n.id, 166, 2, 13.5, true),
-  }))
-  const coreBox = new Map(coreCards.map((c) => [c.node.id, c]))
-
-  // 直连核心的设备：直接挂在所属核心卡片下方，统一排成一行（由核心卡片底部的彩色竖线引出），不再单独画伪分组
-  const directBlocks = []
-  let directBottom = tierY + tierCardH
-  const directStep = cellW
-  let directRight = 0
-  let prevDirectRight = -Infinity
-  for (const c of coreCards) {
-    const nodes = [...(directByCore.get(c.node.id) || [])]
-      .sort((a, b) => String(a.label || a.ip || '').localeCompare(String(b.label || b.ip || ''), 'zh', { numeric: true }))
-    if (!nodes.length) continue
-    const rowW = (nodes.length - 1) * directStep + cellW
-    const spineX = c.x + 10
-    const topY = tierY + tierCardH
-    // 单行从左向右排布；多个核心都有直连设备时顺延错开，避免相互遮挡
-    let startX = c.x + 24
-    if (startX < prevDirectRight + 16) startX = prevDirectRight + 16
-    prevDirectRight = startX + rowW
-    directRight = Math.max(directRight, prevDirectRight)
-    const railY = topY + 22
-    const iconTop = railY + 12
-    const centers = nodes.map((_, idx) => startX + idx * directStep + cellW / 2)
-    const rails = [{
-      x1: Math.min(spineX, centers[0]),
-      x2: Math.max(spineX, centers[centers.length - 1]),
-      y: railY,
-      drops: centers.map((cx) => ({ x: cx, y2: iconTop })),
-    }]
-    const icons = nodes.map((n, idx) => ({
-      node: n,
-      x: centers[idx] - iconW / 2,
-      cx: centers[idx],
-      y: iconTop,
-      fill: '#0a2436',
-      nameText: truncatePx(n.label || n.ip || '', labelMaxW, 10.5),
-      ipText: n.ip || '',
-    }))
-    directBottom = Math.max(directBottom, iconTop + iconH + 28)
-    directBlocks.push({
-      coreId: c.node.id,
-      color: c.color,
-      spineX,
-      spineTop: topY,
-      spineBottom: railY,
-      label: `直连 ${nodes.length} 台`,
-      labelX: c.x + c.w - 10,
-      labelY: topY + 17,
-      rails,
-      icons,
-    })
+  // 每组末端设备按数量自适应列数：少量保持单行，大量自动折行避免画布超宽
+  const colsFor = (count) => {
+    if (count <= 10) return Math.max(1, count)
+    return Math.min(16, Math.max(2, Math.ceil(Math.sqrt(count * 1.3))))
   }
-  if (directRight + marginX > width) width = directRight + marginX
+  const rowCols = rowsRaw.map((r) => colsFor(r.children.length))
+  const maxCols = Math.max(1, ...rowCols)
+  let width = Math.max(1180, accessStartX + maxCols * cellW + 68 + marginX)
+  // 核心卡片超过 6 台时自动折成多行
+  const coreCols = Math.min(6, Math.max(1, cores.length))
+  const coreRows = Math.max(1, Math.ceil(cores.length / coreCols))
+  const coreRowW = Math.min(cores.length, coreCols) * tierCardW + Math.max(0, Math.min(cores.length, coreCols) - 1) * tierGap
+  width = Math.max(width, coreRowW + marginX * 2)
+  const coreCards = cores.map((n, i) => {
+    const rowIdx = Math.floor(i / coreCols)
+    const colIdx = i % coreCols
+    const rowCount = Math.min(coreCols, cores.length - rowIdx * coreCols)
+    const rowW = rowCount * tierCardW + Math.max(0, rowCount - 1) * tierGap
+    const startX = Math.max(marginX, (width - rowW) / 2)
+    return {
+      node: n,
+      x: startX + colIdx * (tierCardW + tierGap),
+      y: tierY + rowIdx * (tierCardH + tierGapY),
+      w: tierCardW,
+      h: tierCardH,
+      rowIdx,
+      color: colorOfCore.get(n.id),
+      nameLines: wrapLinesPx(n.label || n.ip || n.id, 166, 2, 13.5, true),
+    }
+  })
+  const coreBox = new Map(coreCards.map((c) => [c.node.id, c]))
+  const tierBottom = tierY + (coreRows - 1) * (tierCardH + tierGapY) + tierCardH
+
+  // 核心折行时，直连设备改为独立分组行展示，避免与下一排核心卡片重叠
+  if (coreRows > 1) {
+    for (const c of coreCards) {
+      const nodes = directByCore.get(c.node.id) || []
+      if (!nodes.length) continue
+      rowsRaw.push({
+        node: null,
+        groupLabel: `${c.node.label || c.node.ip} 直连设备`,
+        groupSub: '直连核心 / 未归属汇聚的设备',
+        coreId: c.node.id,
+        busCoreId: '',
+        color: c.color,
+        children: [...nodes].sort(byName),
+      })
+      rowCols.push(colsFor(nodes.length))
+    }
+    width = Math.max(width, accessStartX + Math.max(1, ...rowCols) * cellW + 68 + marginX)
+  }
+
+  // 直连核心的设备：挂在所属核心卡片下方，按数量自动折行，多个核心顺延错开
+  const directBlocks = []
+  let directBottom = tierBottom
+  if (coreRows === 1) {
+    let prevRight = -Infinity
+    for (const c of coreCards) {
+      const nodes = [...(directByCore.get(c.node.id) || [])].sort(byName)
+      if (!nodes.length) continue
+      const cols = colsFor(nodes.length)
+      const lines = Math.ceil(nodes.length / cols)
+      const startX = Math.max(c.x + 24, prevRight + 16)
+      const blockW = Math.min(nodes.length, cols) * cellW
+      prevRight = startX + blockW
+      if (prevRight + marginX > width) width = prevRight + marginX
+      const spineX = c.x + 10
+      const topY = tierBottom
+      const rails = []
+      const icons = []
+      for (let line = 0; line < lines; line += 1) {
+        const chunk = nodes.slice(line * cols, (line + 1) * cols)
+        const railY = topY + 22 + line * lineStride
+        const iconTop = railY + 12
+        const centers = chunk.map((_, idx) => startX + idx * cellW + cellW / 2)
+        rails.push({
+          x1: Math.min(spineX, centers[0]),
+          x2: Math.max(spineX, centers[centers.length - 1]),
+          y: railY,
+          drops: centers.map((cx) => ({ x: cx, y2: iconTop })),
+        })
+        chunk.forEach((n, idx) => {
+          icons.push({
+            node: n,
+            x: centers[idx] - iconW / 2,
+            cx: centers[idx],
+            y: iconTop,
+            fill: '#0a2436',
+            nameText: truncatePx(n.label || n.ip || '', labelMaxW, 10.5),
+            ipText: n.ip || '',
+          })
+        })
+      }
+      const lastRailY = rails[rails.length - 1].y
+      directBottom = Math.max(directBottom, lastRailY + 12 + iconH + 28)
+      directBlocks.push({
+        coreId: c.node.id,
+        color: c.color,
+        spineX,
+        spineTop: topY,
+        spineBottom: lastRailY,
+        label: `直连 ${nodes.length} 台`,
+        labelX: c.x + c.w - 10,
+        labelY: topY + 17,
+        rails,
+        icons,
+      })
+    }
+  }
 
   // 右侧台数对齐到画布右缘
   const countX = width - marginX - 46
@@ -672,6 +733,8 @@ function computeLayout(data, netName = '') {
     const a = coreBox.get(e.source)
     const b = coreBox.get(e.target)
     if (!a || !b || a === b) continue
+    // 仅首排核心卡片之间在上方走线；折行后的核心与首排链路不跨卡片绘制
+    if (a.rowIdx !== 0 || b.rowIdx !== 0) continue
     const [left, right] = a.x <= b.x ? [a, b] : [b, a]
     const key = `${left.node.id}|${right.node.id}`
     if (seenTierPairs.has(key)) continue
@@ -697,12 +760,13 @@ function computeLayout(data, netName = '') {
   })
 
   // 汇聚行布局（排在核心直连设备区域和核心总线通道下方）
-  const busRailBase = Math.max(tierY + tierCardH + 22, directBottom + 16)
+  const busRailBase = Math.max(tierBottom + 22, directBottom + 16)
   const railBase = busRailBase + Math.max(1, cores.length) * 9 + 14
   let cursorY = railBase
-  const rows = rowsRaw.map((r) => {
+  const rows = rowsRaw.map((r, ri) => {
     const count = r.children.length
-    const lines = Math.max(1, Math.ceil(count / maxCols))
+    const cols = rowCols[ri] || maxCols
+    const lines = Math.max(1, Math.ceil(count / cols))
     const rowH = Math.max(86, 14 + lines * lineStride)
     const y = cursorY
     cursorY += rowH + 14
@@ -711,7 +775,7 @@ function computeLayout(data, netName = '') {
     const rails = []
     const children = []
     for (let line = 0; line < lines; line += 1) {
-      const chunk = r.children.slice(line * maxCols, (line + 1) * maxCols)
+      const chunk = r.children.slice(line * cols, (line + 1) * cols)
       const railY = y + 8 + line * lineStride
       const iconTop = railY + 14
       const firstX = accessStartX
@@ -751,27 +815,27 @@ function computeLayout(data, netName = '') {
   })
 
   // 核心到汇聚的彩色总线
+  // 核心到汇聚的彩色总线：仅绘制真实相邻的核心；汇聚折行/多核心行时走左侧通道
   const aggRowByCore = new Map()
   for (const r of rows) {
-    if (!r.node) continue
-    const cid = r.coreId || cores[0]?.id
-    if (!aggRowByCore.has(cid)) aggRowByCore.set(cid, [])
-    aggRowByCore.get(cid).push(r)
+    if (!r.node || !r.busCoreId) continue
+    if (!aggRowByCore.has(r.busCoreId)) aggRowByCore.set(r.busCoreId, [])
+    aggRowByCore.get(r.busCoreId).push(r)
   }
   const buses = []
   cores.forEach((c, i) => {
     const related = aggRowByCore.get(c.id) || []
     if (!related.length) return
     const card = coreBox.get(c.id)
+    if (!card) return
     const busX = 16 + i * 11
-    const railY = busRailBase + i * 8
     const lastY = Math.max(...related.map((r) => r.y + r.h / 2))
-    const startX = card ? card.x + 10 : marginX
-    const startY = tierY + tierCardH
+    const startX = card.x + 10
+    const startY = card.y + card.h
     const color = colorOfCore.get(c.id) || '#22d3ee'
     buses.push({
       color,
-      trunk: `M ${startX} ${startY} V ${railY} H ${busX} V ${lastY}`,
+      trunk: `M ${startX} ${startY} H ${busX} V ${lastY}`,
       branches: related.map((r) => ({
         x1: busX,
         x2: r.x,
@@ -780,21 +844,31 @@ function computeLayout(data, netName = '') {
     })
   })
 
-  const aggCount = aggs.length
-  const accessCount = allNodes.filter((n) => !coreIds.has(n.id) && !aggIds.has(n.id)).length
+  const aggCount = hubs.length
+  const accessCount = allNodes.length - cores.length - aggCount
   const subtitleParts = [
     netName ? `网络：${netName}` : '',
-    `核心层 ${cores.length} 台`,
-    `汇聚层 ${aggCount} 台`,
-    `接入/其他 ${accessCount} 台`,
+    rootNode ? `根设备：${rootNode.label || rootNode.ip}` : '',
+    `核心/骨干 ${cores.length} 台`,
+    aggCount ? `汇聚 ${aggCount} 台` : '',
+    `末端 ${accessCount} 台`,
   ].filter(Boolean)
   const height = cursorY + 78
+  // 页脚图例按画布宽度截取，避免核心过多时重叠
+  const legendStep = 190
+  const legendMax = Math.max(1, Math.floor((width - marginX * 2 - 260) / legendStep) + 1)
+  const legend = cores.slice(0, legendMax).map((c, i) => ({
+    color: colorOfCore.get(c.id),
+    label: truncate(c.label || c.ip, 18),
+    x: marginX + i * legendStep,
+  }))
 
   return {
     width,
     height,
     marginX,
     cores: coreCards,
+    legend,
     tierLinks,
     directBlocks,
     buses,
@@ -830,10 +904,19 @@ function fitView() {
   const stage = stageRef.value
   const l = layout.value
   if (!stage || !l) return
-  const availW = Math.max(320, stage.clientWidth - 14)
-  const availH = Math.max(260, stage.clientHeight - 14)
+  const availW = Math.max(320, stage.clientWidth - 24)
+  const availH = Math.max(260, stage.clientHeight - 24)
   const scale = Math.min(availW / l.width, availH / l.height)
-  zoom.value = Math.max(0.35, Math.min(1.45, Math.round(scale * 100) / 100))
+  zoom.value = Math.max(0.15, Math.min(1.45, Math.floor(scale * 100) / 100))
+}
+
+function fitWidth() {
+  const stage = stageRef.value
+  const l = layout.value
+  if (!stage || !l) return
+  const availW = Math.max(320, stage.clientWidth - 24)
+  zoom.value = Math.max(0.15, Math.min(1.45, Math.floor((availW / l.width) * 100) / 100))
+  nextTick(() => { if (stageRef.value) stageRef.value.scrollLeft = 0 })
 }
 
 function refitAfterResize() {
@@ -888,7 +971,7 @@ function zoomIn() {
   zoom.value = Math.min(2.4, Math.round((zoom.value + 0.1) * 100) / 100)
 }
 function zoomOut() {
-  zoom.value = Math.max(0.3, Math.round((zoom.value - 0.1) * 100) / 100)
+  zoom.value = Math.max(0.15, Math.round((zoom.value - 0.1) * 100) / 100)
 }
 
 function onWheel(e) {
@@ -897,7 +980,7 @@ function onWheel(e) {
   hideRadial()
   const old = zoom.value
   const factor = e.deltaY > 0 ? 0.9 : 1.1
-  const next = Math.max(0.3, Math.min(2.4, Math.round(old * factor * 100) / 100))
+  const next = Math.max(0.15, Math.min(2.4, Math.round(old * factor * 100) / 100))
   if (next === old) return
   const rect = stage.getBoundingClientRect()
   const px = e.clientX - rect.left
