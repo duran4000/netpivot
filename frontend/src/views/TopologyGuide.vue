@@ -104,6 +104,41 @@
               </g>
             </g>
 
+            <!-- 核心直连设备：直接挂在所属核心卡片下方 -->
+            <g v-for="blk in layout.directBlocks" :key="'direct-' + blk.coreId">
+              <text :x="blk.labelX" :y="blk.labelY" fill="#7f9db8" font-size="10.5" text-anchor="end">{{ blk.label }}</text>
+              <line :x1="blk.spineX" :y1="blk.spineTop" :x2="blk.spineX" :y2="blk.spineBottom" :stroke="blk.color" stroke-width="1.7" />
+              <g v-for="(ln, li) in blk.rails" :key="'dr-' + li">
+                <line :x1="ln.x1" :y1="ln.y" :x2="ln.x2" :y2="ln.y" :stroke="blk.color" stroke-width="1.6" />
+                <line
+                  v-for="(d, di) in ln.drops" :key="'dd-' + di"
+                  :x1="d.x" :y1="ln.y" :x2="d.x" :y2="d.y2"
+                  :stroke="blk.color" stroke-width="1.4"
+                />
+              </g>
+              <g
+                v-for="ic in blk.icons"
+                :key="ic.node.id"
+                class="tg-clickable"
+                @click.stop="selectNode(ic.node)"
+              >
+                <title>{{ ic.node.label || ic.node.ip }} {{ ic.node.ip }}{{ ic.node.managed === false ? '（未纳管）' : '' }}</title>
+                <rect
+                  :x="ic.x" :y="ic.y" width="30" height="22" rx="4"
+                  :fill="ic.fill"
+                  :stroke="ic.node.managed === false ? '#64748b' : blk.color"
+                  :stroke-width="selectedId === ic.node.id ? 2.2 : 1.1"
+                  :stroke-dasharray="ic.node.managed === false ? '3 2' : ''"
+                />
+                <rect
+                  v-for="(slot, si) in slots" :key="si"
+                  :x="ic.x + slot.x * 0.86 + 1.2" :y="ic.y + slot.y * 0.86 + 1.4"
+                  width="4.2" height="3.4" rx="0.8"
+                  :fill="ic.node.managed === false ? '#64748b' : blk.color"
+                />
+              </g>
+            </g>
+
             <!-- 汇聚 + 接入设备行 -->
             <g v-for="(row, ri) in layout.rows" :key="'row-' + ri">
               <!-- 汇聚卡片 -->
@@ -394,14 +429,8 @@ function computeLayout(data, netName = '') {
     if (!directByCore.has(x.coreId)) directByCore.set(x.coreId, [])
     directByCore.get(x.coreId).push(x.node)
   }
-  const directGroups = [...directByCore.entries()].map(([cid, nodes], idx, arr) => ({
-    coreId: cid,
-    label: arr.length > 1 ? `核心直连设备 ${idx + 1}` : '核心直连设备',
-    sub: '仅直连核心、未经过汇聚的设备',
-    nodes,
-  }))
 
-  // 汇聚分组按名称自然排序，直连/未分组放在最后，避免顺序看起来随机
+  // 汇聚分组按名称自然排序，未分组放在最后，避免顺序看起来随机
   const rowsRaw = aggs
     .map((a) => {
       const neighbors = adj.get(a.id) || []
@@ -409,12 +438,6 @@ function computeLayout(data, netName = '') {
       return { node: a, groupLabel: '', groupSub: '', coreId, color: colorOfCore.get(coreId) || '#22d3ee', children: assigned.get(a.id) || [] }
     })
     .sort((a, b) => String(a.node.label || a.node.ip || '').localeCompare(String(b.node.label || b.node.ip || ''), 'zh', { numeric: true }))
-  for (const g of directGroups) {
-    rowsRaw.push({
-      node: null, groupLabel: g.label, groupSub: g.sub, coreId: g.coreId,
-      color: colorOfCore.get(g.coreId) || '#22d3ee', children: g.nodes,
-    })
-  }
   if (ungrouped.length) {
     rowsRaw.push({
       node: null, groupLabel: '未分组设备', groupSub: '未识别到核心/汇聚归属的设备',
@@ -451,6 +474,51 @@ function computeLayout(data, netName = '') {
     nameLines: wrapLinesPx(n.label || n.ip || n.id, 166, 2, 13.5, true),
   }))
   const coreBox = new Map(coreCards.map((c) => [c.node.id, c]))
+
+  // 直连核心的设备：直接挂在所属核心卡片下方（由核心卡片底部的彩色竖线引出），不再单独画伪分组
+  const directBlocks = []
+  let directBottom = tierY + tierCardH
+  const directCols = 5
+  const directStep = 44
+  for (const c of coreCards) {
+    const nodes = [...(directByCore.get(c.node.id) || [])]
+      .sort((a, b) => String(a.label || a.ip || '').localeCompare(String(b.label || b.ip || ''), 'zh', { numeric: true }))
+    if (!nodes.length) continue
+    const startX = c.x + 24
+    const spineX = c.x + 10
+    const topY = tierY + tierCardH
+    const lineCount = Math.ceil(nodes.length / directCols)
+    const rails = []
+    const icons = []
+    for (let line = 0; line < lineCount; line += 1) {
+      const chunk = nodes.slice(line * directCols, (line + 1) * directCols)
+      const railY = topY + 22 + line * (iconH + 14)
+      const iconTop = railY + 12
+      const lastCenter = startX + (chunk.length - 1) * directStep + iconW / 2
+      rails.push({
+        x1: spineX,
+        x2: lastCenter,
+        y: railY,
+        drops: chunk.map((_, idx) => ({ x: startX + idx * directStep + iconW / 2, y2: iconTop })),
+      })
+      chunk.forEach((n, idx) => {
+        icons.push({ node: n, x: startX + idx * directStep, y: iconTop, fill: '#0a2436' })
+      })
+      directBottom = Math.max(directBottom, iconTop + iconH)
+    }
+    directBlocks.push({
+      coreId: c.node.id,
+      color: c.color,
+      spineX,
+      spineTop: topY,
+      spineBottom: rails[rails.length - 1].y,
+      label: `直连 ${nodes.length} 台`,
+      labelX: c.x + c.w - 10,
+      labelY: topY + 17,
+      rails,
+      icons,
+    })
+  }
 
   // 接入图标在可用宽度内均匀铺开，右侧台数对齐到画布右缘
   const countX = width - marginX - 46
@@ -491,8 +559,9 @@ function computeLayout(data, netName = '') {
     }
   })
 
-  // 汇聚行布局
-  const railBase = tierY + tierCardH + 26 + Math.max(1, cores.length) * 9 + 14
+  // 汇聚行布局（排在核心直连设备区域和核心总线通道下方）
+  const busRailBase = Math.max(tierY + tierCardH + 22, directBottom + 16)
+  const railBase = busRailBase + Math.max(1, cores.length) * 9 + 14
   let cursorY = railBase
   const rows = rowsRaw.map((r) => {
     const count = r.children.length
@@ -558,9 +627,9 @@ function computeLayout(data, netName = '') {
     if (!related.length) return
     const card = coreBox.get(c.id)
     const busX = 16 + i * 11
-    const railY = tierY + tierCardH + 22 + i * 8
+    const railY = busRailBase + i * 8
     const lastY = Math.max(...related.map((r) => r.y + r.h / 2))
-    const startX = card ? card.x + card.w / 2 : marginX
+    const startX = card ? card.x + 10 : marginX
     const startY = tierY + tierCardH
     const color = colorOfCore.get(c.id) || '#22d3ee'
     buses.push({
@@ -590,6 +659,7 @@ function computeLayout(data, netName = '') {
     marginX,
     cores: coreCards,
     tierLinks,
+    directBlocks,
     buses,
     rows,
     subtitle: subtitleParts.join(' · '),
