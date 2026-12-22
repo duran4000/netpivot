@@ -74,12 +74,10 @@ function registerNodeShape() {
       nameText: {
         refX: 0.5, refY: 0.34, textAnchor: 'middle', textVerticalAnchor: 'middle',
         fontSize: 11.5, fontWeight: 600, fill: '#111827',
-        textWrap: { width: 134, height: 16, ellipsis: true },
       },
       ipText: {
         refX: 0.5, refY: 0.68, textAnchor: 'middle', textVerticalAnchor: 'middle',
         fontSize: 10, fill: '#475569',
-        textWrap: { width: 134, height: 14, ellipsis: true },
       },
     },
   })
@@ -90,10 +88,18 @@ function nodeIpText(n) {
   return ips.join(' / ') || (n.managed ? '' : '未纳管')
 }
 
+function textWidthPx(text) {
+  const s = String(text || '')
+  let w = 0
+  for (const ch of s) w += ch.charCodeAt(0) > 255 ? 11.5 : 6.9
+  return w
+}
+
 function nodeSize(n) {
-  const text = `${n.label || ''} ${nodeIpText(n)}`
-  const long = String(n.label || '').length > 18 || (n.attachedIps || []).length > 1 || text.length > 30
-  return { width: long ? 180 : 148, height: 54 }
+  const name = String(n.label || n.ip || n.id || '')
+  const ips = nodeIpText(n)
+  const width = Math.max(148, Math.min(360, Math.max(textWidthPx(name), textWidthPx(ips)) + 28))
+  return { width: Math.round(width), height: 54 }
 }
 
 function nodeBaseStroke(n) {
