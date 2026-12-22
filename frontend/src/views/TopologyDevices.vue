@@ -2,13 +2,10 @@
   <div class="topology-view">
     <div v-if="displayGraph" class="toolbar-row toolbar-card card card-pad">
       <el-radio-group v-model="layout" size="small">
-        <el-radio-button value="TB" title="纵向层次布局（树形紧凑排布，自动避免连线交叉）">纵向</el-radio-button>
-        <el-radio-button value="LR" title="横向层次布局（树形紧凑排布，自动避免连线交叉）">横向</el-radio-button>
-        <el-radio-button value="cose" title="力导向布局">力导向</el-radio-button>
-        <el-radio-button value="concentric" title="同心圆布局">同心圆</el-radio-button>
-        <el-radio-button value="circle" title="环形布局">环形</el-radio-button>
-        <el-radio-button value="grid" title="网格布局">网格</el-radio-button>
+        <el-radio-button value="TB" title="纵向层次布局（自动分层，减少连线交叉）">纵向</el-radio-button>
+        <el-radio-button value="LR" title="横向层次布局（自动分层，减少连线交叉）">横向</el-radio-button>
       </el-radio-group>
+      <el-button size="small" @click="autoLayout">自动布局</el-button>
       <el-input v-model="search" placeholder="搜索设备名称 / IP" clearable size="default" style="width: 180px"
         @keyup.enter="doSearch" @clear="doSearch">
         <template #prefix><el-icon><Search /></el-icon></template>
@@ -374,6 +371,12 @@ const graph = ref(null)
 const loading = ref(false)
 const layout = ref('TB')
 const search = ref('')
+
+function autoLayout() {
+  graphRef.value?.runLayout?.(layout.value)
+  ElMessage.success('已重新执行自动布局')
+}
+
 async function doSearch() {
   await nextTick()
   const text = String(search.value || '').trim()

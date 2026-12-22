@@ -119,6 +119,47 @@ function floorOf(n) {
   return m ? `${parseInt(m[1], 10)}F` : '其他'
 }
 
+// 防止节点框重叠：对重叠的节点对沿重叠较小的方向推开，保证最小间距
+function resolveOverlaps(nodes, pos, gap = 22) {
+  const boxes = () => nodes.map((n) => {
+    const s = nodeSize(n)
+    const p = pos[n.id] || { x: 0, y: 0 }
+    pos[n.id] = p
+    return { id: n.id, x: p.x, y: p.y, w: s.width, h: s.height }
+  })
+  for (let iter = 0; iter < 10; iter += 1) {
+    const list = boxes()
+    let moved = false
+    for (let i = 0; i < list.length; i += 1) {
+      for (let j = i + 1; j < list.length; j += 1) {
+        const a = list[i]
+        const b = list[j]
+        const ox = Math.min(a.x + a.w + gap, b.x + b.w + gap) - Math.max(a.x, b.x)
+        const oy = Math.min(a.y + a.h + gap, b.y + b.h + gap) - Math.max(a.y, b.y)
+        if (ox <= 0 || oy <= 0) continue
+        moved = true
+        if (ox < oy) {
+          const dir = (a.x + a.w / 2 <= b.x + b.w / 2) ? -1 : 1
+          a.x += dir * (ox / 2 + 1)
+          b.x -= dir * (ox / 2 + 1)
+        } else {
+          const dir = (a.y + a.h / 2 <= b.y + b.h / 2) ? -1 : 1
+          a.y += dir * (oy / 2 + 1)
+          b.y -= dir * (oy / 2 + 1)
+        }
+        pos[a.id] = { x: a.x, y: a.y }
+        pos[b.id] = { x: b.x, y: b.y }
+      }
+    }
+    if (!moved) break
+  }
+  for (const n of nodes) {
+    const p = pos[n.id]
+    if (p) pos[n.id] = { x: Math.round(p.x), y: Math.round(p.y) }
+  }
+  return pos
+}
+
 function computePositions(nodes, edges, layoutName) {
   const pos = {}
   if (!nodes.length) return pos
@@ -144,7 +185,7 @@ function computePositions(nodes, edges, layoutName) {
       })
       y += Math.ceil(members.length / cols) * 86 + 36
     }
-    return pos
+    return resolveOverlaps(nodes, pos)
   }
 
   if (layoutName === 'circle') {
@@ -153,15 +194,15 @@ function computePositions(nodes, edges, layoutName) {
       const a = (Math.PI * 2 * i) / nodes.length
       pos[n.id] = { x: Math.round(r + Math.sin(a) * r), y: Math.round(r - Math.cos(a) * r) }
     })
-    return pos
+    return resolveOverlaps(nodes, pos)
   }
 
   if (layoutName === 'grid') {
     const cols = Math.max(1, Math.ceil(Math.sqrt(nodes.length)))
     nodes.forEach((n, i) => {
-      pos[n.id] = { x: (i % cols) * 210, y: Math.floor(i / cols) * 90 }
+      pos[n.id] = { x: (i % cols) * 230, y: Math.floor(i / cols) * 100 }
     })
-    return pos
+    return resolveOverlaps(nodes, pos)
   }
 
   if (layoutName === 'concentric') {
@@ -187,10 +228,13 @@ function computePositions(nodes, edges, layoutName) {
   const rankdir = layoutName === 'LR' ? 'LR' : 'TB'
   g.setGraph({
     rankdir,
-    nodesep: layoutName === 'cose' ? 54 : (rankdir === 'LR' ? 54 : 40),
-    ranksep: layoutName === 'cose' ? 130 : (rankdir === 'LR' ? 130 : 96),
-    marginx: 36,
-    marginy: 36,
+    // 增大层间距/节点间距，使用 network-simplex 减少长边交叉，降低节点与连线重叠
+    nodesep: rankdir === 'LR' ? 46 : 52,
+    ranksep: rankdir === 'LR' ? 140 : 112,
+    ranker: 'network-simplex',
+    acyclicer: 'greedy',
+    marginx: 40,
+    marginy: 40,
   })
   g.setDefaultEdgeLabel(() => ({}))
   for (const n of nodes) {
@@ -212,7 +256,7 @@ function computePositions(nodes, edges, layoutName) {
     const s = sizeOf(n)
     pos[n.id] = { x: Math.round(info.x - s.width / 2), y: Math.round(info.y - s.height / 2) }
   }
-  return pos
+  return resolveOverlaps(nodes, pos)
 }
 
 function edgeLabelText(e) {
@@ -329,7 +373,7 @@ function initGraph() {
         source: e.source,
         target: e.target,
         data: { raw: e },
-        router: { name: 'manhattan', args: { padding: 14 } },
+        router: { name: 'manhattan', args: { padding: 18 } },
         connector: { name: 'rounded', args: { radius: 6 } },
         attrs: {
           line: {
