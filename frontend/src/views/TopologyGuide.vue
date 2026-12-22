@@ -768,7 +768,8 @@ function computeLayout(data, netName = '') {
       const blockW = Math.min(nodes.length, cols) * cellW
       prevRight = startX + blockW
       if (prevRight + marginX > width) width = prevRight + marginX
-      const spineX = c.x + 10
+      // 与其它连接线保持一致，从核心卡片底边正中引出
+      const spineX = c.x + c.w / 2
       const topY = tierBottom
       const rails = []
       const icons = []
@@ -933,10 +934,12 @@ function computeLayout(data, netName = '') {
     if (!card) return
     const busX = 16 + i * 11
     const lastY = Math.max(...related.map((r) => r.y + r.h / 2))
+    const startX = card.x + card.w / 2
+    const startY = card.y + card.h
     buses.push({
       color: colorOfCore.get(c.id) || '#22d3ee',
       inferred: related.every((r) => r.inferred),
-      trunk: `M ${card.x + 10} ${card.y + card.h} H ${busX} V ${lastY}`,
+      trunk: `M ${startX} ${startY} V ${startY + 8} H ${busX} V ${lastY}`,
       branches: related.map((r) => ({
         x1: busX,
         x2: r.x,
