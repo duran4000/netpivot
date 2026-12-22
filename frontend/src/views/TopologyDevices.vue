@@ -9,9 +9,11 @@
         <el-radio-button value="circle" title="环形布局">环形</el-radio-button>
         <el-radio-button value="grid" title="网格布局">网格</el-radio-button>
       </el-radio-group>
-      <el-input v-model="search" placeholder="搜索设备名称 / IP" clearable size="default" style="width: 180px">
+      <el-input v-model="search" placeholder="搜索设备名称 / IP" clearable size="default" style="width: 180px"
+        @keyup.enter="doSearch" @clear="doSearch">
         <template #prefix><el-icon><Search /></el-icon></template>
       </el-input>
+      <el-button :icon="Search" @click="doSearch">搜索</el-button>
       <el-checkbox v-model="showUnmanaged">未纳管设备</el-checkbox>
       <el-checkbox v-model="showEdgeLabels">端口标签</el-checkbox>
       <el-checkbox v-model="groupByFloor" :disabled="Boolean(historyView)">按楼层分组</el-checkbox>
@@ -371,6 +373,15 @@ const graph = ref(null)
 const loading = ref(false)
 const layout = ref('TB')
 const search = ref('')
+async function doSearch() {
+  await nextTick()
+  const text = String(search.value || '').trim()
+  const res = graphRef.value?.searchNow?.()
+  if (!text) return
+  const count = Number(res?.count || 0)
+  if (count > 0) ElMessage.success(`匹配 ${count} 台设备，已定位到：${res?.label || text}`)
+  else ElMessage.warning(`未找到匹配「${text}」的设备`)
+}
 const showUnmanaged = ref(false)
 const showEdgeLabels = ref(true)
 const groupByFloor = ref(false)

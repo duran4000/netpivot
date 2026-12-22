@@ -28,9 +28,11 @@
       <span v-if="connectMode" class="muted" style="font-size: 12px; color: #0ea5e9">
         从一台设备的端口按住拖拽到另一台设备的端口即可建立手工链路
       </span>
-      <el-input v-model="search" placeholder="搜索设备 / IP / 端口 / 描述 / 对端" clearable style="width: 240px">
+      <el-input v-model="search" placeholder="搜索设备 / IP / 端口 / 描述 / 对端" clearable style="width: 240px"
+        @keyup.enter="doSearch" @clear="doSearch">
         <template #prefix><el-icon><Search /></el-icon></template>
       </el-input>
+      <el-button :icon="Search" @click="doSearch">搜索</el-button>
       <el-checkbox v-model="showUnmanaged">未纳管设备</el-checkbox>
       <template v-if="canManage">
         <el-button size="small" :loading="savingLayout" @click="saveLayout">保存布局</el-button>
@@ -318,6 +320,14 @@ const wall = ref<WallData | null>(null)
 const loading = ref(false)
 const direction = ref<'TB' | 'LR'>('TB')
 const search = ref('')
+function doSearch() {
+  const text = String(search.value || '').trim()
+  const res = canvasRef.value?.searchNow?.()
+  if (!text) return
+  const count = Number(res?.count || 0)
+  if (count > 0) ElMessage.success(`匹配 ${count} 台设备，已定位到：${res?.label || text}`)
+  else ElMessage.warning(`未找到匹配「${text}」的设备、端口或对端`)
+}
 const showUnmanaged = ref(false)
 const selectedNode = ref<DeviceSpec | null>(null)
 const selectedEdge = ref<LinkSpec | null>(null)

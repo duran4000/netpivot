@@ -615,10 +615,10 @@ function hasHl() {
 }
 
 function applySearch() {
-  if (!cy) return
+  if (!cy) return { count: 0, label: '' }
   cy.nodes().removeClass('search-hit')
   const text = (props.search || '').trim().toLowerCase()
-  if (!text) return
+  if (!text) return { count: 0, label: '' }
   const matched = cy.nodes().filter((n) => {
     const raw = n.data('raw') || {}
     return String(raw.label || '').toLowerCase().includes(text)
@@ -627,10 +627,13 @@ function applySearch() {
       || String(raw.model || '').toLowerCase().includes(text)
   })
   matched.addClass('search-hit')
+  let label = ''
   if (matched.length) {
     const first = matched.first()
+    label = String(first.data('raw')?.label || first.data('raw')?.ip || '')
     cy.animate({ center: { eles: first }, zoom: Math.max(cy.zoom(), 1.0) }, { duration: 250 })
   }
+  return { count: matched.length, label }
 }
 
 function getCy() {
@@ -662,7 +665,7 @@ function exportSvgString() {
   return cy.svg({ full: true, scale: 1 })
 }
 
-defineExpose({ getCy, fit, runLayout, getPositions, exportPngDataUrl, exportSvgString })
+defineExpose({ getCy, fit, runLayout, getPositions, exportPngDataUrl, exportSvgString, searchNow: applySearch })
 
 let resizeTimer = null
 function onWindowResize() {

@@ -1363,6 +1363,7 @@ function disposeGraph() {
     graph.dispose()
     graph = null
   }
+  if (minimapRef.value) minimapRef.value.innerHTML = ''
   history = null
 }
 
@@ -1410,16 +1411,6 @@ function initGraph() {
   graph.use(history)
   graph.use(new Snapline({ enabled: true }))
   graph.use(new Export())
-  if (minimapRef.value) {
-    graph.use(new MiniMap({
-      container: minimapRef.value,
-      width: 184,
-      height: 124,
-      padding: 8,
-      scalable: true,
-    }))
-  }
-
   graph.batchUpdate(() => {
     for (const d of devices) {
       const p = positions[d.id] || { x: 0, y: 0 }
@@ -1460,17 +1451,40 @@ function initGraph() {
   applyHighlights()
   requestAnimationFrame(() => {
     fit()
+    installMinimap()
     emit('ready')
   })
+}
+
+// 内容渲染完成后再挂载缩略图，确保缩略图能拿到完整的节点/链路模型
+function installMinimap() {
+  if (!graph || !minimapRef.value || minimapRef.value.childElementCount > 0) return
+  graph.use(new MiniMap({
+    container: minimapRef.value,
+    width: 184,
+    height: 124,
+    padding: 8,
+    scalable: true,
+  }))
+}
+
+function searchNow() {
+  const text = (props.search || '').trim().toLowerCase()
+  if (selectedNodeId || selectedEdgeId) clearSelection()
+  applyHighlights()
+  if (!graph || !text) return { count: 0, label: '' }
+  const hits = devices.filter((d) => deviceMatchesQuery(d, text))
+  if (hits.length) focusNode(hits[0].id)
+  return { count: hits.length, label: hits[0]?.label || '' }
 }
 
 watch(
   () => props.search,
   (q) => {
-    applyHighlights()
-    if (!graph) return
     const text = (q || '').trim().toLowerCase()
-    if (!text || selectedNodeId || selectedEdgeId) return
+    if (text && (selectedNodeId || selectedEdgeId)) clearSelection()
+    applyHighlights()
+    if (!graph || !text) return
     const hit = devices.find((d) => deviceMatchesQuery(d, text))
     if (hit) focusNode(hit.id)
   },
@@ -1542,6 +1556,7 @@ defineExpose({
   zoomOut,
   zoomReset,
   autoLayout,
+  searchNow,
   getPositions,
   clearSelection: clearSelectionFromOutside,
   focusNode,
