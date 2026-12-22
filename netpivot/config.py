@@ -25,6 +25,7 @@ DEFAULT_SNAPSHOT_ROOT = str(SNAPSHOT_ROOT_DEFAULT)
 SETTINGS_DEFAULTS: dict[str, str] = {
     "snapshot_root": DEFAULT_SNAPSHOT_ROOT,
     "auto_enable_lldp": "false",
+    "collect_max_workers": "16",
     "llm_config": "{}",
     "report_enabled": "false",
     "report_time": "08:00",

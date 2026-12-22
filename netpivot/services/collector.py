@@ -440,9 +440,15 @@ def _collect_one(dev: dict[str, Any], out_dir: Path, abstract_commands: list[str
 
 
 def run_collection(task_id: str, network_name: str, profile_key: str = "full_snapshot",
-                   device_ips: list[str] | None = None, max_workers: int = 8,
+                   device_ips: list[str] | None = None, max_workers: int | None = None,
                    backup_task_id: int = 0) -> dict[str, Any]:
-    """执行一次采集，日志/进度写入 task_manager。"""
+    """执行一次采集，日志/进度写入 task_manager。未指定并发时读取系统设置（默认 16）。"""
+    if max_workers is None:
+        try:
+            max_workers = int(float(str(db.get_setting("collect_max_workers", "16")).strip()))
+        except (TypeError, ValueError):
+            max_workers = 16
+    max_workers = max(1, min(128, int(max_workers)))
     log = lambda lvl, msg: task_manager.log(task_id, msg, lvl)  # noqa: E731
     profile = V.COMMAND_PROFILES.get(profile_key)
     if not profile:

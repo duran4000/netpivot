@@ -73,9 +73,15 @@ def overview():
 @router.get("/settings")
 def get_settings():
     llm = db.get_json_setting("llm_config", {}) or {}
+    try:
+        collect_max_workers = int(float(str(db.get_setting("collect_max_workers", "16"))))
+    except (TypeError, ValueError):
+        collect_max_workers = 16
+    collect_max_workers = max(1, min(128, collect_max_workers))
     return {
         "snapshot_root": str(sync.get_snapshot_root()),
         "auto_enable_lldp": db.get_setting("auto_enable_lldp", "false").lower() == "true",
+        "collect_max_workers": collect_max_workers,
         "llm_config": {
             "api_base": llm.get("api_base", ""),
             "api_key": llm.get("api_key", ""),
@@ -95,6 +101,14 @@ def update_settings(payload: dict[str, Any] = Body(...)):
         db.set_setting("snapshot_root", root)
     if "auto_enable_lldp" in payload:
         db.set_setting("auto_enable_lldp", "true" if payload["auto_enable_lldp"] else "false")
+    if "collect_max_workers" in payload:
+        try:
+            workers = int(payload["collect_max_workers"])
+        except (TypeError, ValueError) as exc:
+            raise HTTPException(400, "采集并发数量必须为整数") from exc
+        if workers < 1 or workers > 128:
+            raise HTTPException(400, "采集并发数量需在 1~128 之间")
+        db.set_setting("collect_max_workers", str(workers))
     if "llm_config" in payload and isinstance(payload["llm_config"], dict):
         current = db.get_json_setting("llm_config", {}) or {}
         current.update(payload["llm_config"])

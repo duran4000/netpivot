@@ -20,6 +20,10 @@
             <el-switch v-model="general.auto_enable_lldp" />
             <span class="hint" style="margin-left: 10px">开启后采集时会尝试进入系统视图执行 lldp enable（会修改设备配置，请谨慎使用）</span>
           </el-form-item>
+          <el-form-item label="采集并发数量">
+            <el-input-number v-model="general.collect_max_workers" :min="1" :max="128" :step="1" />
+            <span class="hint" style="margin-left: 10px">同时采集的设备数量，默认 16；数值越大采集越快，但可能增加设备与网络压力</span>
+          </el-form-item>
           <el-form-item>
             <el-button type="primary" :loading="general.saving" @click="saveGeneral">保存通用设置</el-button>
           </el-form-item>
@@ -303,7 +307,7 @@ const tab = ref('general')
 const networks = computed(() => appState.networks || [])
 const callbackUrl = computed(() => `${window.location.origin}/wecom/callback`)
 
-const general = reactive({ snapshot_root: '', auto_enable_lldp: false, saving: false })
+const general = reactive({ snapshot_root: '', auto_enable_lldp: false, collect_max_workers: 16, saving: false })
 const llm = reactive({ api_base: '', api_key: '', model: '', system_prompt: '', saving: false, testing: false, testResult: null })
 const templates = ref([])
 const wecom = reactive({
@@ -497,6 +501,7 @@ async function loadAll() {
     ])
     general.snapshot_root = s.snapshot_root
     general.auto_enable_lldp = !!s.auto_enable_lldp
+    general.collect_max_workers = Number(s.collect_max_workers) > 0 ? Number(s.collect_max_workers) : 16
     Object.assign(llm, s.llm_config || {})
     Object.assign(wecom, w)
     Object.assign(remote, r)
@@ -514,7 +519,11 @@ async function loadAll() {
 async function saveGeneral() {
   general.saving = true
   try {
-    await put('/api/settings', { snapshot_root: general.snapshot_root, auto_enable_lldp: general.auto_enable_lldp })
+    await put('/api/settings', {
+      snapshot_root: general.snapshot_root,
+      auto_enable_lldp: general.auto_enable_lldp,
+      collect_max_workers: general.collect_max_workers,
+    })
     ElMessage.success('已保存')
     refreshOverview().catch(() => {})
     loadAll()

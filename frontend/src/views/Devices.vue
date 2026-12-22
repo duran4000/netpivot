@@ -697,7 +697,7 @@ async function importDiscovered() {
   if (!rows.length) return
   const lines = ['ip,name,vendor,device_type,description,network']
   for (const r of rows) {
-    lines.push(`${r.ip},${r.ip},huawei,access,自动发现（开放端口 ${(r.ports || []).join('/')}）,${net}`)
+    lines.push(`${r.ip},${r.ip},huawei,unknown,自动发现（开放端口 ${(r.ports || []).join('/')}）,${net}`)
   }
   try {
     const res = await post('/api/assets/devices/import', { csv: lines.join('\n'), network: net })
