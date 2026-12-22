@@ -396,10 +396,10 @@ function classifyEdgeRoutes() {
     const dr = rb - ra
     let plan
     if (mode === 'curve') {
-      plan = { type: 'curve' }
+      plan = { type: 'curve', ra, rb, a, b, idx }
     } else if (mode === 'auto' && Math.abs(dr) <= 1 && curveSafe(a, b)) {
       // 自动模式：不遮挡设备的相邻/同层链路使用平滑曲线
-      plan = { type: 'curve' }
+      plan = { type: 'curve', ra, rb, a, b, idx }
     } else if (ra === rb) {
       plan = { type: 'orth', kind: 'same', ra, rb, a, b, idx }
     } else if (Math.abs(dr) === 1) {
@@ -409,7 +409,7 @@ function classifyEdgeRoutes() {
     }
     // 手工/补充长链路用曲线也需避开中间设备
     if (mode === 'auto' && raw.manual && plan.type === 'orth' && plan.kind === 'adj' && curveSafe(a, b)) {
-      plan = { type: 'curve' }
+      plan = { type: 'curve', ra, rb, a, b, idx }
     }
     plans.push({ e, ...plan })
   })
@@ -468,11 +468,41 @@ function classifyEdgeRoutes() {
     }
   }
 
+  const setAnchors = (e, a, b, sideA, sideB) => {
+    e.setSource({ cell: a.id, anchor: sideA })
+    e.setTarget({ cell: b.id, anchor: sideB })
+  }
+
   for (const p of plans) {
     const { e, a, b, idx } = p
     if (p.type === 'curve') {
+      // 纯曲线按布局方向固定出入边：纵向布局从上下边出入，横向布局从左右边出入，形成自然 S 曲线
+      const sameRank = p.ra === p.rb
+      let sideA
+      let sideB
+      let curveDir
+      if (horizontal) {
+        curveDir = sameRank ? 'V' : 'H'
+        if (sameRank) {
+          sideA = b.cy >= a.cy ? 'bottom' : 'top'
+          sideB = b.cy >= a.cy ? 'top' : 'bottom'
+        } else {
+          sideA = b.cx >= a.cx ? 'right' : 'left'
+          sideB = b.cx >= a.cx ? 'left' : 'right'
+        }
+      } else {
+        curveDir = sameRank ? 'H' : 'V'
+        if (sameRank) {
+          sideA = b.cx >= a.cx ? 'right' : 'left'
+          sideB = b.cx >= a.cx ? 'left' : 'right'
+        } else {
+          sideA = b.cy >= a.cy ? 'bottom' : 'top'
+          sideB = b.cy >= a.cy ? 'top' : 'bottom'
+        }
+      }
+      setAnchors(e, a, b, sideA, sideB)
       e.setRouter({ name: 'normal' })
-      e.setConnector({ name: 'smooth' })
+      e.setConnector({ name: 'smooth', args: { direction: curveDir } })
       e.setVertices([])
       continue
     }
@@ -485,6 +515,7 @@ function classifyEdgeRoutes() {
         const useTop = (a.cy + b.cy) / 2 < (gMinTop + gMaxBottom) / 2
         const stagger = 22 + (idx % 6) * 14
         const gy = useTop ? gMinTop - stagger : gMaxBottom + stagger
+        setAnchors(e, a, b, right ? 'right' : 'left', right ? 'left' : 'right')
         vertices = [
           { x: Math.round(outX), y: Math.round(a.cy) },
           { x: Math.round(outX), y: Math.round(gy) },
@@ -498,6 +529,7 @@ function classifyEdgeRoutes() {
         const useLeft = (a.cx + b.cx) / 2 < (gMinLeft + gMaxRight) / 2
         const stagger = 22 + (idx % 6) * 14
         const gx = useLeft ? gMinLeft - stagger : gMaxRight + stagger
+        setAnchors(e, a, b, down ? 'bottom' : 'top', down ? 'top' : 'bottom')
         vertices = [
           { x: Math.round(a.cx), y: Math.round(outY) },
           { x: Math.round(gx), y: Math.round(outY) },
@@ -508,11 +540,13 @@ function classifyEdgeRoutes() {
     } else if (p.kind === 'same') {
       const lane = p.lane != null ? p.lane : (horizontal ? rankBounds[p.ra].minLeft - 24 : rankBounds[p.ra].minTop - 24)
       if (horizontal) {
+        setAnchors(e, a, b, 'left', 'left')
         vertices = [
           { x: Math.round(lane), y: Math.round(a.cy) },
           { x: Math.round(lane), y: Math.round(b.cy) },
         ]
       } else {
+        setAnchors(e, a, b, 'top', 'top')
         vertices = [
           { x: Math.round(a.cx), y: Math.round(lane) },
           { x: Math.round(b.cx), y: Math.round(lane) },
@@ -521,25 +555,27 @@ function classifyEdgeRoutes() {
     } else {
       // 相邻层：在两层之间的空白通道走折线
       const lane = p.lane
-      if (lane != null) {
-        if (horizontal) {
+      const down = p.rb > p.ra
+      if (horizontal) {
+        setAnchors(e, a, b, down ? 'right' : 'left', down ? 'left' : 'right')
+        if (lane != null) {
           vertices = [
             { x: Math.round(lane), y: Math.round(a.cy) },
             { x: Math.round(lane), y: Math.round(b.cy) },
           ]
         } else {
-          vertices = [
-            { x: Math.round(a.cx), y: Math.round(lane) },
-            { x: Math.round(b.cx), y: Math.round(lane) },
-          ]
-        }
-      } else {
-        const down = p.rb > p.ra
-        if (horizontal) {
           const laneX = down ? (a.right + b.left) / 2 : (b.right + a.left) / 2
           vertices = [
             { x: Math.round(laneX), y: Math.round(a.cy) },
             { x: Math.round(laneX), y: Math.round(b.cy) },
+          ]
+        }
+      } else {
+        setAnchors(e, a, b, down ? 'bottom' : 'top', down ? 'top' : 'bottom')
+        if (lane != null) {
+          vertices = [
+            { x: Math.round(a.cx), y: Math.round(lane) },
+            { x: Math.round(b.cx), y: Math.round(lane) },
           ]
         } else {
           const laneY = down ? (a.bottom + b.top) / 2 : (b.bottom + a.top) / 2
