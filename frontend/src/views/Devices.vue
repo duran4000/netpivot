@@ -120,7 +120,16 @@
         </div>
         <el-table v-if="networks.length" :data="networks" size="small" v-loading="loading">
           <el-table-column prop="name" label="网络名称" min-width="140" />
-          <el-table-column prop="description" label="描述" min-width="180" show-overflow-tooltip />
+          <el-table-column prop="description" label="描述" min-width="160" show-overflow-tooltip />
+          <el-table-column label="根设备" min-width="190" show-overflow-tooltip>
+            <template #default="{ row }">
+              <template v-if="row.root_ip">
+                <span>{{ row.root_name || row.root_ip }}</span>
+                <span class="mono muted"> {{ row.root_ip }}</span>
+              </template>
+              <span v-else class="muted">未设置</span>
+            </template>
+          </el-table-column>
           <el-table-column prop="device_count" label="纳管设备" width="90" />
           <el-table-column prop="parsed_devices" label="已解析设备" width="96" />
           <el-table-column label="快照目录" width="90">
@@ -180,10 +189,20 @@
     </el-tabs>
 
     <!-- 网络弹窗 -->
-    <el-dialog v-model="netDialog.visible" :title="netDialog.form.id ? '编辑网络' : '新建网络'" width="440px">
+    <el-dialog v-model="netDialog.visible" :title="netDialog.form.id ? '编辑网络' : '新建网络'" width="460px">
       <el-form label-width="90px">
         <el-form-item label="网络名称"><el-input v-model="netDialog.form.name" placeholder="例如 OA" /></el-form-item>
         <el-form-item label="描述"><el-input v-model="netDialog.form.description" type="textarea" :rows="2" /></el-form-item>
+        <el-form-item label="根设备">
+          <el-select v-model="netDialog.form.root_ip" filterable clearable :disabled="!netDialog.form.id"
+            placeholder="可不设置，留空则按设备角色自动分层" style="width: 100%">
+            <el-option v-for="d in netDialog.deviceOptions" :key="d.ip"
+              :label="`${d.alias || d.name || d.ip} (${d.ip})`" :value="d.ip" />
+          </el-select>
+          <div class="muted" style="font-size: 12px; line-height: 1.5; margin-top: 4px">
+            网络拓扑以该设备为根进行分层布局，终端追踪也以它为参照展示接入路径；请先保存网络并添加设备后再设置。
+          </div>
+        </el-form-item>
       </el-form>
       <template #footer>
         <el-button @click="netDialog.visible = false">取消</el-button>
@@ -490,7 +509,7 @@ const vendorOptions = [
   { value: 'linux', label: 'Linux' },
 ]
 
-const netDialog = reactive({ visible: false, saving: false, form: {} })
+const netDialog = reactive({ visible: false, saving: false, form: {}, deviceOptions: [] })
 const deviceDialog = reactive({ visible: false, saving: false, form: {} })
 const credDialog = reactive({ visible: false, saving: false, form: {} })
 const csvDlg = reactive({ visible: false, saving: false, text: '', result: null })
@@ -826,9 +845,18 @@ async function loadDevices() {
   }
 }
 
-function openNetDialog(row) {
-  netDialog.form = row ? { ...row } : { name: '', description: '' }
+async function openNetDialog(row) {
+  netDialog.form = row ? { ...row, root_ip: row.root_ip || '' } : { name: '', description: '', root_ip: '' }
+  netDialog.deviceOptions = []
   netDialog.visible = true
+  if (row?.id) {
+    try {
+      const list = await get(`/api/devices${qs({ network_id: row.id })}`)
+      netDialog.deviceOptions = (list || []).filter((d) => d.ip && !d.parent_ip)
+    } catch {
+      netDialog.deviceOptions = []
+    }
+  }
 }
 async function saveNetwork() {
   if (!String(netDialog.form.name || '').trim()) {

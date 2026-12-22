@@ -254,8 +254,12 @@ function textWidthPx(text) {
   return w
 }
 
+function nodeNameText(n) {
+  return `${n.isRoot ? '★ ' : ''}${n.label || n.ip || n.id || ''}`
+}
+
 function nodeSize(n) {
-  const name = String(n.label || n.ip || n.id || '')
+  const name = String(nodeNameText(n))
   const ips = nodeIpText(n)
   const width = Math.max(148, Math.min(360, Math.max(textWidthPx(name), textWidthPx(ips)) + 28))
   return { width: Math.round(width), height: 54 }
@@ -388,6 +392,31 @@ function computePositions(nodes, edges, layoutName) {
     return pos
   }
 
+  // 网络根设备：分层布局以根设备为起点，从其向外按 BFS 层级展开（未设置根时保持原有连线方向）
+  const rootNode = nodes.find((n) => n.isRoot)
+    || (props.graph?.root?.ip ? nodes.find((n) => n.ip === props.graph.root.ip) : null)
+    || null
+  const bfsDepth = new Map()
+  if (rootNode) {
+    const rootAdj = new Map(nodes.map((n) => [n.id, []]))
+    for (const e of edges) {
+      if (!rootAdj.has(e.source) || !rootAdj.has(e.target) || e.source === e.target) continue
+      rootAdj.get(e.source).push(e.target)
+      rootAdj.get(e.target).push(e.source)
+    }
+    const queue = [rootNode.id]
+    bfsDepth.set(rootNode.id, 0)
+    while (queue.length) {
+      const cur = queue.shift()
+      for (const nb of rootAdj.get(cur) || []) {
+        if (!bfsDepth.has(nb)) {
+          bfsDepth.set(nb, bfsDepth.get(cur) + 1)
+          queue.push(nb)
+        }
+      }
+    }
+  }
+
   // TB / LR / cose 统一使用 dagre 分层布局，正交连线更整齐
   const g = new dagre.graphlib.Graph({ multigraph: false })
   const rankdir = layoutName === 'LR' ? 'LR' : 'TB'
@@ -412,7 +441,16 @@ function computePositions(nodes, edges, layoutName) {
     const pair = e.source < e.target ? `${e.source}|${e.target}` : `${e.target}|${e.source}`
     if (seen.has(pair)) continue
     seen.add(pair)
-    g.setEdge(e.source, e.target, { minlen: 1, weight: 1 })
+    let source = e.source
+    let target = e.target
+    // 把无向链路统一成从根向外的方向，让根设备处于顶层/最左层
+    if (rootNode && bfsDepth.has(e.source) && bfsDepth.has(e.target)) {
+      if (bfsDepth.get(e.source) > bfsDepth.get(e.target)) {
+        source = e.target
+        target = e.source
+      }
+    }
+    g.setEdge(source, target, { minlen: 1, weight: 1 })
   }
   dagre.layout(g)
   for (const n of nodes) {
@@ -874,7 +912,7 @@ function initGraph() {
             strokeWidth: n.managed ? 2 : 1.5,
             strokeDasharray: n.managed ? '' : '5 3',
           },
-          nameText: { text: n.label || n.ip || n.id },
+          nameText: { text: nodeNameText(n) },
           ipText: { text: nodeIpText(n) },
         },
       })
@@ -1034,8 +1072,9 @@ function applyVisualState() {
     const isSel = n.id === selectedNodeId
     const dim = (props.focus && hasHls && !isHl) || (Boolean(searchText) && !isSearch)
     n.attr('body/fill', nodeBaseFill(raw))
-    n.attr('body/stroke', isSel ? '#2563eb' : isSearch ? '#f59e0b' : isHl ? nodeColor.get(n.id) : nodeBaseStroke(raw))
-    n.attr('body/strokeWidth', isSel || isSearch || isHl ? 4 : (raw.managed ? 2 : 1.5))
+    n.attr('body/stroke', isSel ? '#2563eb' : isSearch ? '#f59e0b' : isHl ? nodeColor.get(n.id)
+      : raw.isRoot ? '#2563eb' : nodeBaseStroke(raw))
+    n.attr('body/strokeWidth', isSel || isSearch || isHl ? 4 : raw.isRoot ? 3.2 : (raw.managed ? 2 : 1.5))
     n.attr('body/strokeDasharray', raw.managed ? '' : '5 3')
     n.attr('body/opacity', dim ? 0.22 : 1)
     n.attr('nameText/opacity', dim ? 0.25 : 1)

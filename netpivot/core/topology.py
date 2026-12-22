@@ -73,6 +73,17 @@ def load_configured_roles(network: str) -> dict[str, str]:
     return {r["ip"]: (r["device_type"] or "") for r in rows}
 
 
+def get_network_root_ip(network: str) -> str:
+    """网络配置的根设备 IP；未配置返回空字符串。"""
+    if not network:
+        return ""
+    try:
+        row = db.query_one("SELECT root_ip FROM networks WHERE name = ?", (network,))
+    except Exception:  # noqa: BLE001
+        return ""
+    return str((row or {}).get("root_ip") or "").strip()
+
+
 def _attached_ip_map() -> dict[str, str]:
     """附属 IP -> 主 IP 映射。"""
     try:
@@ -405,8 +416,24 @@ def build_graph(network: str) -> dict[str, Any]:
             n["attachedIps"] = sorted(set(kids), key=_ip_sort_key)
 
     node_list = sorted(nodes.values(), key=lambda n: (not n["managed"], n["label"].lower()))
+
+    # 网络根设备：拓扑以该设备为根进行分层与连线排布
+    root_info: dict[str, Any] | None = None
+    configured_root = canonical_ip(get_network_root_ip(network))
+    if configured_root:
+        root_node = next(
+            (n for n in node_list if n.get("managed") and (n.get("ip") or "") == configured_root),
+            None,
+        )
+        if root_node:
+            root_node["isRoot"] = True
+            root_info = {"id": root_node["id"], "ip": root_node["ip"], "label": root_node["label"]}
+        else:
+            root_info = {"id": "", "ip": configured_root, "label": ""}
+
     return {
         "network": network,
+        "root": root_info,
         "nodes": node_list,
         "edges": edges,
         "stats": {

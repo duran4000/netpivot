@@ -242,6 +242,16 @@ def find_terminal(query: str, network: str | None = None) -> list[dict[str, Any]
     except Exception:  # noqa: BLE001
         dev_roles = {}
 
+    # 网络配置的根设备：层级与路径判断以根设备为参照
+    root_by_network: dict[str, str] = {}
+    try:
+        for r in db.query("SELECT name, root_ip FROM networks"):
+            rip = (r.get("root_ip") or "").strip()
+            if rip:
+                root_by_network[r.get("name") or ""] = rip
+    except Exception:  # noqa: BLE001
+        root_by_network = {}
+
     # 人工补充链路（跨传输电路）也纳入拓扑连通性，使被传输设备隔开的纳管设备可正常计算层级/路径
     try:
         if network:
@@ -314,6 +324,10 @@ def find_terminal(query: str, network: str | None = None) -> list[dict[str, Any]
                         role_score.get(dev_roles.get((net_k, ip_k), ""), 0),
                     ),
                 )
+            # 网络设置了根设备且与当前分量连通时，优先以根设备为基准计算层级
+            configured_root = root_by_network.get(net_k, "")
+            if configured_root and configured_root in comp:
+                root = configured_root
             depths[root] = 0
             q2 = deque([root])
             while q2:
@@ -578,6 +592,7 @@ def find_terminal(query: str, network: str | None = None) -> list[dict[str, Any]
 
     for r in results:
         r.update(_lookup_user(r.get("network") or "", r.get("target_ip") or "", r.get("target_mac") or ""))
+        r["root_ip"] = root_by_network.get(r.get("network") or "", "")
 
     results.sort(key=_rank)
     return results
@@ -1164,6 +1179,12 @@ def network_overview() -> list[dict[str, Any]]:
         last_parsed = db.query_one(
             "SELECT MAX(updated_at) AS t FROM device_assets WHERE network_name = ?", (name,)
         )["t"] or ""
-        result.append({"network": name, "devices": assets, "lldp": lldp, "arp": arp, "mac": mac,
+        net_row = db.query_one(
+            "SELECT id, description, root_ip FROM networks WHERE name = ?", (name,)
+        ) or {}
+        result.append({"network": name, "id": net_row.get("id"),
+                       "description": net_row.get("description") or "",
+                       "root_ip": (net_row.get("root_ip") or "").strip(),
+                       "devices": assets, "lldp": lldp, "arp": arp, "mac": mac,
                        "last_parsed": last_parsed})
     return result

@@ -78,6 +78,7 @@ const STYLE = [
   { selector: 'node.role-unknown', style: { 'background-color': '#dee2e6', 'border-color': '#868e96', 'color': '#111827' } },
   { selector: 'node.role-terminal', style: { 'background-color': '#0ea5e9', 'border-color': '#0369a1', 'color': '#ffffff', 'border-width': 3, 'width': 140, 'height': 50 } },
   { selector: 'node.unmanaged', style: { 'shape': 'rectangle', 'background-color': '#ffffff', 'border-style': 'dashed', 'border-color': '#868e96', 'color': '#374151', 'width': 126, 'height': 42 } },
+  { selector: 'node.root', style: { 'border-width': 4, 'border-color': '#2563eb' } },
   { selector: 'node.has-attached', style: { 'width': 178, 'text-max-width': 164 } },
   { selector: 'node.search-hit', style: { 'border-color': '#f59e0b', 'border-width': 5, 'border-style': 'solid' } },
   {
@@ -140,7 +141,8 @@ function nodeLabel(n) {
   // 主 IP 后附带附属 IP（不单独成节点）
   const ips = [n.ip, ...(n.attachedIps || [])].filter(Boolean)
   const sub = ips.length ? ips.join(' / ') : role
-  return n.managed ? `${n.label}\n${sub}` : `${n.label}\n${sub || '未纳管'}`
+  const name = `${n.isRoot ? '★ ' : ''}${n.label || n.ip || n.id || ''}`
+  return n.managed ? `${name}\n${sub}` : `${name}\n${sub || '未纳管'}`
 }
 
 function edgeLabel(e) {
@@ -189,6 +191,7 @@ function buildElements() {
   for (const n of visibleNodes) {
     const classes = [`role-${n.role || 'unknown'}`]
     if (!n.managed) classes.push('unmanaged')
+    if (n.isRoot) classes.push('root')
     if (n.attachedIps && n.attachedIps.length) classes.push('has-attached')
     const data = {
       id: n.id, label: nodeLabel(n), ip: n.ip || '', role: n.role || 'unknown',
@@ -240,7 +243,7 @@ function nodeBoxSize(n) {
   return { w: 132, h: 48 }
 }
 
-function computeTidyLayout(nodes, edges) {
+function computeTidyLayout(nodes, edges, rootHint = null) {
   const nodeMap = new Map(nodes.map((n) => [n.id(), n]))
   const adj = new Map()
   for (const id of nodeMap.keys()) adj.set(id, new Set())
@@ -282,17 +285,26 @@ function computeTidyLayout(nodes, edges) {
       compLayouts.push({ positions: new Map([[comp[0], { x: 0, y: 0 }]]), w: sizeOf(comp[0]).w, h: sizeOf(comp[0]).h })
       continue
     }
-    // 选根：优先已纳管、高层级角色（core/aggregation），其次度数
-    let root = comp[0]
-    let best = -Infinity
-    for (const id of comp) {
-      const n = nodeMap.get(id)
-      const raw = n.data('raw') || {}
-      const role = String(raw.role || n.data('role') || '').toLowerCase()
-      const score = (n.hasClass('unmanaged') ? 0 : 10000) + (ROLE_RANK[role] ?? 0) * 1000 + adj.get(id).size * 10
-      if (score > best) {
-        best = score
-        root = id
+    // 选根：网络配置的根设备优先；否则已纳管、高层级角色（core/aggregation），其次度数
+    let root = null
+    if (rootHint && (rootHint.id || rootHint.ip)) {
+      root = comp.find((id) => {
+        const raw = nodeMap.get(id).data('raw') || {}
+        return (rootHint.id && rootHint.id === id) || (rootHint.ip && raw.ip === rootHint.ip)
+      }) || null
+    }
+    if (!root) {
+      root = comp[0]
+      let best = -Infinity
+      for (const id of comp) {
+        const n = nodeMap.get(id)
+        const raw = n.data('raw') || {}
+        const role = String(raw.role || n.data('role') || '').toLowerCase()
+        const score = (n.hasClass('unmanaged') ? 0 : 10000) + (ROLE_RANK[role] ?? 0) * 1000 + adj.get(id).size * 10
+        if (score > best) {
+          best = score
+          root = id
+        }
       }
     }
     // BFS 生成树（按角色/名称排序，保证确定性）
@@ -448,7 +460,7 @@ function runLayeredLayout(direction = 'TB') {
   const nodes = cy.nodes().filter((n) => !n.hasClass('group-box'))
   const edges = cy.edges().filter((e) => !e.source().hasClass('group-box') && !e.target().hasClass('group-box'))
   if (!nodes.length) return
-  const pos = computeTidyLayout(nodes, edges)
+  const pos = computeTidyLayout(nodes, edges, props.graph?.root || null)
   const horiz = direction === 'LR'
   cy.batch(() => {
     for (const [id, p] of pos.entries()) {

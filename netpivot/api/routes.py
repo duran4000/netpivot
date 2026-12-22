@@ -221,6 +221,41 @@ def delete_credential(cid: int):
 
 
 # ================= 网络 =================
+def _network_root_name(root_ip: str) -> str:
+    ip = (root_ip or "").strip()
+    if not ip:
+        return ""
+    dev = db.query_one("SELECT alias, name FROM devices WHERE ip = ?", (ip,)) or {}
+    asset = db.query_one(
+        "SELECT hostname FROM device_assets WHERE device_ip = ? ORDER BY updated_at DESC LIMIT 1",
+        (ip,),
+    ) or {}
+    return ((dev.get("alias") or "").strip() or (asset.get("hostname") or "").strip()
+            or (dev.get("name") or "").strip() or ip)
+
+
+def _attach_network_root(row: dict[str, Any]) -> dict[str, Any]:
+    root_ip = str(row.get("root_ip") or "").strip()
+    row["root_ip"] = root_ip
+    row["root_name"] = _network_root_name(root_ip) if root_ip else ""
+    return row
+
+
+def _validate_network_root_ip(network_id: int, value: Any) -> str:
+    ip = str(value or "").strip()
+    if not ip:
+        return ""
+    row = db.query_one(
+        """SELECT d.ip FROM devices d
+           JOIN network_devices nd ON nd.device_id = d.id
+           WHERE nd.network_id = ? AND d.ip = ? AND COALESCE(d.parent_ip, '') = ''""",
+        (network_id, ip),
+    )
+    if not row:
+        raise HTTPException(400, "根设备必须是该网络下的独立设备（不能是附属 IP）")
+    return ip
+
+
 @router.get("/networks")
 def list_networks():
     nets = db.query("SELECT * FROM networks ORDER BY name")
@@ -231,6 +266,7 @@ def list_networks():
         n["device_count"] = int(st.get("device_count", 0))
         n["parsed_devices"] = int(st.get("parsed_devices", 0))
         n["on_disk"] = n["name"] in disk
+        _attach_network_root(n)
     # 常用网络（设备多的）排在前面，default 默认网络放最后
     order = {name: i for i, name in enumerate(db.sort_network_names([n["name"] for n in nets], stats))}
     nets.sort(key=lambda n: order.get(n["name"], 9999))
@@ -242,6 +278,8 @@ def create_network(payload: dict[str, Any] = Body(...)):
     name = (payload.get("name") or "").strip()
     if not name:
         raise HTTPException(400, "网络名称不能为空")
+    if str(payload.get("root_ip") or "").strip():
+        raise HTTPException(400, "请先创建网络并添加设备后再设置根设备")
     try:
         nid = db.execute("INSERT INTO networks(name, description) VALUES (?,?)", (name, payload.get("description", "")))
     except Exception as exc:  # noqa: BLE001
@@ -249,21 +287,28 @@ def create_network(payload: dict[str, Any] = Body(...)):
     net_dir = sync.get_snapshot_root() / name
     net_dir.mkdir(parents=True, exist_ok=True)
     audit.log("新增网络", name, payload.get("description", ""))
-    return db.query_one("SELECT * FROM networks WHERE id = ?", (nid,))
+    return _attach_network_root(db.query_one("SELECT * FROM networks WHERE id = ?", (nid,)))
 
 
 @router.put("/networks/{nid}")
 def update_network(nid: int, payload: dict[str, Any] = Body(...)):
-    row = db.query_one("SELECT name FROM networks WHERE id = ?", (nid,)) or {}
-    new_name = (payload.get("name") or "").strip()
+    existing = db.query_one("SELECT * FROM networks WHERE id = ?", (nid,)) or {}
+    if not existing:
+        raise HTTPException(404, "网络不存在")
+    new_name = str(payload.get("name", existing.get("name") or "")).strip()
     if not new_name:
         raise HTTPException(400, "网络名称不能为空")
-    if row.get("name") == db.DEFAULT_NETWORK and new_name != db.DEFAULT_NETWORK:
+    if existing.get("name") == db.DEFAULT_NETWORK and new_name != db.DEFAULT_NETWORK:
         raise HTTPException(400, "默认网络 default 不可重命名（用于承载未指定归属的设备）")
-    db.execute("UPDATE networks SET name=?, description=? WHERE id=?",
-               (new_name, payload.get("description", ""), nid))
-    audit.log("修改网络", new_name or f"#{nid}", "")
-    return db.query_one("SELECT * FROM networks WHERE id = ?", (nid,))
+    description = payload.get("description", existing.get("description") or "")
+    if "root_ip" in payload:
+        root_ip = _validate_network_root_ip(nid, payload.get("root_ip"))
+    else:
+        root_ip = str(existing.get("root_ip") or "").strip()
+    db.execute("UPDATE networks SET name=?, description=?, root_ip=? WHERE id=?",
+               (new_name, description, root_ip, nid))
+    audit.log("修改网络", new_name or f"#{nid}", f"根设备 {root_ip}" if root_ip else "")
+    return _attach_network_root(db.query_one("SELECT * FROM networks WHERE id = ?", (nid,)))
 
 
 @router.delete("/networks/{nid}")
@@ -412,8 +457,18 @@ def update_device(did: int, payload: dict[str, Any] = Body(...)):
         # 主设备 IP 变更时，附属 IP 指向同步更新
         if old_ip and old_ip != ip:
             conn.execute("UPDATE devices SET parent_ip = ? WHERE parent_ip = ?", (ip, old_ip))
+            conn.execute("UPDATE networks SET root_ip = ? WHERE root_ip = ?", (ip, old_ip))
+        # 被标记为附属 IP 的设备不再作为根设备
+        if parent_ip:
+            conn.execute("UPDATE networks SET root_ip = '' WHERE root_ip = ?", (ip,))
     if "network_ids" in payload:
         _set_device_networks(did, payload.get("network_ids") or [])
+        # 设备移出网络后，清空该网络失效的根设备配置
+        db.execute(
+            """UPDATE networks SET root_ip = '' WHERE root_ip = ?
+               AND id NOT IN (SELECT nd.network_id FROM network_devices nd WHERE nd.device_id = ?)""",
+            (ip, did),
+        )
     audit.log("修改设备", payload.get("name") or ip,
               f"IP {ip}" + (f"，所属主设备 {parent_ip}" if parent_ip else ""))
     return {"ok": True}
@@ -426,6 +481,7 @@ def delete_device(did: int):
     if row.get("ip"):
         # 主设备被删除后，其附属 IP 恢复为独立设备
         db.execute("UPDATE devices SET parent_ip = '' WHERE parent_ip = ?", (row.get("ip"),))
+        db.execute("UPDATE networks SET root_ip = '' WHERE root_ip = ?", (row.get("ip"),))
     audit.log("删除设备", row.get("name") or row.get("ip") or f"#{did}", f"IP {row.get('ip', '')}")
     return {"ok": True}
 
@@ -440,6 +496,9 @@ def batch_devices(payload: dict[str, Any] = Body(...)):
     audit_args: tuple[str, str, str] | None = None
     with db.session() as conn:
         if action == "delete":
+            for r in conn.execute(f"SELECT ip FROM devices WHERE id IN ({ph})", ids).fetchall():
+                if r["ip"]:
+                    conn.execute("UPDATE networks SET root_ip = '' WHERE root_ip = ?", (r["ip"],))
             conn.execute(f"DELETE FROM devices WHERE id IN ({ph})", ids)
         elif action == "lock":
             conn.execute(f"UPDATE devices SET is_locked=? WHERE id IN ({ph})",

@@ -23,6 +23,9 @@
         <el-button size="small" :loading="savingLayout" :disabled="groupByFloor" @click="saveLayout">保存布局</el-button>
         <el-button v-if="hasSavedLayout" size="small" text type="warning" @click="resetLayout">重置布局</el-button>
       </template>
+      <el-tag v-if="currentRoot" size="small" type="primary" effect="plain" title="网络拓扑与终端追踪均以该根设备为基准">
+        ★ 根设备：{{ currentRoot.label || currentRoot.ip }}
+      </el-tag>
       <div class="flex1"></div>
       <el-button size="small" type="success" plain @click="openCompare">拓扑对比</el-button>
       <el-select v-model="selectedRun" size="small" placeholder="历史批次回溯" style="width: 190px" @change="onSelectRun">
@@ -119,6 +122,7 @@
             <el-tag size="small" :type="selectedNode.managed ? 'success' : 'info'">
               {{ selectedNode.managed ? '已纳管' : '未纳管' }}
             </el-tag>
+            <el-tag v-if="selectedNode.isRoot" size="small" type="primary" effect="dark">根设备</el-tag>
           </div>
           <el-descriptions :column="1" size="small" border>
             <el-descriptions-item label="IP">{{ selectedNode.ip || '-' }}</el-descriptions-item>
@@ -145,6 +149,14 @@
             <el-button v-if="selectedNode.ip" size="small" plain @click="goDiagnose(selectedNode.ip)">一键排障诊断</el-button>
             <el-button size="small" type="warning" plain :loading="impactLoading" @click="simulateNode(selectedNode)">
               {{ impactResult ? '重新单点模拟' : '单点宕机模拟' }}
+            </el-button>
+            <el-button v-if="canManage && selectedNode.managed && selectedNode.ip && !selectedNode.isRoot"
+              size="small" plain type="primary" :loading="rootSaving" @click="setRootDevice(selectedNode.ip)">
+              设为网络根设备
+            </el-button>
+            <el-button v-if="canManage && selectedNode.isRoot"
+              size="small" plain :loading="rootSaving" @click="setRootDevice('')">
+              取消网络根设备
             </el-button>
           </div>
 
@@ -409,6 +421,13 @@ const groupByFloor = ref(false)
 const selectedNode = ref(null)
 const selectedEdge = ref(null)
 const graphRef = ref(null)
+const rootSaving = ref(false)
+const currentNetMeta = computed(() => (appState.networks || []).find((n) => n.network === network.value) || null)
+const currentRoot = computed(() => {
+  const r = graph.value?.root
+  if (!r || (!r.ip && !r.label)) return null
+  return r
+})
 const roleColors = ROLE_COLORS
 const roleLabels = ROLE_LABELS
 
@@ -723,6 +742,29 @@ async function onSelectRun(val) {
     historyView.value = null
   } finally {
     loading.value = false
+  }
+}
+
+async function setRootDevice(ip) {
+  const meta = currentNetMeta.value
+  if (!meta?.id) {
+    ElMessage.warning('未找到当前网络信息，请刷新页面后重试')
+    return
+  }
+  rootSaving.value = true
+  try {
+    await put(`/api/networks/${meta.id}`, { root_ip: ip || '' })
+    ElMessage.success(ip ? '已设为网络根设备' : '已取消网络根设备')
+    await refreshOverview()
+    await loadGraph()
+    if (ip) {
+      const hit = (graph.value?.nodes || []).find((n) => n.ip === ip)
+      if (hit) selectedNode.value = hit
+    }
+  } catch (e) {
+    ElMessage.error(e.message || String(e))
+  } finally {
+    rootSaving.value = false
   }
 }
 

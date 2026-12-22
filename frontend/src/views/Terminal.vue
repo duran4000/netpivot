@@ -138,6 +138,12 @@
               <span class="sum-label">端口信息</span>
               <span class="sum-value">{{ [selected.port_status, selected.port_speed, selected.port_desc].filter(Boolean).join(' · ') }}</span>
             </div>
+            <div class="sum-item" v-if="rootInfo">
+              <span class="sum-label">根设备</span>
+              <span class="sum-value">{{ rootInfo.label || rootInfo.ip }}</span>
+              <span v-if="rootInfo.label && rootInfo.ip" class="muted mono">{{ rootInfo.ip }}</span>
+              <el-tag size="small" effect="plain">接入路径基准</el-tag>
+            </div>
             <div class="sum-item" v-if="selected.neighbor_device">
               <span class="sum-label">LLDP 对端</span>
               <span class="sum-value">{{ selected.neighbor_device }}<span v-if="selected.neighbor_interface" class="mono"> {{ selected.neighbor_interface }}</span></span>
@@ -158,7 +164,7 @@
           <el-alert v-else-if="!selected.is_edge" type="warning" :closable="false" show-icon style="margin-bottom: 10px"
             title="该端口为与纳管设备互联的上联 / 互联端口或聚合口（非终端末端端口）；可点击其他定位结果查看实际接入端口。" />
           <el-alert v-else-if="selected.gateway_ip && pathNodeIds.length <= 1" type="info" :closable="false" show-icon style="margin-bottom: 10px"
-            :title="`网关设备 ${selected.gateway_name || selected.gateway_ip} 与接入交换机之间未找到 LLDP 拓扑路径，已直接高亮接入端口。`" />
+            :title="pathMissingText" />
 
           <div class="topo-wrap" v-loading="graphLoading">
             <TopologyGraph
@@ -353,9 +359,14 @@ const viewGraph = computed(() => {
   const hlLinks = []
   const pathIds = []
 
-  // 计算网关设备到接入交换机的 LLDP 拓扑最短路径
+  // 计算「根设备（未配置时回退网关）到接入交换机」的 LLDP 拓扑最短路径
   const gwNode = findNode(baseNodes, r.gateway_ip, r.gateway_name)
-  if (gwNode && gwNode.id !== swNode.id) {
+  const rootNode = findNode(baseNodes, base.root?.ip, base.root?.label)
+  const pathStart = rootNode || gwNode
+  const pathStartInfo = pathStart
+    ? { label: pathStart.label || pathStart.ip || '', ip: pathStart.ip || '', isRoot: Boolean(rootNode) }
+    : null
+  if (pathStart && pathStart.id !== swNode.id) {
     const adj = new Map()
     for (const e of baseEdges) {
       if (!adj.has(e.source)) adj.set(e.source, [])
@@ -363,8 +374,8 @@ const viewGraph = computed(() => {
       adj.get(e.source).push(e.target)
       adj.get(e.target).push(e.source)
     }
-    const prev = new Map([[gwNode.id, null]])
-    const queue = [gwNode.id]
+    const prev = new Map([[pathStart.id, null]])
+    const queue = [pathStart.id]
     while (queue.length && !prev.has(swNode.id)) {
       const cur = queue.shift()
       for (const nxt of adj.get(cur) || []) {
@@ -416,10 +427,24 @@ const viewGraph = computed(() => {
     graph: { ...base, nodes, edges },
     highlights: { nodes: hlNodes, links: hlLinks },
     pathIds,
+    pathStart: pathStartInfo,
   }
 })
 
 const pathNodeIds = computed(() => viewGraph.value?.pathIds || [])
+const rootInfo = computed(() => {
+  const r = graph.value?.root
+  if (!r || (!r.ip && !r.label)) return null
+  return r
+})
+const pathMissingText = computed(() => {
+  const start = viewGraph.value?.pathStart
+  const r = selected.value
+  if (start?.isRoot) {
+    return `根设备 ${start.label || start.ip} 与接入交换机之间未找到 LLDP 拓扑路径，已直接高亮接入端口。`
+  }
+  return `网关设备 ${r?.gateway_name || r?.gateway_ip || '-'} 与接入交换机之间未找到 LLDP 拓扑路径，已直接高亮接入端口。`
+})
 
 function runFromRoute() {
   const q = typeof route.query.q === 'string' ? route.query.q.trim() : ''

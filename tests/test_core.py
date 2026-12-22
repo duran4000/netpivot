@@ -592,6 +592,50 @@ class TopologyAndAnalysisTests(unittest.TestCase):
                 for table in ("device_assets", "lldp_neighbors", "arp_table", "mac_table"):
                     conn.execute(f"DELETE FROM {table} WHERE network_name = ?", (net,))
 
+    def test_network_root_device_reference(self):
+        net = "T_ROOT"
+        try:
+            with db.session() as conn:
+                conn.execute("DELETE FROM networks WHERE name = ?", (net,))
+                for table in ("device_assets", "lldp_neighbors", "arp_table", "mac_table"):
+                    conn.execute(f"DELETE FROM {table} WHERE network_name = ?", (net,))
+                conn.execute("INSERT INTO networks(name, description, root_ip) VALUES (?,?,?)",
+                             (net, "", "10.7.0.2"))
+                for ip, host in (("10.7.0.1", "CORE-GW"), ("10.7.0.2", "AGG-HJ"), ("10.7.0.3", "EDGE-1L")):
+                    conn.execute("""INSERT INTO device_assets(network_name, device_ip, hostname, vendor, model)
+                                    VALUES (?,?,?,'Huawei','S5335')""", (net, ip, host))
+                for dev, local, rname, rport, rip in (
+                    ("10.7.0.1", "GigabitEthernet0/0/1", "AGG-HJ", "GigabitEthernet0/0/1", "10.7.0.2"),
+                    ("10.7.0.2", "GigabitEthernet0/0/1", "CORE-GW", "GigabitEthernet0/0/1", "10.7.0.1"),
+                    ("10.7.0.2", "GigabitEthernet0/0/2", "EDGE-1L", "GigabitEthernet0/0/1", "10.7.0.3"),
+                    ("10.7.0.3", "GigabitEthernet0/0/1", "AGG-HJ", "GigabitEthernet0/0/2", "10.7.0.2"),
+                ):
+                    conn.execute("""INSERT INTO lldp_neighbors(network_name, device_ip, local_interface,
+                                    remote_device_name, remote_interface, remote_ip)
+                                    VALUES (?,?,?,?,?,?)""", (net, dev, local, rname, rport, rip))
+                conn.execute("""INSERT INTO arp_table(network_name, device_ip, ip_address, mac_address,
+                                interface, type, vlan) VALUES (?,'10.7.0.1','10.7.0.50','2cf0-5d46-540b',
+                                'GigabitEthernet0/0/1','Static','6')""", (net,))
+                conn.execute("""INSERT INTO mac_table(network_name, device_ip, mac_address, vlan, interface, type)
+                                VALUES (?,'10.7.0.1','2cf0-5d46-540b','6','GigabitEthernet0/0/1','dynamic')""", (net,))
+                conn.execute("""INSERT INTO mac_table(network_name, device_ip, mac_address, vlan, interface, type)
+                                VALUES (?,'10.7.0.3','2cf0-5d46-540b','6','GigabitEthernet0/0/8','static')""", (net,))
+            g = topology.build_graph(net)
+            self.assertEqual(g["root"]["ip"], "10.7.0.2")
+            root_nodes = [n for n in g["nodes"] if n.get("isRoot")]
+            self.assertEqual(len(root_nodes), 1)
+            self.assertEqual(root_nodes[0]["ip"], "10.7.0.2")
+            # 根设备为 AGG（10.7.0.2），EDGE-1L 层级为 1（默认以网关 CORE 为根则为 2）
+            res = analysis.find_terminal("10.7.0.50", net)
+            top = next(r for r in res if r["switch_name"] == "EDGE-1L")
+            self.assertEqual(top["topology_depth"], 1)
+            self.assertEqual(top["root_ip"], "10.7.0.2")
+        finally:
+            with db.session() as conn:
+                conn.execute("DELETE FROM networks WHERE name = ?", (net,))
+                for table in ("device_assets", "lldp_neighbors", "arp_table", "mac_table"):
+                    conn.execute(f"DELETE FROM {table} WHERE network_name = ?", (net,))
+
     def test_audit(self):
         a = analysis.audit("T")
         self.assertEqual(a["summary"]["bridges"], 1)
