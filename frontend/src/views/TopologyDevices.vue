@@ -85,7 +85,7 @@
 
     <div v-if="displayGraph" class="topo-body">
       <div class="card graph-wrap" v-loading="loading">
-        <TopologyGraph
+        <DeviceTopologyX6
           ref="graphRef"
           :graph="displayGraph"
           :layout="layout"
@@ -361,7 +361,7 @@ import { computed, nextTick, onMounted, reactive, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { Search, Download, ArrowDown, Promotion } from '@element-plus/icons-vue'
-import TopologyGraph from '../components/TopologyGraph.vue'
+import DeviceTopologyX6 from '../components/DeviceTopologyX6.vue'
 import { get, post, put, del, qs, shortPort, ROLE_COLORS, ROLE_LABELS } from '../api'
 import { appState, refreshOverview, setCurrentNetwork } from '../store'
 
@@ -696,7 +696,8 @@ async function onExportCommand(cmd) {
   if (cmd === 'png') {
     if (!cy) return
     try {
-      const dataUrl = graphRef.value.exportPngDataUrl(2)
+      const dataUrl = await graphRef.value.exportPngDataUrl(2)
+      if (!dataUrl) { ElMessage.warning('PNG 导出失败：画布为空'); return }
       const res = await post(`/api/topology/${encodeURIComponent(net)}/export`, { format: 'png', data: dataUrl })
       ElMessage.success(`PNG 已导出：${res.name}`)
     } catch (e) {
@@ -705,7 +706,8 @@ async function onExportCommand(cmd) {
   } else if (cmd === 'svg') {
     if (!cy) return
     try {
-      const svgStr = graphRef.value.exportSvgString()
+      const svgStr = await graphRef.value.exportSvgString()
+      if (!svgStr) { ElMessage.warning('SVG 导出失败：画布为空'); return }
       const b64 = btoa(unescape(encodeURIComponent(svgStr)))
       const res = await post(`/api/topology/${encodeURIComponent(net)}/export`, { format: 'svg', data: b64 })
       ElMessage.success(`SVG 已导出：${res.name}`)
@@ -974,7 +976,8 @@ onMounted(async () => {
   padding: 6px;
   overflow: hidden;
 }
-.graph-wrap > :deep(.cy-container) {
+.graph-wrap > :deep(.cy-container),
+.graph-wrap > :deep(.dt-wrap) {
   height: 100%;
   border: none;
 }
