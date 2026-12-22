@@ -63,6 +63,11 @@
               <line :x1="layout.marginX" y1="100" :x2="layout.width - layout.marginX" y2="100" stroke="#1e3a55" stroke-width="1" />
             </g>
 
+            <!-- 生成树之外的额外互联（环形 / 双上联 / 汇聚互联），细虚线置于卡片下方 -->
+            <g v-for="(el, i) in layout.extraLinks" :key="'xl-' + i">
+              <path :d="el.path" fill="none" stroke="#7dd3fc" stroke-width="1.1" stroke-dasharray="3 4" opacity="0.4" stroke-linecap="round" />
+            </g>
+
             <!-- 核心/汇聚层卡片 -->
             <g
               v-for="c in layout.cores"
@@ -92,10 +97,12 @@
             </g>
 
             <!-- 顶层设备之间的互联链路（卡片上方走线） -->
-            <g v-for="(l, i) in layout.tierLinks" :key="'tl-' + i">
-              <path :d="l.path" fill="none" stroke="#5eead4" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" opacity="0.85" />
-              <circle :cx="l.ax" :cy="l.y" r="2.6" fill="#5eead4" />
-              <circle :cx="l.bx" :cy="l.y" r="2.6" fill="#5eead4" />
+            <g :transform="`translate(${layout.topShift || 0}, 0)`">
+              <g v-for="(l, i) in layout.tierLinks" :key="'tl-' + i">
+                <path :d="l.path" fill="none" stroke="#5eead4" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" opacity="0.85" />
+                <circle :cx="l.ax" :cy="l.y" r="2.6" fill="#5eead4" />
+                <circle :cx="l.bx" :cy="l.y" r="2.6" fill="#5eead4" />
+              </g>
             </g>
 
             <!-- 核心到汇聚的彩色总线 -->
@@ -238,7 +245,7 @@
                 <line :x1="lg.x" :y1="layout.height - 29" :x2="lg.x + 34" :y2="layout.height - 29" :stroke="lg.color" stroke-width="2.4" />
                 <text :x="lg.x + 42" :y="layout.height - 25" fill="#8fb8d8" font-size="11.5">{{ lg.label }}</text>
               </g>
-              <text :x="layout.width - layout.marginX" :y="layout.height - 25" fill="#6f95b5" font-size="11.5" text-anchor="end">缩进连线为下级分组，小图标代表末端设备，虚线为按归属推断的上联</text>
+              <text :x="layout.width - layout.marginX" :y="layout.height - 25" fill="#6f95b5" font-size="11.5" text-anchor="end">缩进连线为下级分组，小图标代表末端设备，虚线为推断上联或环形/双上联等额外链路</text>
             </g>
           </svg>
         </div>
@@ -530,7 +537,32 @@ function computeLayout(data, netName = '') {
 
   let cores = allNodes.filter((n) => TIER_ROLES.has(n.role))
   if (!cores.length) {
-    cores = [...allNodes].sort((a, b) => degreeOf(b.id) - degreeOf(a.id)).slice(0, Math.min(2, allNodes.length))
+    // 没有角色信息时用拓扑中心（偏心度最小）识别核心，而不是简单取度数最高，避免把汇聚误当核心
+    const eccCache = new Map()
+    const eccOf = (startId) => {
+      if (eccCache.has(startId)) return eccCache.get(startId)
+      const dist = new Map([[startId, 0]])
+      const q = [startId]
+      let far = 0
+      while (q.length) {
+        const cur = q.shift()
+        const d = dist.get(cur)
+        if (d > far) far = d
+        for (const nb of adj.get(cur) || []) {
+          if (!dist.has(nb)) {
+            dist.set(nb, d + 1)
+            q.push(nb)
+          }
+        }
+      }
+      const val = far + (allNodes.length - dist.size)
+      eccCache.set(startId, val)
+      return val
+    }
+    const ranked = [...allNodes].sort((a, b) => eccOf(a.id) - eccOf(b.id) || degreeOf(b.id) - degreeOf(a.id) || byName(a, b))
+    const minEcc = eccOf(ranked[0].id)
+    cores = ranked.filter((n) => eccOf(n.id) === minEcc).slice(0, 2)
+    if (!cores.length) cores = ranked.slice(0, Math.min(2, allNodes.length))
   }
   // 根设备优先排在顶层首位；核心数量不再截断，超出时在几何阶段自动折行
   const rootHint = data.root || {}
@@ -634,7 +666,7 @@ function computeLayout(data, netName = '') {
 
   // 按真实层级递归生成分组行：父分组 → 子分组行 → 末端图标
   const rowDefs = []
-  const emit = (groupId, depth, parentRowId, attachCoreId, inferred) => {
+  const emit = (groupId, depth, parentRowId, attachCoreId, inferred, topId) => {
     const kids = childrenOf.get(groupId) || []
     const leaves = kids.filter((k) => !isGroup(k)).map((k) => nodeById.get(k)).sort(byName)
     const subs = kids.filter((k) => isGroup(k)).map((k) => nodeById.get(k)).sort(byName)
@@ -645,6 +677,7 @@ function computeLayout(data, netName = '') {
       groupSub: '',
       depth,
       parentRowId,
+      topId: topId || groupId,
       leaves,
       attachCoreId,
       inferred,
@@ -652,12 +685,12 @@ function computeLayout(data, netName = '') {
       subs: subs.map((s) => s.id),
     }
     rowDefs.push(def)
-    for (const s of def.subs) emit(s, depth + 1, def.id, '', false)
+    for (const s of def.subs) emit(s, depth + 1, def.id, '', false, def.topId)
   }
   for (const g of topGroupIds.map((id) => nodeById.get(id)).sort(byName)) {
     const pid = parentOf.get(g.id)
     const directCore = pid && coreIds.has(pid) ? pid : ''
-    emit(g.id, 0, null, directCore || fallbackCoreId, !directCore)
+    emit(g.id, 0, null, directCore || fallbackCoreId, !directCore, g.id)
   }
 
   const iconW = 30
@@ -726,6 +759,7 @@ function computeLayout(data, netName = '') {
         groupSub: '直连核心 / 未归属汇聚的设备',
         depth: 0,
         parentRowId: null,
+        topId: `direct-${c.node.id}`,
         leaves: [...nodes].sort(byName),
         attachCoreId: c.node.id,
         inferred: false,
@@ -744,6 +778,7 @@ function computeLayout(data, netName = '') {
       groupSub: '未识别到核心/汇聚归属的设备',
       depth: 0,
       parentRowId: null,
+      topId: 'ungrouped',
       leaves: [...ungrouped].sort(byName),
       attachCoreId: '',
       inferred: false,
@@ -853,18 +888,113 @@ function computeLayout(data, netName = '') {
   // 分组行布局（排在核心直连设备区域和核心总线通道下方），按层级缩进
   const busRailBase = Math.max(tierBottom + 22, directBottom + 16)
   const railBase = busRailBase + Math.max(1, cores.length) * 9 + 14
-  let cursorY = railBase
-  const rowById = new Map()
-  const rows = rowDefs.map((r, ri) => {
+  const rowMeta = rowDefs.map((r, ri) => {
     const count = r.leaves.length
     const cols = rowCols[ri] || 1
     const lines = Math.max(1, Math.ceil(count / cols))
     const rowH = Math.max(count ? 86 : 74, 14 + lines * lineStride)
-    const y = cursorY
-    cursorY += rowH + 14
-
-    const x = cardX(r.depth)
-    const firstX = leafStartX(r.depth)
+    return { def: r, ri, cols, lines, rowH }
+  })
+  // 顶层分组块：分组很多时按画布宽高比自动排成多列，避免高度失控
+  const blockMap = new Map()
+  for (const m of rowMeta) {
+    const tid = m.def.topId || m.def.id
+    if (!blockMap.has(tid)) blockMap.set(tid, [])
+    blockMap.get(tid).push(m)
+  }
+  const blocks = [...blockMap.values()]
+  const localBlockW = (rows) => Math.max(...rows.map((m) => leafStartX(m.def.depth) + m.cols * cellW + 68))
+  const blockH = (rows) => rows.reduce((s, m) => s + m.rowH + 14, 0)
+  const fitScore = (w, h) => Math.min(1280 / w, 760 / h)
+  let gridCols = 1
+  let gridColW = 0
+  let colAssign = null
+  let topShift = 0
+  if (blocks.length >= 8) {
+    const maxLocalW = Math.max(...blocks.map(localBlockW))
+    const singleH = railBase + blocks.reduce((s, b) => s + blockH(b), 0) + 78
+    const singleW = Math.max(width, marginX * 2 + maxLocalW)
+    const singleScore = fitScore(singleW, singleH)
+    let bestScore = singleScore
+    for (let c = 2; c <= Math.min(4, blocks.length); c += 1) {
+      const totalH = blocks.reduce((s, b) => s + blockH(b), 0)
+      const target = totalH / c
+      const assign = new Array(blocks.length).fill(0)
+      const colH = new Array(c).fill(0)
+      let col = 0
+      blocks.forEach((b, bi) => {
+        const bh = blockH(b)
+        if (col < c - 1 && colH[col] + bh / 2 > target * (col + 1)) col += 1
+        assign[bi] = col
+        colH[col] += bh
+      })
+      const w = Math.max(coreRowW + marginX * 2, 1180, marginX * 2 + c * maxLocalW + (c - 1) * 28)
+      const h = railBase + Math.max(...colH) + 78
+      const score = fitScore(w, h)
+      if (score > bestScore * 1.08) {
+        bestScore = score
+        gridCols = c
+        gridColW = maxLocalW
+        colAssign = assign
+      }
+    }
+  }
+  if (gridCols > 1) {
+    const nextW = Math.max(width, marginX * 2 + gridCols * gridColW + (gridCols - 1) * 28)
+    const shift = (nextW - width) / 2
+    width = nextW
+    if (shift > 0.5) {
+      // 画布加宽后把核心卡片与直连设备整体右移居中
+      topShift = shift
+      for (const c of coreCards) c.x += shift
+      for (const blk of directBlocks) {
+        blk.spineX += shift
+        blk.labelX += shift
+        for (const ln of blk.rails) {
+          ln.x1 += shift
+          ln.x2 += shift
+          for (const d of ln.drops) d.x += shift
+        }
+        for (const ic of blk.icons) {
+          ic.x += shift
+          ic.cx += shift
+        }
+      }
+    }
+  }
+  const finalCountX = width - marginX - 46
+  const placed = new Map()
+  let maxRowY = railBase
+  if (gridCols > 1 && colAssign) {
+    const colCursor = new Array(gridCols).fill(railBase)
+    blocks.forEach((b, bi) => {
+      const col = colAssign[bi]
+      const baseX = marginX + col * (gridColW + 28)
+      let cy = colCursor[col]
+      for (const m of b) {
+        placed.set(m.ri, { baseX, y: cy })
+        cy += m.rowH + 14
+      }
+      colCursor[col] = cy
+    })
+    maxRowY = Math.max(...colCursor)
+  } else {
+    let cy = railBase
+    rowMeta.forEach((m) => {
+      placed.set(m.ri, { baseX: 0, y: cy })
+      cy += m.rowH + 14
+    })
+    maxRowY = cy
+  }
+  const rowById = new Map()
+  const rows = rowMeta.map((m, ri) => {
+    const r = m.def
+    const { baseX, y } = placed.get(ri)
+    const count = r.leaves.length
+    const cols = m.cols
+    const lines = m.lines
+    const x = baseX + cardX(r.depth)
+    const firstX = baseX + leafStartX(r.depth)
     const trunkX = x + aggW + 18
     const rails = []
     const children = []
@@ -900,7 +1030,7 @@ function computeLayout(data, netName = '') {
       y,
       w: aggW,
       h: aggH,
-      countX,
+      countX: gridCols > 1 ? firstX + cols * cellW + 22 : finalCountX,
       trunkPath,
       rails,
       children,
@@ -920,34 +1050,83 @@ function computeLayout(data, netName = '') {
   }
 
   // 核心到顶层分组的彩色总线：真实直连核心画实线，按归属推断的画虚线
-  const rowsByCore = new Map()
-  for (const r of rows) {
-    if (!r.attachCoreId || r.depth !== 0) continue
-    if (!rowsByCore.has(r.attachCoreId)) rowsByCore.set(r.attachCoreId, [])
-    rowsByCore.get(r.attachCoreId).push(r)
-  }
   const buses = []
-  cores.forEach((c, i) => {
-    const related = rowsByCore.get(c.id) || []
-    if (!related.length) return
-    const card = coreBox.get(c.id)
-    if (!card) return
-    const busX = 16 + i * 11
-    const lastY = Math.max(...related.map((r) => r.y + r.h / 2))
-    const startX = card.x + card.w / 2
-    const startY = card.y + card.h
-    buses.push({
-      color: colorOfCore.get(c.id) || '#22d3ee',
-      inferred: related.every((r) => r.inferred),
-      trunk: `M ${startX} ${startY} V ${startY + 8} H ${busX} V ${lastY}`,
-      branches: related.map((r) => ({
-        x1: busX,
-        x2: r.x,
-        y: r.y + r.h / 2,
+  if (gridCols > 1) {
+    // 多列排布时每个顶层分组从所属核心单独引线，沿分组上方通道进入对应列
+    const railY = railBase - 18
+    for (const r of rows) {
+      if (!r.attachCoreId || r.depth !== 0) continue
+      const card = coreBox.get(r.attachCoreId)
+      if (!card) continue
+      const sx = card.x + card.w / 2
+      const sy = card.y + card.h
+      buses.push({
+        color: colorOfCore.get(r.attachCoreId) || '#22d3ee',
         inferred: !!r.inferred,
-      })),
+        trunk: `M ${sx} ${sy} V ${railY} H ${r.x - 14} V ${r.y + r.h / 2} H ${r.x}`,
+        branches: [],
+      })
+    }
+  } else {
+    const rowsByCore = new Map()
+    for (const r of rows) {
+      if (!r.attachCoreId || r.depth !== 0) continue
+      if (!rowsByCore.has(r.attachCoreId)) rowsByCore.set(r.attachCoreId, [])
+      rowsByCore.get(r.attachCoreId).push(r)
+    }
+    cores.forEach((c, i) => {
+      const related = rowsByCore.get(c.id) || []
+      if (!related.length) return
+      const card = coreBox.get(c.id)
+      if (!card) return
+      const busX = 16 + i * 11
+      const lastY = Math.max(...related.map((r) => r.y + r.h / 2))
+      const startX = card.x + card.w / 2
+      const startY = card.y + card.h
+      buses.push({
+        color: colorOfCore.get(c.id) || '#22d3ee',
+        inferred: related.every((r) => r.inferred),
+        trunk: `M ${startX} ${startY} V ${startY + 8} H ${busX} V ${lastY}`,
+        branches: related.map((r) => ({
+          x1: busX,
+          x2: r.x,
+          y: r.y + r.h / 2,
+          inferred: !!r.inferred,
+        })),
+      })
     })
-  })
+  }
+
+  // 生成树之外的真实链路（环形、双上联、汇聚互联）以细虚线叠加展示，不参与布局
+  const treeEdgeKeys = new Set()
+  for (const [id, pid] of parentOf) treeEdgeKeys.add(id < pid ? `${id}|${pid}` : `${pid}|${id}`)
+  const centerOf = new Map()
+  for (const c of coreCards) centerOf.set(c.node.id, { x: c.x + c.w / 2, y: c.y + c.h / 2 })
+  for (const blk of directBlocks) for (const ic of blk.icons) centerOf.set(ic.node.id, { x: ic.cx, y: ic.y + iconH / 2 })
+  for (const r of rows) {
+    if (r.node) centerOf.set(r.node.id, { x: r.x + r.w / 2, y: r.y + r.h / 2 })
+    for (const ic of r.children) centerOf.set(ic.node.id, { x: ic.cx, y: ic.y + iconH / 2 })
+  }
+  const extraLinks = []
+  const seenExtra = new Set()
+  for (const e of allEdges) {
+    if (e.source === e.target) continue
+    if (coreIds.has(e.source) && coreIds.has(e.target)) continue
+    const key = e.source < e.target ? `${e.source}|${e.target}` : `${e.target}|${e.source}`
+    if (treeEdgeKeys.has(key) || seenExtra.has(key)) continue
+    const a = centerOf.get(e.source)
+    const b = centerOf.get(e.target)
+    if (!a || !b) continue
+    seenExtra.add(key)
+    const dx = b.x - a.x
+    const dy = b.y - a.y
+    const len = Math.hypot(dx, dy) || 1
+    const off = (extraLinks.length % 2 ? 1 : -1) * Math.min(26, len * 0.08)
+    const cx = (a.x + b.x) / 2 + (-dy / len) * off
+    const cy = (a.y + b.y) / 2 + (dx / len) * off
+    extraLinks.push({ path: `M ${a.x} ${a.y} Q ${cx} ${cy} ${b.x} ${b.y}` })
+    if (extraLinks.length >= 240) break
+  }
 
   const groupCount = rowDefs.filter((r) => r.node).length
   const leafCount = allNodes.length - cores.length - groupCount
@@ -959,7 +1138,7 @@ function computeLayout(data, netName = '') {
     `末端 ${leafCount} 台`,
     `层级 ${maxDepth + 2} 层`,
   ].filter(Boolean)
-  const height = cursorY + 78
+  const height = maxRowY + 78
   // 页脚图例按画布宽度截取，避免核心过多时重叠
   const legendStep = 190
   const legendMax = Math.max(1, Math.floor((width - marginX * 2 - 260) / legendStep) + 1)
@@ -977,6 +1156,8 @@ function computeLayout(data, netName = '') {
     legend,
     tierLinks,
     directBlocks,
+    topShift,
+    extraLinks,
     buses,
     rows,
     maxDepth,
