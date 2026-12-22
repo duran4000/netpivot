@@ -702,6 +702,85 @@ def get_topology(network: str):
     return topo.build_graph(network)
 
 
+@router.get("/topology/{network}/device-info")
+def topology_device_info(network: str, ip: str = Query(...)):
+    """拓扑设备右键查看：最新快照文本 + 解析出的主要信息。"""
+    ip = (ip or "").strip()
+    asset = db.query_one(
+        "SELECT * FROM device_assets WHERE network_name = ? AND device_ip = ?", (network, ip))
+    device = db.query_one("SELECT * FROM devices WHERE ip = ? LIMIT 1", (ip,))
+    tables = [
+        ("interfaces", "interface_table"),
+        ("lldp", "lldp_neighbors"),
+        ("arp", "arp_table"),
+        ("mac", "mac_table"),
+        ("routes", "route_table"),
+        ("stp", "stp_table"),
+    ]
+    counts: dict[str, int] = {}
+    for key, table in tables:
+        row = db.query_one(
+            f"SELECT COUNT(*) AS c FROM {table} WHERE network_name = ? AND device_ip = ?", (network, ip))
+        counts[key] = int(row["c"]) if row else 0
+    interfaces = [
+        dict(r) for r in db.query(
+            """SELECT name, phy_status, proto_status, speed, duplex, description, mode, vlan
+               FROM interface_table WHERE network_name = ? AND device_ip = ?
+               ORDER BY name LIMIT 300""", (network, ip))
+    ]
+    lldp = [
+        dict(r) for r in db.query(
+            """SELECT local_interface, remote_device_name, remote_interface, remote_ip, remote_chassis
+               FROM lldp_neighbors WHERE network_name = ? AND device_ip = ?
+               ORDER BY local_interface LIMIT 200""", (network, ip))
+    ]
+
+    snapshot = None
+    latest = sync.find_latest_snapshots(network, [ip])
+    if latest:
+        item = latest[0]
+        p = Path(item["path"])
+        content = ""
+        truncated = False
+        size = 0
+        if p.exists() and p.is_file():
+            size = p.stat().st_size
+            raw = p.read_bytes()
+            max_bytes = 4 * 1024 * 1024
+            if len(raw) > max_bytes:
+                raw = raw[:max_bytes]
+                truncated = True
+            for enc in ("utf-8", "gbk", "gb18030", "latin1"):
+                try:
+                    content = raw.decode(enc)
+                    break
+                except UnicodeDecodeError:
+                    continue
+        snapshot = {
+            "file": item.get("file", ""),
+            "batch": item.get("batch", ""),
+            "timestamp": item.get("timestamp", ""),
+            "size": size,
+            "truncated": truncated,
+            "content": content,
+        }
+
+    return {
+        "network": network,
+        "ip": ip,
+        "asset": dict(asset) if asset else None,
+        "device": {
+            "name": (device or {}).get("name", ""),
+            "alias": (device or {}).get("alias", ""),
+            "parent_ip": (device or {}).get("parent_ip", ""),
+        } if device else None,
+        "counts": counts,
+        "interfaces": interfaces,
+        "lldp": lldp,
+        "snapshot": snapshot,
+    }
+
+
 @router.get("/topology/{network}/mermaid")
 def get_topology_mermaid(network: str, direction: str = "TD"):
     graph = topo.build_graph(network)

@@ -245,7 +245,7 @@
             <li>节点面板展示设备真实端口排布，圆点表示端口状态</li>
             <li>蓝框端口表示有 LLDP 链路接入，连线精确连到对应端口</li>
             <li>单击设备高亮它的所有链路，单击链路查看端口详情</li>
-            <li>右键设备或链路打开圆盘菜单：端口面板 / 终端追踪 / 排障诊断 / 复制 / 定位 / 删除等快捷操作</li>
+            <li>右键设备或链路打开圆盘菜单：快照文本 / 解析信息 / 端口面板 / 终端追踪 / 排障诊断 / 复制 / 定位 / 删除等快捷操作</li>
             <li>拖拽节点调整位置，管理员可保存布局</li>
             <li>滚轮缩放、空白处拖动平移，右侧缩略图可快速定位</li>
           </ul>
@@ -269,6 +269,13 @@
     </div>
 
     <ManualLinksDialog v-model="manualDialog" :network="network" @changed="onManualLinksChanged" />
+    <DeviceSnapshotDialog
+      v-model="snapDialog.visible"
+      :network="network"
+      :ip="snapDialog.ip"
+      :label="snapDialog.label"
+      :initial-tab="snapDialog.tab"
+    />
 
     <el-dialog v-model="connectDialog.visible" title="建立手工链路" width="560px">
       <el-alert type="info" :closable="false" show-icon style="margin-bottom: 12px"
@@ -304,6 +311,7 @@ import { ElMessage, ElMessageBox } from 'element-plus'
 import { Refresh, Search, Download, ArrowDown, Connection, FullScreen } from '@element-plus/icons-vue'
 import PortTopologyX6 from '../components/PortTopologyX6.vue'
 import ManualLinksDialog from '../components/ManualLinksDialog.vue'
+import DeviceSnapshotDialog from '../components/DeviceSnapshotDialog.vue'
 import { get, post, put, del, qs, shortPort, ROLE_COLORS, ROLE_LABELS } from '../api'
 import { appState, refreshOverview, setCurrentNetwork } from '../store'
 import type { DeviceSpec, LinkSpec, PositionMap, TopoEdge, TopoGraph, WallData } from '../x6/portTopology'
@@ -352,6 +360,7 @@ let dragState: {
   rect?: DOMRect
 } | null = null
 const manualDialog = ref(false)
+const snapDialog = reactive({ visible: false, ip: '', label: '', tab: 'parsed' })
 const connectMode = ref(false)
 const connectDialog = reactive({
   visible: false, saving: false, label: '手工链路', remark: '',
@@ -613,9 +622,24 @@ function onManualLinksChanged() {
   loadData()
 }
 
+function openSnapshotDialog(d: any, tab: string) {
+  if (!d?.ip) {
+    ElMessage.warning('该设备没有 IP 地址，无法查看快照')
+    return
+  }
+  snapDialog.ip = d.ip
+  snapDialog.label = d.label || d.ip || ''
+  snapDialog.tab = tab === 'text' ? 'text' : 'parsed'
+  snapDialog.visible = true
+}
+
 function onDeviceAction({ action, device }: any) {
   const d = device || {}
-  if (action === 'ports') {
+  if (action === 'snapshot') {
+    openSnapshotDialog(d, 'text')
+  } else if (action === 'info') {
+    openSnapshotDialog(d, 'parsed')
+  } else if (action === 'ports') {
     if (d.managed && d.ip) goPorts(d.ip)
   } else if (action === 'terminal') {
     if (d.ip) goTerminal(d.ip)

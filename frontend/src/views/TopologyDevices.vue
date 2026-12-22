@@ -102,6 +102,7 @@
           show-minimap
           @select-node="onSelectNode"
           @select-edge="onSelectEdge"
+          @device-action="onDeviceAction"
         />
         <div class="graph-legend">
           <span v-for="(label, role) in roleLabels" :key="role" class="legend-item">
@@ -246,7 +247,7 @@
           </el-descriptions>
           <div class="detail-sub">操作提示</div>
           <ul class="tips">
-            <li>单击节点或链路查看详情</li>
+            <li>单击节点或链路查看详情，右键设备打开圆盘菜单可查看最新快照文本与解析信息</li>
             <li>拖拽节点调整布局，管理员可保存布局</li>
             <li>历史回溯或拓扑对比中，新增节点/链路以绿色高亮</li>
             <li>选中节点/链路可就地做单点宕机/断链模拟；完整影响排行见「网络分析 → 故障影响评估」</li>
@@ -356,6 +357,14 @@
       </template>
       <el-empty v-else description="选择两个不同解析批次后点击「开始对比」" :image-size="60" />
     </el-drawer>
+
+    <DeviceSnapshotDialog
+      v-model="snapDialog.visible"
+      :network="network"
+      :ip="snapDialog.ip"
+      :label="snapDialog.label"
+      :initial-tab="snapDialog.tab"
+    />
   </div>
 </template>
 
@@ -365,6 +374,7 @@ import { useRoute, useRouter } from 'vue-router'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { Search, Download, ArrowDown, Promotion } from '@element-plus/icons-vue'
 import DeviceTopologyX6 from '../components/DeviceTopologyX6.vue'
+import DeviceSnapshotDialog from '../components/DeviceSnapshotDialog.vue'
 import { get, post, put, del, qs, shortPort, ROLE_COLORS, ROLE_LABELS } from '../api'
 import { appState, refreshOverview, setCurrentNetwork } from '../store'
 
@@ -412,6 +422,7 @@ const impactResult = ref(null)
 const impactLoading = ref(false)
 
 const compareDrawer = reactive({ visible: false, loading: false, fromRun: null, toRun: null })
+const snapDialog = reactive({ visible: false, ip: '', label: '', tab: 'parsed' })
 const compareRuns = ref([])
 const compareResult = ref(null)
 const mermaidVisible = ref(false)
@@ -496,6 +507,44 @@ function onSelectEdge(edge) {
   selectedEdge.value = edge
   impactResult.value = null
   if (edge) selectedNode.value = null
+}
+
+function openSnapshotDialog(device, tab = 'parsed') {
+  const d = device || {}
+  if (!d.ip) {
+    ElMessage.warning('该设备没有 IP 地址，无法查看快照')
+    return
+  }
+  snapDialog.ip = d.ip
+  snapDialog.label = d.label || d.alias || d.ip || ''
+  snapDialog.tab = tab === 'text' ? 'text' : 'parsed'
+  snapDialog.visible = true
+}
+
+async function copyDeviceText(device) {
+  const d = device || {}
+  const text = [d.label, d.ip].filter(Boolean).join(' ')
+  try {
+    await navigator.clipboard.writeText(text)
+    ElMessage.success('已复制设备信息')
+  } catch {
+    ElMessage.warning('复制失败，请手动复制')
+  }
+}
+
+function onDeviceAction({ action, device }) {
+  const d = device || {}
+  if (action === 'snapshot') openSnapshotDialog(d, 'text')
+  else if (action === 'info') openSnapshotDialog(d, 'parsed')
+  else if (action === 'terminal') {
+    if (d.ip) goTerminal(d.ip)
+  } else if (action === 'ports') {
+    if (d.managed && d.ip) goPorts(d.ip)
+  } else if (action === 'diagnose') {
+    if (d.ip) goDiagnose(d.ip)
+  } else if (action === 'copy') {
+    copyDeviceText(d)
+  }
 }
 function goTerminal(ip) {
   router.push({ path: '/terminal', query: { q: ip, ...(network.value ? { network: network.value } : {}) } })

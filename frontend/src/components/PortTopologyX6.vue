@@ -53,7 +53,7 @@ import { onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import { Graph, Shape } from '@antv/x6'
 import type { Cell, Edge, Node } from '@antv/x6'
 import {
-  Monitor, Connection, Position, FirstAidKit, CopyDocument, Delete, Aim, Flag,
+  Monitor, Connection, Position, FirstAidKit, CopyDocument, Delete, Aim, Flag, Document, DataAnalysis,
 } from '@element-plus/icons-vue'
 import { History } from '@antv/x6-plugin-history'
 import { Snapline } from '@antv/x6-plugin-snapline'
@@ -137,7 +137,7 @@ function hideRadial() {
 
 function radialItemStyle(i: number, n: number) {
   const angle = -Math.PI / 2 + (Math.PI * 2 * i) / Math.max(1, n)
-  const r = 88
+  const r = n >= 7 ? 102 : 88
   return {
     transform: `translate(-50%, -50%) translate(${Math.round(Math.cos(angle) * r)}px, ${Math.round(Math.sin(angle) * r)}px)`,
   }
@@ -146,7 +146,7 @@ function radialItemStyle(i: number, n: number) {
 function radialAnchor(ev: MouseEvent) {
   if (!wrapRef.value) return { x: 0, y: 0 }
   const rect = wrapRef.value.getBoundingClientRect()
-  const pad = 118
+  const pad = 140
   return {
     x: Math.min(Math.max(ev.clientX - rect.left, pad), Math.max(pad, rect.width - pad)),
     y: Math.min(Math.max(ev.clientY - rect.top, pad), Math.max(pad, rect.height - pad)),
@@ -157,6 +157,8 @@ function showDeviceRadial(node: Node, ev: MouseEvent) {
   const d = node.getData() as DeviceSpec | undefined
   if (!d) return
   const items: RadialItem[] = []
+  items.push({ key: 'snapshot', label: '快照文本', title: '查看该设备最新快照文本', icon: Document })
+  items.push({ key: 'info', label: '解析信息', title: '查看解析出的主要信息', icon: DataAnalysis })
   if (d.managed && d.ip) items.push({ key: 'ports', label: '端口面板', title: '打开设备端口面板', icon: Monitor })
   if (d.ip) {
     items.push({ key: 'terminal', label: '终端追踪', title: '在终端追踪中查询该 IP', icon: Position })

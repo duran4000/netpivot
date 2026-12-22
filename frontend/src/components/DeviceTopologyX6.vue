@@ -1,5 +1,5 @@
 <template>
-  <div class="dt-wrap">
+  <div class="dt-wrap" @contextmenu.prevent>
     <div ref="canvasRef" class="dt-canvas"></div>
     <div class="dt-controls">
       <button type="button" class="dt-ctl" title="放大" @click="zoomIn">+</button>
@@ -8,17 +8,44 @@
       <button type="button" class="dt-ctl dt-ctl-text" title="重置为 100%" @click="zoomReset">1:1</button>
     </div>
     <div v-if="showMinimap" ref="minimapRef" class="dt-minimap"></div>
+    <div
+      v-if="radial.visible"
+      class="np-radial is-device"
+      :style="{ left: radial.x + 'px', top: radial.y + 'px' }"
+      @contextmenu.prevent
+    >
+      <div class="np-radial-core">
+        <el-icon :size="15"><Monitor /></el-icon>
+        <span class="np-radial-core-label">{{ radial.title }}</span>
+      </div>
+      <button
+        v-for="(it, i) in radial.items"
+        :key="it.key"
+        type="button"
+        class="np-radial-item"
+        :style="radialItemStyle(i, radial.items.length)"
+        :title="it.title || it.label"
+        @click.stop="onRadialItem(it)"
+      >
+        <el-icon :size="17"><component :is="it.icon" /></el-icon>
+        <span class="np-radial-item-label">{{ it.label }}</span>
+      </button>
+    </div>
   </div>
 </template>
 
 <script setup>
-import { onMounted, onActivated, onBeforeUnmount, watch, ref, nextTick } from 'vue'
+import { onMounted, onActivated, onBeforeUnmount, watch, ref, nextTick, reactive } from 'vue'
 import { Graph } from '@antv/x6'
 import { Export } from '@antv/x6-plugin-export'
 import { MiniMap } from '@antv/x6-plugin-minimap'
 import '@antv/x6-plugin-minimap/lib/index.css'
+import {
+  Monitor, Document, DataAnalysis, Position, FirstAidKit, CopyDocument,
+} from '@element-plus/icons-vue'
 import dagre from '@dagrejs/dagre'
 import { ROLE_COLORS, shortPort } from '../api'
+import '../x6-topology.css'
 
 const props = defineProps({
   graph: { type: Object, default: () => ({ nodes: [], edges: [] }) },
@@ -36,7 +63,7 @@ const props = defineProps({
   // 连线样式：auto=自动混用（折线+曲线），curve=全部纯曲线，orth=全部折线
   edgeStyle: { type: String, default: 'auto' },
 })
-const emit = defineEmits(['select-node', 'select-edge', 'ready'])
+const emit = defineEmits(['select-node', 'select-edge', 'device-action', 'ready'])
 
 const canvasRef = ref(null)
 const minimapRef = ref(null)
@@ -49,6 +76,84 @@ let initRetryTimer = 0
 let initRetryCount = 0
 let renderToken = 0
 let lastCanvasSize = { w: 0, h: 0 }
+
+const radial = reactive({
+  visible: false,
+  x: 0,
+  y: 0,
+  title: '',
+  items: [],
+  payload: null,
+})
+
+function hideRadial() {
+  radial.visible = false
+}
+
+function radialItemStyle(i, n) {
+  const angle = -Math.PI / 2 + (Math.PI * 2 * i) / Math.max(1, n)
+  const r = 88
+  return {
+    transform: `translate(-50%, -50%) translate(${Math.round(Math.cos(angle) * r)}px, ${Math.round(Math.sin(angle) * r)}px)`,
+  }
+}
+
+function radialAnchor(ev) {
+  const el = canvasRef.value
+  if (!el || !ev) return { x: 0, y: 0 }
+  const rect = el.getBoundingClientRect()
+  const pad = 130
+  return {
+    x: Math.min(Math.max((ev.clientX || 0) - rect.left, pad), Math.max(pad, rect.width - pad)),
+    y: Math.min(Math.max((ev.clientY || 0) - rect.top, pad), Math.max(pad, rect.height - pad)),
+  }
+}
+
+function showDeviceRadial(node, ev) {
+  const d = node.getData()?.raw || {}
+  const items = [
+    { key: 'snapshot', label: '快照文本', title: '查看该设备最新快照文本', icon: Document },
+    { key: 'info', label: '解析信息', title: '查看解析出的主要信息', icon: DataAnalysis },
+  ]
+  if (d.ip) {
+    items.push({ key: 'terminal', label: '终端追踪', title: '在终端追踪中查询该 IP', icon: Position })
+  }
+  if (d.managed && d.ip) {
+    items.push({ key: 'ports', label: '端口面板', title: '打开设备端口面板', icon: Monitor })
+  }
+  if (d.ip) {
+    items.push({ key: 'diagnose', label: '排障诊断', title: '一键排障诊断', icon: FirstAidKit })
+  }
+  items.push({ key: 'copy', label: '复制信息', title: '复制设备名称与 IP', icon: CopyDocument })
+  const pt = radialAnchor(ev)
+  radial.title = d.label || d.ip || d.id || '设备'
+  radial.items = items
+  radial.payload = d
+  radial.x = pt.x
+  radial.y = pt.y
+  radial.visible = true
+}
+
+function onRadialItem(it) {
+  const payload = radial.payload
+  hideRadial()
+  if (!payload) return
+  emit('device-action', { action: it.key, device: payload })
+}
+
+function onDocumentPointerDown(ev) {
+  if (!radial.visible) return
+  const target = ev.target
+  if (target && typeof target.closest === 'function' && target.closest('.np-radial')) return
+  hideRadial()
+}
+
+function onRadialKeydown(e) {
+  if (e.key === 'Escape' && radial.visible) {
+    hideRadial()
+    e.preventDefault()
+  }
+}
 
 function clearInitTimer() {
   if (initRetryTimer) {
@@ -804,11 +909,27 @@ function initGraph() {
   graph.on('node:change:position', scheduleClassifyRoutes)
 
   graph.on('node:click', ({ node }) => {
+    hideRadial()
     selectedNodeId = node.id
     selectedEdgeId = ''
     applyVisualState()
     emit('select-node', node.getData()?.raw || null)
   })
+  graph.on('node:contextmenu', ({ node, e }) => {
+    e?.preventDefault?.()
+    selectedNodeId = node.id
+    selectedEdgeId = ''
+    applyVisualState()
+    emit('select-node', node.getData()?.raw || null)
+    showDeviceRadial(node, e)
+  })
+  graph.on('blank:contextmenu', ({ e }) => {
+    e?.preventDefault?.()
+    hideRadial()
+  })
+  graph.on('blank:mousedown', () => hideRadial())
+  graph.on('scale', () => hideRadial())
+  graph.on('translate', () => hideRadial())
   graph.on('edge:click', ({ edge }) => {
     selectedEdgeId = edge.id
     selectedNodeId = ''
@@ -1040,6 +1161,8 @@ function onWindowResize() {
 
 onMounted(() => {
   window.addEventListener('resize', onWindowResize)
+  document.addEventListener('pointerdown', onDocumentPointerDown, true)
+  document.addEventListener('keydown', onRadialKeydown)
   scheduleInitGraph()
 })
 
@@ -1060,6 +1183,9 @@ onActivated(() => {
 
 onBeforeUnmount(() => {
   window.removeEventListener('resize', onWindowResize)
+  document.removeEventListener('pointerdown', onDocumentPointerDown, true)
+  document.removeEventListener('keydown', onRadialKeydown)
+  hideRadial()
   disposeGraph()
 })
 
