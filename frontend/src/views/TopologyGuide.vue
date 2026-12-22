@@ -1,5 +1,5 @@
 <template>
-  <div ref="fsRoot" class="guide-view" :class="{ 'fs-mode': fsMode }">
+  <div ref="fsRoot" class="guide-view" :class="{ 'fs-mode': fsMode }" @contextmenu.prevent>
     <div class="guide-toolbar card card-pad">
       <div class="gt-title">
         <b>导览视图</b>
@@ -68,6 +68,7 @@
               :key="'core-' + c.node.id"
               class="tg-clickable"
               @click.stop="selectNode(c.node)"
+              @contextmenu.prevent.stop="showDeviceRadial(c.node, $event)"
             >
               <title>{{ c.node.label || c.node.ip }} {{ c.node.ip }}</title>
               <rect
@@ -123,6 +124,7 @@
                 :key="ic.node.id"
                 class="tg-clickable"
                 @click.stop="selectNode(ic.node)"
+                @contextmenu.prevent.stop="showDeviceRadial(ic.node, $event)"
               >
                 <title>{{ ic.node.label || ic.node.ip }} {{ ic.node.ip }}{{ ic.node.managed === false ? '（未纳管）' : '' }}</title>
                 <rect
@@ -138,13 +140,24 @@
                   width="4.2" height="3.4" rx="0.8"
                   :fill="ic.node.managed === false ? '#64748b' : blk.color"
                 />
+                <text :x="ic.cx" :y="ic.y + 34" fill="#dbeafe" font-size="10.5" text-anchor="middle">{{ ic.nameText }}</text>
+                <text
+                  v-if="ic.ipText" :x="ic.cx" :y="ic.y + 46"
+                  fill="#7dd3fc" font-size="9.5" text-anchor="middle"
+                  font-family="ui-monospace, Consolas, monospace"
+                >{{ ic.ipText }}</text>
               </g>
             </g>
 
             <!-- 汇聚 + 接入设备行 -->
             <g v-for="(row, ri) in layout.rows" :key="'row-' + ri">
               <!-- 汇聚卡片 -->
-              <g v-if="row.node" class="tg-clickable" @click.stop="selectNode(row.node)">
+              <g
+                v-if="row.node"
+                class="tg-clickable"
+                @click.stop="selectNode(row.node)"
+                @contextmenu.prevent.stop="showDeviceRadial(row.node, $event)"
+              >
                 <title>{{ row.node.label || row.node.ip }} {{ row.node.ip }}</title>
                 <rect
                   :x="row.x" :y="row.y" :width="row.w" :height="row.h" rx="8"
@@ -183,6 +196,7 @@
                 :key="ic.node.id"
                 class="tg-clickable"
                 @click.stop="selectNode(ic.node)"
+                @contextmenu.prevent.stop="showDeviceRadial(ic.node, $event)"
               >
                 <title>{{ ic.node.label || ic.node.ip }} {{ ic.node.ip }}{{ ic.node.managed === false ? '（未纳管）' : '' }}</title>
                 <rect
@@ -198,6 +212,12 @@
                   width="4.2" height="3.4" rx="0.8"
                   :fill="ic.node.managed === false ? '#64748b' : row.color"
                 />
+                <text :x="ic.cx" :y="ic.y + 34" fill="#dbeafe" font-size="10.5" text-anchor="middle">{{ ic.nameText }}</text>
+                <text
+                  v-if="ic.ipText" :x="ic.cx" :y="ic.y + 46"
+                  fill="#7dd3fc" font-size="9.5" text-anchor="middle"
+                  font-family="ui-monospace, Consolas, monospace"
+                >{{ ic.ipText }}</text>
               </g>
 
               <!-- 台数 -->
@@ -236,6 +256,30 @@
       <el-button size="small" text @click="selectedId = ''">关闭</el-button>
     </div>
 
+    <div
+      v-if="radial.visible"
+      class="np-radial is-device guide-radial"
+      :style="{ left: radial.x + 'px', top: radial.y + 'px' }"
+      @contextmenu.prevent
+    >
+      <div class="np-radial-core">
+        <el-icon :size="15"><Monitor /></el-icon>
+        <span class="np-radial-core-label">{{ radial.title }}</span>
+      </div>
+      <button
+        v-for="(it, i) in radial.items"
+        :key="it.key"
+        type="button"
+        class="np-radial-item"
+        :style="radialItemStyle(i, radial.items.length)"
+        :title="it.title || it.label"
+        @click.stop="onRadialItem(it)"
+      >
+        <el-icon :size="17"><component :is="it.icon" /></el-icon>
+        <span class="np-radial-item-label">{{ it.label }}</span>
+      </button>
+    </div>
+
     <DeviceSnapshotDialog
       v-model="snap.visible"
       :network="network"
@@ -248,11 +292,17 @@
 
 <script setup>
 import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
+import { useRouter } from 'vue-router'
 import { ElMessage } from 'element-plus'
-import { Refresh, Download, Picture, FullScreen } from '@element-plus/icons-vue'
+import {
+  Refresh, Download, Picture, FullScreen, Monitor, Document, DataAnalysis, Position, FirstAidKit, CopyDocument,
+} from '@element-plus/icons-vue'
 import DeviceSnapshotDialog from '../components/DeviceSnapshotDialog.vue'
 import { get, ROLE_COLORS } from '../api'
 import { appState, refreshOverview, setCurrentNetwork } from '../store'
+import '../x6-topology.css'
+
+const router = useRouter()
 
 const network = ref(appState.currentNetwork || '')
 const graph = ref(null)
@@ -265,6 +315,74 @@ const fsMode = ref(false)
 let usingNativeFs = false
 const selectedId = ref('')
 const snap = reactive({ visible: false, ip: '', label: '', tab: 'parsed' })
+const radial = reactive({ visible: false, x: 0, y: 0, title: '', items: [], payload: null })
+
+function radialItemStyle(i, n) {
+  const angle = -Math.PI / 2 + (Math.PI * 2 * i) / Math.max(1, n)
+  const r = 88
+  return {
+    transform: `translate(-50%, -50%) translate(${Math.round(Math.cos(angle) * r)}px, ${Math.round(Math.sin(angle) * r)}px)`,
+  }
+}
+
+function hideRadial() {
+  radial.visible = false
+}
+
+function showDeviceRadial(node, ev) {
+  const d = node || {}
+  const items = [
+    { key: 'snapshot', label: '快照文本', title: '查看该设备最新快照文本', icon: Document },
+    { key: 'info', label: '解析信息', title: '查看解析出的主要信息', icon: DataAnalysis },
+  ]
+  if (d.ip) {
+    items.push({ key: 'terminal', label: '终端追踪', title: '在终端追踪中查询该 IP', icon: Position })
+  }
+  if (d.managed && d.ip) {
+    items.push({ key: 'ports', label: '端口面板', title: '打开设备端口面板', icon: Monitor })
+  }
+  if (d.ip) {
+    items.push({ key: 'diagnose', label: '排障诊断', title: '一键排障诊断', icon: FirstAidKit })
+  }
+  items.push({ key: 'copy', label: '复制信息', title: '复制设备名称与 IP', icon: CopyDocument })
+  const pad = 130
+  radial.x = Math.min(Math.max(ev.clientX || 0, pad), Math.max(pad, window.innerWidth - pad))
+  radial.y = Math.min(Math.max(ev.clientY || 0, pad), Math.max(pad, window.innerHeight - pad))
+  radial.title = d.label || d.ip || d.id || '设备'
+  radial.items = items
+  radial.payload = d
+  radial.visible = true
+}
+
+async function onRadialItem(it) {
+  const d = radial.payload
+  hideRadial()
+  if (!d) return
+  if (it.key === 'snapshot') openSnapFor(d, 'text')
+  else if (it.key === 'info') openSnapFor(d, 'parsed')
+  else if (it.key === 'terminal') {
+    if (d.ip) router.push({ path: '/terminal', query: { q: d.ip, ...(network.value ? { network: network.value } : {}) } })
+  } else if (it.key === 'ports') {
+    if (d.managed && d.ip) router.push({ path: '/ports', query: { network: network.value, device: d.ip } })
+  } else if (it.key === 'diagnose') {
+    if (d.ip) router.push({ path: '/diagnose', query: { q: d.ip, ...(network.value ? { network: network.value } : {}) } })
+  } else if (it.key === 'copy') {
+    const text = [d.label, d.ip].filter(Boolean).join(' ')
+    try {
+      await navigator.clipboard.writeText(text)
+      ElMessage.success('已复制设备信息')
+    } catch {
+      ElMessage.warning('复制失败，请手动复制')
+    }
+  }
+}
+
+function onDocumentPointerDown(ev) {
+  if (!radial.visible) return
+  const target = ev.target
+  if (target && typeof target.closest === 'function' && target.closest('.np-radial')) return
+  hideRadial()
+}
 
 let loadSeq = 0
 
@@ -368,6 +486,15 @@ function selectNode(node) {
 function openSnap(tab) {
   const n = selectedNode.value
   if (!n?.ip) return
+  openSnapFor(n, tab)
+}
+
+function openSnapFor(node, tab) {
+  const n = node || {}
+  if (!n.ip) {
+    ElMessage.warning('该设备没有 IP 地址，无法查看快照')
+    return
+  }
   snap.ip = n.ip
   snap.label = n.label || n.ip
   snap.tab = tab === 'text' ? 'text' : 'parsed'
@@ -454,14 +581,16 @@ function computeLayout(data, netName = '') {
   const maxCols = Math.min(16, maxChildren)
   const iconW = 30
   const iconH = 22
-  const minGapX = 16
+  // 末端设备每个占用更宽的横向空间，用于在图标下方展示名称与 IP
+  const cellW = 152
+  const labelMaxW = cellW - 8
+  const lineStride = iconH + 40
   const marginX = 48
   const aggX = 64
   const aggW = 220
   const aggH = 62
   const accessStartX = aggX + aggW + 50
-  const baseCountX = accessStartX + maxCols * (iconW + minGapX) - minGapX + 22
-  let width = Math.max(1080, baseCountX + 78 + marginX)
+  let width = Math.max(1180, accessStartX + maxCols * cellW + 68 + marginX)
   const tierCardW = 250
   const tierCardH = 78
   const tierGap = 24
@@ -483,14 +612,14 @@ function computeLayout(data, netName = '') {
   // 直连核心的设备：直接挂在所属核心卡片下方，统一排成一行（由核心卡片底部的彩色竖线引出），不再单独画伪分组
   const directBlocks = []
   let directBottom = tierY + tierCardH
-  const directStep = 44
+  const directStep = cellW
   let directRight = 0
   let prevDirectRight = -Infinity
   for (const c of coreCards) {
     const nodes = [...(directByCore.get(c.node.id) || [])]
       .sort((a, b) => String(a.label || a.ip || '').localeCompare(String(b.label || b.ip || ''), 'zh', { numeric: true }))
     if (!nodes.length) continue
-    const rowW = (nodes.length - 1) * directStep + iconW
+    const rowW = (nodes.length - 1) * directStep + cellW
     const spineX = c.x + 10
     const topY = tierY + tierCardH
     // 单行从左向右排布；多个核心都有直连设备时顺延错开，避免相互遮挡
@@ -500,16 +629,23 @@ function computeLayout(data, netName = '') {
     directRight = Math.max(directRight, prevDirectRight)
     const railY = topY + 22
     const iconTop = railY + 12
-    const firstCenter = startX + iconW / 2
-    const lastCenter = startX + (nodes.length - 1) * directStep + iconW / 2
+    const centers = nodes.map((_, idx) => startX + idx * directStep + cellW / 2)
     const rails = [{
-      x1: Math.min(spineX, firstCenter),
-      x2: Math.max(spineX, lastCenter),
+      x1: Math.min(spineX, centers[0]),
+      x2: Math.max(spineX, centers[centers.length - 1]),
       y: railY,
-      drops: nodes.map((_, idx) => ({ x: startX + idx * directStep + iconW / 2, y2: iconTop })),
+      drops: centers.map((cx) => ({ x: cx, y2: iconTop })),
     }]
-    const icons = nodes.map((n, idx) => ({ node: n, x: startX + idx * directStep, y: iconTop, fill: '#0a2436' }))
-    directBottom = Math.max(directBottom, iconTop + iconH)
+    const icons = nodes.map((n, idx) => ({
+      node: n,
+      x: centers[idx] - iconW / 2,
+      cx: centers[idx],
+      y: iconTop,
+      fill: '#0a2436',
+      nameText: truncatePx(n.label || n.ip || '', labelMaxW, 10.5),
+      ipText: n.ip || '',
+    }))
+    directBottom = Math.max(directBottom, iconTop + iconH + 28)
     directBlocks.push({
       coreId: c.node.id,
       color: c.color,
@@ -525,12 +661,8 @@ function computeLayout(data, netName = '') {
   }
   if (directRight + marginX > width) width = directRight + marginX
 
-  // 接入图标在可用宽度内均匀铺开，右侧台数对齐到画布右缘
+  // 右侧台数对齐到画布右缘
   const countX = width - marginX - 46
-  const iconSpan = Math.max(0, countX - 22 - accessStartX - iconW)
-  const iconStep = maxCols > 1
-    ? Math.max(iconW + minGapX, Math.min(76, Math.floor(iconSpan / (maxCols - 1))))
-    : iconW + minGapX
 
   // 顶层设备之间的互联：走卡片上方的独立走线通道，按跨度由内到外分层，避免穿过卡片
   const tierPairs = []
@@ -571,7 +703,7 @@ function computeLayout(data, netName = '') {
   const rows = rowsRaw.map((r) => {
     const count = r.children.length
     const lines = Math.max(1, Math.ceil(count / maxCols))
-    const rowH = Math.max(78, 22 + lines * iconH + (lines - 1) * 16 + 18)
+    const rowH = Math.max(86, 14 + lines * lineStride)
     const y = cursorY
     cursorY += rowH + 14
 
@@ -580,25 +712,25 @@ function computeLayout(data, netName = '') {
     const children = []
     for (let line = 0; line < lines; line += 1) {
       const chunk = r.children.slice(line * maxCols, (line + 1) * maxCols)
-      const railY = y + 8 + line * (iconH + 16)
+      const railY = y + 8 + line * lineStride
       const iconTop = railY + 14
       const firstX = accessStartX
-      const lastCenter = firstX + Math.max(0, chunk.length - 1) * iconStep + iconW / 2
+      const centers = chunk.map((_, idx) => firstX + idx * cellW + cellW / 2)
       rails.push({
         x1: trunkX,
-        x2: lastCenter,
+        x2: centers.length ? centers[centers.length - 1] : firstX,
         y: railY,
-        drops: chunk.map((_, idx) => ({
-          x: firstX + idx * iconStep + iconW / 2,
-          y2: iconTop,
-        })),
+        drops: centers.map((cx) => ({ x: cx, y2: iconTop })),
       })
       chunk.forEach((n, idx) => {
         children.push({
           node: n,
-          x: firstX + idx * iconStep,
+          x: centers[idx] - iconW / 2,
+          cx: centers[idx],
           y: iconTop,
           fill: '#0a2436',
+          nameText: truncatePx(n.label || n.ip || '', labelMaxW, 10.5),
+          ipText: n.ip || '',
         })
       })
     }
@@ -741,6 +873,11 @@ function toggleFullscreen() {
 }
 
 function onGuideKeydown(e) {
+  if (e.key === 'Escape' && radial.visible) {
+    hideRadial()
+    e.preventDefault()
+    return
+  }
   if (e.key === 'Escape' && fsMode.value && !document.fullscreenElement) {
     exitFullscreen()
     e.preventDefault()
@@ -757,6 +894,7 @@ function zoomOut() {
 function onWheel(e) {
   const stage = stageRef.value
   if (!stage) return
+  hideRadial()
   const old = zoom.value
   const factor = e.deltaY > 0 ? 0.9 : 1.1
   const next = Math.max(0.3, Math.min(2.4, Math.round(old * factor * 100) / 100))
@@ -890,6 +1028,7 @@ watch(layout, () => {
 
 onMounted(async () => {
   window.addEventListener('keydown', onGuideKeydown)
+  document.addEventListener('pointerdown', onDocumentPointerDown)
   if (!appState.networks.length) {
     try { await refreshOverview() } catch { /* ignore */ }
   }
@@ -902,6 +1041,7 @@ onBeforeUnmount(() => {
   window.removeEventListener('mousemove', onStageMouseMove)
   window.removeEventListener('mouseup', onStageMouseUp)
   window.removeEventListener('keydown', onGuideKeydown)
+  document.removeEventListener('pointerdown', onDocumentPointerDown)
   document.removeEventListener('fullscreenchange', onFullscreenChange)
 })
 
@@ -981,6 +1121,10 @@ defineExpose({ refresh: loadData })
 }
 .tg-clickable {
   cursor: pointer;
+}
+.guide-radial {
+  position: fixed;
+  z-index: 2300;
 }
 .guide-selected {
   display: flex;
