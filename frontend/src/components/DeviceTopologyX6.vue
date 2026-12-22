@@ -668,7 +668,7 @@ defineExpose({
 .dt-minimap {
   position: absolute;
   right: 10px;
-  top: 10px;
+  bottom: 10px;
   z-index: 5;
   width: 184px;
   height: 124px;
