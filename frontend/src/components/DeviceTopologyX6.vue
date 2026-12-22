@@ -295,6 +295,52 @@ function setEdgeLabels(edge, text, opacity = 1) {
   }])
 }
 
+// 线缆样式混用：相邻层级的常规链路走直角折线；跨层长链路 / 同层链路改为平滑曲线，减少正交线拥挤
+let classifyRaf = 0
+function scheduleClassifyRoutes() {
+  if (classifyRaf) return
+  classifyRaf = requestAnimationFrame(() => {
+    classifyRaf = 0
+    classifyEdgeRoutes()
+  })
+}
+
+function classifyEdgeRoutes() {
+  if (!graph) return
+  const edges = graph.getEdges()
+  if (!edges.length) return
+  const horizontal = (props.layout || 'TB') === 'LR'
+  const centerOf = (cell) => {
+    if (!cell) return null
+    const p = cell.position()
+    const s = cell.getSize()
+    return { x: p.x + s.width / 2, y: p.y + s.height / 2 }
+  }
+  const rankDist = edges.map((e) => {
+    const a = centerOf(e.getSourceCell())
+    const b = centerOf(e.getTargetCell())
+    if (!a || !b) return 0
+    return Math.abs(horizontal ? b.x - a.x : b.y - a.y)
+  })
+  const sorted = rankDist.filter((d) => d > 1).sort((a, b) => a - b)
+  const median = sorted.length ? sorted[Math.floor(sorted.length / 2)] : (horizontal ? 140 : 112)
+  const longThreshold = Math.max(median * 1.8, horizontal ? 240 : 190)
+  const sameRankMax = Math.max(24, median * 0.35)
+  edges.forEach((e, idx) => {
+    const d = rankDist[idx]
+    const raw = e.getData()?.raw || {}
+    // 跨多层的长链路、同层设备间的横向链路、手工/补充链路使用平滑曲线，其余使用正交折线
+    const useCurve = d > longThreshold || (d > 0 && d < sameRankMax) || Boolean(raw.manual)
+    if (useCurve) {
+      e.setRouter({ name: 'normal' })
+      e.setConnector({ name: 'smooth' })
+    } else {
+      e.setRouter({ name: 'manhattan', args: { padding: 18 } })
+      e.setConnector({ name: 'rounded', args: { radius: 6 } })
+    }
+  })
+}
+
 function disposeGraph() {
   if (graph) {
     graph.dispose()
@@ -389,6 +435,8 @@ function initGraph() {
       if (edge) setEdgeLabels(edge, edgeLabelText(e))
     }
   })
+  classifyEdgeRoutes()
+  graph.on('node:change:position', scheduleClassifyRoutes)
 
   graph.on('node:click', ({ node }) => {
     selectedNodeId = node.id
@@ -527,7 +575,10 @@ function applyLayout(name) {
       if (p) n.position(p.x, p.y)
     }
   })
-  requestAnimationFrame(() => fit())
+  requestAnimationFrame(() => {
+    classifyEdgeRoutes()
+    fit()
+  })
 }
 
 function fit() {
@@ -643,7 +694,10 @@ watch(
         if (p && typeof p.x === 'number' && typeof p.y === 'number') n.position(p.x, p.y)
       }
     })
-    requestAnimationFrame(() => fit())
+    requestAnimationFrame(() => {
+      classifyEdgeRoutes()
+      fit()
+    })
   },
   { deep: true },
 )
