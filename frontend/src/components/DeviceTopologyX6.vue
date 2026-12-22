@@ -414,6 +414,65 @@ function classifyEdgeRoutes() {
     plans.push({ e, ...plan })
   })
 
+  // 固定连接边并为每条边分配在设备边上的相对位置：多条边按对端方向均匀排布，避免连接点随意
+  const endpointGroups = new Map()
+  const registerEndpoint = (p, role) => {
+    const side = role === 'src' ? p.srcSide : p.tgtSide
+    const node = role === 'src' ? p.a : p.b
+    const other = role === 'src' ? p.b : p.a
+    if (!side || !node) return
+    const key = `${node.id}|${side}`
+    if (!endpointGroups.has(key)) endpointGroups.set(key, [])
+    endpointGroups.get(key).push({ p, role, other })
+  }
+  for (const p of plans) {
+    const sameRank = p.ra === p.rb
+    if (p.type === 'curve') {
+      if (horizontal) {
+        if (sameRank) {
+          p.srcSide = p.b.cy >= p.a.cy ? 'bottom' : 'top'
+          p.tgtSide = p.b.cy >= p.a.cy ? 'top' : 'bottom'
+        } else {
+          p.srcSide = p.b.cx >= p.a.cx ? 'right' : 'left'
+          p.tgtSide = p.b.cx >= p.a.cx ? 'left' : 'right'
+        }
+      } else {
+        if (sameRank) {
+          p.srcSide = p.b.cx >= p.a.cx ? 'right' : 'left'
+          p.tgtSide = p.b.cx >= p.a.cx ? 'left' : 'right'
+        } else {
+          p.srcSide = p.b.cy >= p.a.cy ? 'bottom' : 'top'
+          p.tgtSide = p.b.cy >= p.a.cy ? 'top' : 'bottom'
+        }
+      }
+    } else if (p.kind === 'same') {
+      p.srcSide = horizontal ? 'left' : 'top'
+      p.tgtSide = horizontal ? 'left' : 'top'
+    } else {
+      const positive = horizontal ? p.b.cx >= p.a.cx : p.b.cy >= p.a.cy
+      if (horizontal) {
+        p.srcSide = positive ? 'right' : 'left'
+        p.tgtSide = positive ? 'left' : 'right'
+      } else {
+        p.srcSide = positive ? 'bottom' : 'top'
+        p.tgtSide = positive ? 'top' : 'bottom'
+      }
+    }
+    registerEndpoint(p, 'src')
+    registerEndpoint(p, 'tgt')
+  }
+  for (const [key, list] of endpointGroups.entries()) {
+    const side = key.split('|')[1]
+    const alongX = side === 'top' || side === 'bottom'
+    list.sort((m, n) => (alongX ? m.other.cx - n.other.cx : m.other.cy - n.other.cy))
+    const count = list.length
+    list.forEach((item, i) => {
+      const frac = count <= 1 ? 0 : -0.32 + (0.64 * i) / (count - 1)
+      if (item.role === 'src') item.p.srcFrac = frac
+      else item.p.tgtFrac = frac
+    })
+  }
+
   // 为同层与相邻层的折线分配独立车道（平行走线，避免挤在一起）
   const groups = new Map()
   for (const p of plans) {
@@ -468,39 +527,32 @@ function classifyEdgeRoutes() {
     }
   }
 
-  const setAnchors = (e, a, b, sideA, sideB) => {
-    e.setSource({ cell: a.id, anchor: sideA })
-    e.setTarget({ cell: b.id, anchor: sideB })
+  const anchorObj = (side, frac) => {
+    const val = `${Math.round((frac || 0) * 100)}%`
+    return side === 'top' || side === 'bottom'
+      ? { name: side, args: { dx: val } }
+      : { name: side, args: { dy: val } }
+  }
+  const anchorPoint = (box, side, frac) => {
+    const f = frac || 0
+    if (side === 'top') return { x: box.cx + f * box.width, y: box.top }
+    if (side === 'bottom') return { x: box.cx + f * box.width, y: box.bottom }
+    if (side === 'left') return { x: box.left, y: box.cy + f * box.height }
+    return { x: box.right, y: box.cy + f * box.height }
+  }
+  const setAnchors = (e, p) => {
+    e.setSource({ cell: p.a.id, anchor: anchorObj(p.srcSide, p.srcFrac) })
+    e.setTarget({ cell: p.b.id, anchor: anchorObj(p.tgtSide, p.tgtFrac) })
   }
 
   for (const p of plans) {
     const { e, a, b, idx } = p
+    setAnchors(e, p)
+    const sa = anchorPoint(a, p.srcSide, p.srcFrac)
+    const ta = anchorPoint(b, p.tgtSide, p.tgtFrac)
     if (p.type === 'curve') {
-      // 纯曲线按布局方向固定出入边：纵向布局从上下边出入，横向布局从左右边出入，形成自然 S 曲线
-      const sameRank = p.ra === p.rb
-      let sideA
-      let sideB
-      let curveDir
-      if (horizontal) {
-        curveDir = sameRank ? 'V' : 'H'
-        if (sameRank) {
-          sideA = b.cy >= a.cy ? 'bottom' : 'top'
-          sideB = b.cy >= a.cy ? 'top' : 'bottom'
-        } else {
-          sideA = b.cx >= a.cx ? 'right' : 'left'
-          sideB = b.cx >= a.cx ? 'left' : 'right'
-        }
-      } else {
-        curveDir = sameRank ? 'H' : 'V'
-        if (sameRank) {
-          sideA = b.cx >= a.cx ? 'right' : 'left'
-          sideB = b.cx >= a.cx ? 'left' : 'right'
-        } else {
-          sideA = b.cy >= a.cy ? 'bottom' : 'top'
-          sideB = b.cy >= a.cy ? 'top' : 'bottom'
-        }
-      }
-      setAnchors(e, a, b, sideA, sideB)
+      // 纯曲线方向由出入边决定：上下边出入走垂直 S 曲线，左右边出入走水平 S 曲线
+      const curveDir = (p.srcSide === 'left' || p.srcSide === 'right') ? 'H' : 'V'
       e.setRouter({ name: 'normal' })
       e.setConnector({ name: 'smooth', args: { direction: curveDir } })
       e.setVertices([])
@@ -515,12 +567,11 @@ function classifyEdgeRoutes() {
         const useTop = (a.cy + b.cy) / 2 < (gMinTop + gMaxBottom) / 2
         const stagger = 22 + (idx % 6) * 14
         const gy = useTop ? gMinTop - stagger : gMaxBottom + stagger
-        setAnchors(e, a, b, right ? 'right' : 'left', right ? 'left' : 'right')
         vertices = [
-          { x: Math.round(outX), y: Math.round(a.cy) },
+          { x: Math.round(outX), y: Math.round(sa.y) },
           { x: Math.round(outX), y: Math.round(gy) },
           { x: Math.round(inX), y: Math.round(gy) },
-          { x: Math.round(inX), y: Math.round(b.cy) },
+          { x: Math.round(inX), y: Math.round(ta.y) },
         ]
       } else {
         const down = p.rb > p.ra
@@ -529,27 +580,24 @@ function classifyEdgeRoutes() {
         const useLeft = (a.cx + b.cx) / 2 < (gMinLeft + gMaxRight) / 2
         const stagger = 22 + (idx % 6) * 14
         const gx = useLeft ? gMinLeft - stagger : gMaxRight + stagger
-        setAnchors(e, a, b, down ? 'bottom' : 'top', down ? 'top' : 'bottom')
         vertices = [
-          { x: Math.round(a.cx), y: Math.round(outY) },
+          { x: Math.round(sa.x), y: Math.round(outY) },
           { x: Math.round(gx), y: Math.round(outY) },
           { x: Math.round(gx), y: Math.round(inY) },
-          { x: Math.round(b.cx), y: Math.round(inY) },
+          { x: Math.round(ta.x), y: Math.round(inY) },
         ]
       }
     } else if (p.kind === 'same') {
       const lane = p.lane != null ? p.lane : (horizontal ? rankBounds[p.ra].minLeft - 24 : rankBounds[p.ra].minTop - 24)
       if (horizontal) {
-        setAnchors(e, a, b, 'left', 'left')
         vertices = [
-          { x: Math.round(lane), y: Math.round(a.cy) },
-          { x: Math.round(lane), y: Math.round(b.cy) },
+          { x: Math.round(lane), y: Math.round(sa.y) },
+          { x: Math.round(lane), y: Math.round(ta.y) },
         ]
       } else {
-        setAnchors(e, a, b, 'top', 'top')
         vertices = [
-          { x: Math.round(a.cx), y: Math.round(lane) },
-          { x: Math.round(b.cx), y: Math.round(lane) },
+          { x: Math.round(sa.x), y: Math.round(lane) },
+          { x: Math.round(ta.x), y: Math.round(lane) },
         ]
       }
     } else {
@@ -557,31 +605,29 @@ function classifyEdgeRoutes() {
       const lane = p.lane
       const down = p.rb > p.ra
       if (horizontal) {
-        setAnchors(e, a, b, down ? 'right' : 'left', down ? 'left' : 'right')
         if (lane != null) {
           vertices = [
-            { x: Math.round(lane), y: Math.round(a.cy) },
-            { x: Math.round(lane), y: Math.round(b.cy) },
+            { x: Math.round(lane), y: Math.round(sa.y) },
+            { x: Math.round(lane), y: Math.round(ta.y) },
           ]
         } else {
           const laneX = down ? (a.right + b.left) / 2 : (b.right + a.left) / 2
           vertices = [
-            { x: Math.round(laneX), y: Math.round(a.cy) },
-            { x: Math.round(laneX), y: Math.round(b.cy) },
+            { x: Math.round(laneX), y: Math.round(sa.y) },
+            { x: Math.round(laneX), y: Math.round(ta.y) },
           ]
         }
       } else {
-        setAnchors(e, a, b, down ? 'bottom' : 'top', down ? 'top' : 'bottom')
         if (lane != null) {
           vertices = [
-            { x: Math.round(a.cx), y: Math.round(lane) },
-            { x: Math.round(b.cx), y: Math.round(lane) },
+            { x: Math.round(sa.x), y: Math.round(lane) },
+            { x: Math.round(ta.x), y: Math.round(lane) },
           ]
         } else {
           const laneY = down ? (a.bottom + b.top) / 2 : (b.bottom + a.top) / 2
           vertices = [
-            { x: Math.round(a.cx), y: Math.round(laneY) },
-            { x: Math.round(b.cx), y: Math.round(laneY) },
+            { x: Math.round(sa.x), y: Math.round(laneY) },
+            { x: Math.round(ta.x), y: Math.round(laneY) },
           ]
         }
       }
