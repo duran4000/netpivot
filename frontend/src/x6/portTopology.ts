@@ -907,8 +907,8 @@ export function dagreLayout(
     // 留出更宽的走线通道，方便同一组链路在通道内错开成多条可区分的线
     nodesep: direction === 'TB' ? 84 : 64,
     ranksep: direction === 'TB' ? 108 : 136,
-    marginx: 32,
-    marginy: 32,
+    marginx: 10,
+    marginy: 10,
   })
   g.setDefaultEdgeLabel(() => ({}))
   const ids = new Set<string>()

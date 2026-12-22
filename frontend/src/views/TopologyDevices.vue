@@ -1033,8 +1033,8 @@ onMounted(async () => {
   word-break: break-all;
 }
 .toolbar-card {
-  margin-bottom: 10px;
-  padding: 10px 12px;
+  margin-bottom: 6px;
+  padding: 6px 10px;
   flex-shrink: 0;
 }
 .timeline-banner {
@@ -1079,14 +1079,14 @@ onMounted(async () => {
   flex: 1;
   min-height: 420px;
   display: flex;
-  gap: 12px;
+  gap: 8px;
   overflow: hidden;
 }
 .graph-wrap {
   flex: 1;
   min-width: 0;
   position: relative;
-  padding: 6px;
+  padding: 2px;
   overflow: hidden;
 }
 .graph-wrap > :deep(.cy-container),
@@ -1137,9 +1137,9 @@ onMounted(async () => {
   border: 1px dashed #6b7280;
 }
 .detail-panel {
-  width: 310px;
+  width: 290px;
   flex-shrink: 0;
-  padding: 14px;
+  padding: 12px;
   overflow: auto;
 }
 .detail-title {

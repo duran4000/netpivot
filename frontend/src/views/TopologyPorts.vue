@@ -1101,15 +1101,15 @@ onBeforeUnmount(() => {
   box-shadow: 0 6px 18px rgba(37, 99, 235, 0.28);
 }
 .toolbar-card {
-  margin-bottom: 10px;
-  padding: 10px 12px;
+  margin-bottom: 6px;
+  padding: 6px 10px;
   flex-shrink: 0;
 }
 .topo-body {
   flex: 1;
   min-height: 420px;
   display: flex;
-  gap: 12px;
+  gap: 8px;
   overflow: hidden;
 }
 .graph-wrap {
@@ -1310,9 +1310,9 @@ html.dark .path-summary { background: #052e16; border-color: #166534; color: #86
   justify-content: center;
 }
 .detail-panel {
-  width: 320px;
+  width: 300px;
   flex-shrink: 0;
-  padding: 14px;
+  padding: 12px;
   overflow: auto;
 }
 .detail-title {

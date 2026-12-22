@@ -1,11 +1,9 @@
 <template>
   <div class="page topology-shell">
-    <div class="page-header">
-      <div>
+    <div class="page-header topology-header">
+      <div class="topo-heading">
         <h2 class="page-title">网络拓扑</h2>
-        <div class="page-subtitle">
-          统一拓扑入口：设备拓扑用于查看整体架构、历史回溯、拓扑对比与单点故障模拟；端口拓扑用于查看设备真实端口排布、手工/补充链路与链路排障；导览视图按核心/汇聚/接入分区聚合展示，适合汇报与整体导览
-        </div>
+        <span class="topo-heading-tip">设备架构 · 端口排布 · 分区导览</span>
       </div>
       <div class="toolbar-row">
         <el-radio-group v-model="tab" size="default" @change="onTabChange">
@@ -103,6 +101,25 @@ onMounted(async () => {
   display: flex;
   flex-direction: column;
   overflow: hidden;
+  padding: 10px 14px 10px;
+}
+.topology-shell .topology-header {
+  align-items: center;
+  margin-bottom: 8px;
+  gap: 10px;
+}
+.topo-heading {
+  display: flex;
+  align-items: baseline;
+  gap: 10px;
+  min-width: 0;
+}
+.topo-heading-tip {
+  font-size: 12px;
+  color: var(--np-text-muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 .topology-shell > :deep(.topology-view) {
   flex: 1;

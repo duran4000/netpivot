@@ -427,8 +427,8 @@ function computePositions(nodes, edges, layoutName) {
     ranksep: rankdir === 'LR' ? 160 : 150,
     ranker: 'network-simplex',
     acyclicer: 'greedy',
-    marginx: 40,
-    marginy: 40,
+    marginx: 8,
+    marginy: 8,
   })
   g.setDefaultEdgeLabel(() => ({}))
   for (const n of nodes) {
@@ -1117,7 +1117,7 @@ function applyLayout(name) {
 
 function fit() {
   if (!graph) return
-  graph.zoomToFit({ padding: 36, maxScale: 1.05 })
+  graph.zoomToFit({ padding: 8, maxScale: 1.15 })
 }
 
 function zoomIn() {

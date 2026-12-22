@@ -2,14 +2,21 @@
   <div v-if="isBarePage" class="bare-shell">
     <router-view />
   </div>
-  <div v-else class="layout">
-    <aside class="sidebar">
-      <div class="brand" @click="$router.push(homePath)">
-        <div class="brand-logo">N</div>
-        <div>
-          <div class="brand-name">NetPivot</div>
-          <div class="brand-sub">网络拓扑与运维平台</div>
+  <div v-else class="layout" :class="{ 'sidebar-collapsed': sidebarCollapsed }">
+    <aside v-show="!sidebarCollapsed" class="sidebar">
+      <div class="sidebar-head">
+        <div class="brand" @click="$router.push(homePath)">
+          <div class="brand-logo">N</div>
+          <div>
+            <div class="brand-name">NetPivot</div>
+            <div class="brand-sub">网络拓扑与运维平台</div>
+          </div>
         </div>
+        <el-tooltip content="隐藏菜单栏" placement="right">
+          <button type="button" class="sidebar-toggle" @click="toggleSidebar">
+            <el-icon :size="16"><Fold /></el-icon>
+          </button>
+        </el-tooltip>
       </div>
 
       <template v-if="canQuickSearch">
@@ -84,6 +91,9 @@
         </el-dropdown>
       </div>
     </aside>
+    <button v-if="sidebarCollapsed" type="button" class="sidebar-reveal" title="显示菜单栏" @click="toggleSidebar">
+      <el-icon :size="15"><Expand /></el-icon>
+    </button>
 
     <main class="main">
       <router-view v-slot="{ Component }">
@@ -195,7 +205,7 @@
 import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { ElMessage } from 'element-plus'
-import { Lock, SwitchButton, CaretTop, Search, Bell, Moon, Sunny, FullScreen } from '@element-plus/icons-vue'
+import { Lock, SwitchButton, CaretTop, Search, Bell, Moon, Sunny, FullScreen, Fold, Expand } from '@element-plus/icons-vue'
 import { get, post } from './api'
 import { applyTheme, appState, clearAuth, openCommandPalette, refreshOverview, setCurrentNetwork, toggleTheme } from './store'
 import TaskDrawer from './components/TaskDrawer.vue'
@@ -392,6 +402,16 @@ function goPage(path) {
 
 const pwdDialog = reactive({ visible: false, saving: false, old: '', new1: '', new2: '' })
 const forcePwd = ref(false)
+const sidebarCollapsed = ref(localStorage.getItem('netpivot.sidebar.collapsed') === '1')
+
+function toggleSidebar() {
+  sidebarCollapsed.value = !sidebarCollapsed.value
+  try {
+    localStorage.setItem('netpivot.sidebar.collapsed', sidebarCollapsed.value ? '1' : '0')
+  } catch {
+    /* ignore */
+  }
+}
 
 watch(
   () => appState.auth.user,
@@ -501,6 +521,7 @@ onBeforeUnmount(() => {
   overflow: auto;
 }
 .layout {
+  position: relative;
   display: flex;
   height: 100%;
   overflow: hidden;
@@ -514,12 +535,61 @@ onBeforeUnmount(() => {
   flex-direction: column;
   padding: 14px 10px 12px;
 }
+.sidebar-head {
+  display: flex;
+  align-items: flex-start;
+  gap: 2px;
+}
 .brand {
+  flex: 1;
+  min-width: 0;
   display: flex;
   align-items: center;
   gap: 10px;
-  padding: 4px 8px 12px;
+  padding: 4px 2px 12px 8px;
   cursor: pointer;
+}
+.sidebar-toggle {
+  margin-top: 5px;
+  background: transparent;
+  border: none;
+  color: #94a3b8;
+  cursor: pointer;
+  padding: 5px;
+  border-radius: 6px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  transition: background 0.15s, color 0.15s;
+}
+.sidebar-toggle:hover {
+  background: rgba(148, 163, 184, 0.16);
+  color: #fff;
+}
+.sidebar-reveal {
+  position: absolute;
+  left: 0;
+  top: 14px;
+  z-index: 200;
+  width: 22px;
+  height: 44px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: var(--np-sidebar-bg);
+  color: #cbd5e1;
+  border: none;
+  border-radius: 0 8px 8px 0;
+  cursor: pointer;
+  box-shadow: 2px 0 8px rgba(15, 23, 42, 0.18);
+  transition: background 0.15s, color 0.15s;
+}
+.sidebar-reveal:hover {
+  background: #1e293b;
+  color: #fff;
+}
+.layout.sidebar-collapsed .main :deep(.page) {
+  padding-left: 30px;
 }
 .brand-logo {
   width: 36px;

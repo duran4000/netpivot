@@ -470,12 +470,12 @@ function runLayeredLayout(direction = 'TB') {
       n.position({ x: horiz ? p.y : p.x, y: horiz ? p.x : p.y })
     }
   })
-  cy.fit(undefined, 36)
+  cy.fit(undefined, 10)
   scheduleMiniRender()
 }
 
 function layoutOptions(name) {
-  const base = { fit: true, padding: 36, animate: false }
+  const base = { fit: true, padding: 10, animate: false }
   if (name === 'TB' || name === 'LR') {
     return { name: 'dagre', rankDir: name, nodeSep: 42, rankSep: 105, edgeSep: 8, ...base }
   }
@@ -511,7 +511,7 @@ function applySavedPositions() {
     const p = pos[n.id()]
     if (p && typeof p.x === 'number' && typeof p.y === 'number') n.position({ x: p.x, y: p.y })
   })
-  cy.fit(undefined, 36)
+  cy.fit(undefined, 10)
   scheduleMiniRender()
 }
 

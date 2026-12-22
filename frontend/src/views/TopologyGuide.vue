@@ -1,5 +1,5 @@
 <template>
-  <div class="guide-view">
+  <div ref="fsRoot" class="guide-view" :class="{ 'fs-mode': fsMode }">
     <div class="guide-toolbar card card-pad">
       <div class="gt-title">
         <b>导览视图</b>
@@ -13,6 +13,8 @@
       <el-button size="small" @click="fitView">适应</el-button>
       <el-button size="small" :icon="Download" @click="downloadSvg">导出 SVG</el-button>
       <el-button size="small" :icon="Picture" @click="downloadPng">导出 PNG</el-button>
+      <el-button size="small" :icon="FullScreen" :title="fsMode ? '退出全屏 (Esc)' : '全屏显示导览视图'"
+        @click="toggleFullscreen">{{ fsMode ? '退出全屏' : '全屏' }}</el-button>
     </div>
 
     <div
@@ -247,7 +249,7 @@
 <script setup>
 import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import { ElMessage } from 'element-plus'
-import { Refresh, Download, Picture } from '@element-plus/icons-vue'
+import { Refresh, Download, Picture, FullScreen } from '@element-plus/icons-vue'
 import DeviceSnapshotDialog from '../components/DeviceSnapshotDialog.vue'
 import { get, ROLE_COLORS } from '../api'
 import { appState, refreshOverview, setCurrentNetwork } from '../store'
@@ -258,6 +260,9 @@ const loading = ref(false)
 const zoom = ref(1)
 const stageRef = ref(null)
 const svgRef = ref(null)
+const fsRoot = ref(null)
+const fsMode = ref(false)
+let usingNativeFs = false
 const selectedId = ref('')
 const snap = reactive({ visible: false, ip: '', label: '', tab: 'parsed' })
 
@@ -693,10 +698,53 @@ function fitView() {
   const stage = stageRef.value
   const l = layout.value
   if (!stage || !l) return
-  const availW = Math.max(320, stage.clientWidth - 28)
-  const availH = Math.max(260, stage.clientHeight - 28)
+  const availW = Math.max(320, stage.clientWidth - 14)
+  const availH = Math.max(260, stage.clientHeight - 14)
   const scale = Math.min(availW / l.width, availH / l.height)
-  zoom.value = Math.max(0.35, Math.min(1.35, Math.round(scale * 100) / 100))
+  zoom.value = Math.max(0.35, Math.min(1.45, Math.round(scale * 100) / 100))
+}
+
+function refitAfterResize() {
+  nextTick(() => setTimeout(() => { if (fsMode.value) fitView() }, 120))
+}
+
+function onFullscreenChange() {
+  if (!document.fullscreenElement && fsMode.value && usingNativeFs) {
+    usingNativeFs = false
+    fsMode.value = false
+    refitAfterResize()
+  }
+}
+
+function enterFullscreen() {
+  fsMode.value = true
+  usingNativeFs = false
+  document.addEventListener('fullscreenchange', onFullscreenChange)
+  const el = fsRoot.value
+  if (el?.requestFullscreen) {
+    el.requestFullscreen().then(() => { usingNativeFs = true }).catch(() => { usingNativeFs = false })
+  }
+  refitAfterResize()
+}
+
+function exitFullscreen() {
+  if (document.fullscreenElement) document.exitFullscreen?.().catch(() => {})
+  usingNativeFs = false
+  fsMode.value = false
+  document.removeEventListener('fullscreenchange', onFullscreenChange)
+  refitAfterResize()
+}
+
+function toggleFullscreen() {
+  if (fsMode.value) exitFullscreen()
+  else enterFullscreen()
+}
+
+function onGuideKeydown(e) {
+  if (e.key === 'Escape' && fsMode.value && !document.fullscreenElement) {
+    exitFullscreen()
+    e.preventDefault()
+  }
 }
 
 function zoomIn() {
@@ -841,6 +889,7 @@ watch(layout, () => {
 })
 
 onMounted(async () => {
+  window.addEventListener('keydown', onGuideKeydown)
   if (!appState.networks.length) {
     try { await refreshOverview() } catch { /* ignore */ }
   }
@@ -852,6 +901,8 @@ onMounted(async () => {
 onBeforeUnmount(() => {
   window.removeEventListener('mousemove', onStageMouseMove)
   window.removeEventListener('mouseup', onStageMouseUp)
+  window.removeEventListener('keydown', onGuideKeydown)
+  document.removeEventListener('fullscreenchange', onFullscreenChange)
 })
 
 defineExpose({ refresh: loadData })
@@ -863,16 +914,29 @@ defineExpose({ refresh: loadData })
   min-height: 0;
   display: flex;
   flex-direction: column;
-  gap: 10px;
+  gap: 8px;
   overflow: hidden;
+}
+.guide-view.fs-mode {
+  position: fixed;
+  inset: 0;
+  z-index: 2100;
+  margin: 0;
+  padding: 10px 14px;
+  background: var(--el-bg-color-page, #f5f7fa);
+  height: auto;
+  max-width: none;
+  overflow: hidden;
+}
+.guide-view.fs-mode .guide-stage {
+  min-height: 0;
 }
 .guide-toolbar {
   display: flex;
   align-items: center;
   gap: 8px;
   flex-wrap: wrap;
-  padding-top: 10px;
-  padding-bottom: 10px;
+  padding: 8px 12px;
 }
 .gt-title {
   display: flex;
@@ -902,7 +966,7 @@ defineExpose({ refresh: loadData })
   flex: 1;
   min-height: 420px;
   overflow: auto;
-  padding: 12px;
+  padding: 8px;
   background: #071320;
   border-color: #17314a;
   cursor: grab;

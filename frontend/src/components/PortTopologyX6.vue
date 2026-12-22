@@ -1168,7 +1168,7 @@ function onKeydown(e: KeyboardEvent) {
 
 function fit() {
   if (!graph) return
-  graph.zoomToFit({ padding: 36, maxScale: 1.05 })
+  graph.zoomToFit({ padding: 8, maxScale: 1.15 })
 }
 
 function zoomIn() {
