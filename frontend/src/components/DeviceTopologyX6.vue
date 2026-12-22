@@ -12,7 +12,7 @@
 </template>
 
 <script setup>
-import { onMounted, onBeforeUnmount, watch, ref, nextTick } from 'vue'
+import { onMounted, onActivated, onBeforeUnmount, watch, ref, nextTick } from 'vue'
 import { Graph } from '@antv/x6'
 import { Export } from '@antv/x6-plugin-export'
 import { MiniMap } from '@antv/x6-plugin-minimap'
@@ -44,6 +44,58 @@ let graph = null
 let nodeShapeRegistered = false
 let selectedNodeId = ''
 let selectedEdgeId = ''
+let resizeObserver = null
+let initRetryTimer = 0
+let initRetryCount = 0
+let renderToken = 0
+let lastCanvasSize = { w: 0, h: 0 }
+
+function clearInitTimer() {
+  if (initRetryTimer) {
+    clearTimeout(initRetryTimer)
+    initRetryTimer = 0
+  }
+}
+
+// 页面切换/首次挂载时容器可能尚未完成布局，等容器有实际尺寸后再初始化，避免画布尺寸为 0 导致空白
+function scheduleInitGraph() {
+  clearInitTimer()
+  initRetryCount = 0
+  const tryInit = () => {
+    const el = canvasRef.value
+    if (!el) return
+    if (el.clientWidth < 2 || el.clientHeight < 2) {
+      initRetryCount += 1
+      if (initRetryCount <= 80) {
+        initRetryTimer = setTimeout(tryInit, 80)
+      }
+      return
+    }
+    initGraph()
+  }
+  initRetryTimer = setTimeout(tryInit, 0)
+}
+
+function setupResizeObserver() {
+  if (resizeObserver) {
+    resizeObserver.disconnect()
+    resizeObserver = null
+  }
+  const el = canvasRef.value
+  if (!el || typeof ResizeObserver === 'undefined') return
+  resizeObserver = new ResizeObserver(() => {
+    const cur = canvasRef.value
+    if (!graph || !cur) return
+    const w = cur.clientWidth
+    const h = cur.clientHeight
+    if (w < 2 || h < 2) return
+    const wasEmpty = lastCanvasSize.w < 2 || lastCanvasSize.h < 2
+    lastCanvasSize = { w, h }
+    graph.resize(w, h)
+    if (wasEmpty) requestAnimationFrame(() => { if (graph) fit() })
+  })
+  resizeObserver.observe(el)
+}
 
 const ROLE_FILL = {
   core: '#ffe3e3',
@@ -639,6 +691,13 @@ function classifyEdgeRoutes() {
 }
 
 function disposeGraph() {
+  clearInitTimer()
+  renderToken += 1
+  if (resizeObserver) {
+    resizeObserver.disconnect()
+    resizeObserver = null
+  }
+  lastCanvasSize = { w: 0, h: 0 }
   if (graph) {
     graph.dispose()
     graph = null
@@ -650,6 +709,13 @@ function initGraph() {
   if (!canvasRef.value) return
   registerNodeShape()
   disposeGraph()
+  const canvasEl = canvasRef.value
+  if (!canvasEl || canvasEl.clientWidth < 2 || canvasEl.clientHeight < 2) {
+    scheduleInitGraph()
+    return
+  }
+  const token = ++renderToken
+  lastCanvasSize = { w: canvasEl.clientWidth, h: canvasEl.clientHeight }
   selectedNodeId = ''
   selectedEdgeId = ''
   const allNodes = visibleNodes()
@@ -758,7 +824,16 @@ function initGraph() {
   })
 
   applyVisualState()
+  setupResizeObserver()
   requestAnimationFrame(() => {
+    if (token !== renderToken || !graph) return
+    const el = canvasRef.value
+    if (!el) return
+    if (el.clientWidth < 2 || el.clientHeight < 2) {
+      scheduleInitGraph()
+      return
+    }
+    graph.resize(el.clientWidth, el.clientHeight)
     fit()
     installMinimap()
     emit('ready')
@@ -956,12 +1031,31 @@ function exportSvgString() {
 }
 
 function onWindowResize() {
-  if (graph) graph.resize()
+  if (!graph) return
+  const el = canvasRef.value
+  if (el && el.clientWidth >= 2 && el.clientHeight >= 2) {
+    graph.resize(el.clientWidth, el.clientHeight)
+  }
 }
 
 onMounted(() => {
   window.addEventListener('resize', onWindowResize)
-  nextTick(() => initGraph())
+  scheduleInitGraph()
+})
+
+onActivated(() => {
+  // 若组件被缓存后返回，主动校正尺寸并重绘
+  nextTick(() => {
+    const el = canvasRef.value
+    if (!graph) {
+      scheduleInitGraph()
+      return
+    }
+    if (el && el.clientWidth >= 2 && el.clientHeight >= 2) {
+      graph.resize(el.clientWidth, el.clientHeight)
+      requestAnimationFrame(() => { if (graph) fit() })
+    }
+  })
 })
 
 onBeforeUnmount(() => {
@@ -971,7 +1065,7 @@ onBeforeUnmount(() => {
 
 watch(
   () => [props.graph, props.showUnmanaged, props.groupByFloor, props.showEdgeLabels, props.showMinimap, (props.showIds || []).join('|')],
-  () => nextTick(() => initGraph()),
+  () => scheduleInitGraph(),
   { deep: false },
 )
 

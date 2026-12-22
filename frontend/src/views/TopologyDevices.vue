@@ -510,8 +510,12 @@ function goDiagnose(ip) {
   router.push({ path: '/diagnose', query: { q: ip, ...(network.value ? { network: network.value } : {}) } })
 }
 
+let loadSeq = 0
+
 async function loadGraph() {
-  if (!network.value) return
+  const curNetwork = network.value
+  if (!curNetwork) return
+  const seq = ++loadSeq
   loading.value = true
   selectedNode.value = null
   selectedEdge.value = null
@@ -521,18 +525,21 @@ async function loadGraph() {
   selectedRun.value = ''
   try {
     const [g, ly, tl] = await Promise.all([
-      get(`/api/topology/${encodeURIComponent(network.value)}`),
-      get(`/api/topology/${encodeURIComponent(network.value)}/layout`).catch(() => ({ positions: {} })),
-      get(`/api/topology/${encodeURIComponent(network.value)}/timeline`).catch(() => ({ runs: [] })),
+      get(`/api/topology/${encodeURIComponent(curNetwork)}`),
+      get(`/api/topology/${encodeURIComponent(curNetwork)}/layout`).catch(() => ({ positions: {} })),
+      get(`/api/topology/${encodeURIComponent(curNetwork)}/timeline`).catch(() => ({ runs: [] })),
     ])
+    // 忽略过期请求，避免快速切换页面/网络时旧响应覆盖新拓扑导致空白
+    if (seq !== loadSeq) return
     graph.value = g
     savedPositions.value = ly.positions || {}
     timelineRuns.value = tl.runs || []
   } catch (e) {
+    if (seq !== loadSeq) return
     ElMessage.error(e.message)
     graph.value = null
   } finally {
-    loading.value = false
+    if (seq === loadSeq) loading.value = false
   }
 }
 
@@ -843,8 +850,13 @@ onMounted(async () => {
     }
   }
   const qNet = typeof route.query.network === 'string' ? route.query.network : ''
-  if (qNet && networks.value.some((n) => n.network === qNet)) setCurrentNetwork(qNet)
-  if (!network.value) network.value = appState.networks[0]?.network || ''
+  if (qNet && networks.value.some((n) => n.network === qNet)) {
+    setCurrentNetwork(qNet)
+    network.value = qNet
+  }
+  if (!network.value || !networks.value.some((n) => n.network === network.value)) {
+    network.value = networks.value[0]?.network || ''
+  }
   await loadGraph()
   const focus = typeof route.query.focus === 'string' ? route.query.focus : ''
   if (focus) {
