@@ -33,6 +33,8 @@ const props = defineProps({
   showIds: { type: Array, default: () => [] },
   flow: { type: Boolean, default: false },
   showMinimap: { type: Boolean, default: false },
+  // 连线样式：auto=自动混用（折线+曲线），curve=全部纯曲线，orth=全部折线
+  edgeStyle: { type: String, default: 'auto' },
 })
 const emit = defineEmits(['select-node', 'select-edge', 'ready'])
 
@@ -316,6 +318,7 @@ function classifyEdgeRoutes() {
   const edges = graph.getEdges()
   if (!edges.length) return
   const horizontal = (props.layout || 'TB') === 'LR'
+  const mode = props.edgeStyle || 'auto'
   const boxOf = (cell) => {
     if (!cell) return null
     const p = cell.position()
@@ -335,44 +338,81 @@ function classifyEdgeRoutes() {
   const median = sorted.length ? sorted[Math.floor(sorted.length / 2)] : (horizontal ? 140 : 112)
   const longThreshold = Math.max(median * 1.8, horizontal ? 240 : 190)
   const sameRankMax = Math.max(24, median * 0.35)
+
+  const plans = []
   edges.forEach((e, idx) => {
     const { a, b } = boxes[idx]
     if (!a || !b) return
     const d = rankDist[idx]
     const raw = e.getData()?.raw || {}
-    // 跨多层的长链路、同层设备间链路、手工/补充链路使用平滑曲线，其余使用受控正交通道折线
-    const useCurve = d > longThreshold || (d > 0 && d < sameRankMax) || Boolean(raw.manual)
-    // 每次重算前清空旧顶点，避免残留路由点
-    if (useCurve) {
+    let type = 'orth'
+    if (mode === 'curve') type = 'curve'
+    else if (mode === 'orth') type = 'orth'
+    else if (d > longThreshold || (d > 0 && d < sameRankMax) || Boolean(raw.manual)) type = 'curve'
+    if (type === 'orth') {
+      const goingDownOrRight = horizontal ? b.cx >= a.cx : b.cy >= a.cy
+      const gap = horizontal
+        ? (goingDownOrRight ? b.left - a.right : a.left - b.right)
+        : (goingDownOrRight ? b.top - a.bottom : a.top - b.bottom)
+      const base = horizontal
+        ? (goingDownOrRight ? (a.right + b.left) / 2 : (b.right + a.left) / 2)
+        : (goingDownOrRight ? (a.bottom + b.top) / 2 : (b.bottom + a.top) / 2)
+      const bucketKey = `${goingDownOrRight ? '1' : '0'}|${Math.round(base / 32)}`
+      plans.push({ e, type, a, b, base, gap: Math.max(0, gap), bucketKey, idx })
+    } else {
+      plans.push({ e, type, a, b, idx })
+    }
+  })
+
+  // 按通道桶给折线分配独立车道，避免多条折线挤在一起
+  const buckets = new Map()
+  for (const p of plans) {
+    if (p.type !== 'orth') continue
+    if (!buckets.has(p.bucketKey)) buckets.set(p.bucketKey, [])
+    buckets.get(p.bucketKey).push(p)
+  }
+  for (const [key, list] of buckets.entries()) {
+    const goingPositive = key.startsWith('1|')
+    list.sort((x, y) => (horizontal ? x.a.cy - y.a.cy : x.a.cx - y.a.cx))
+    // 自动模式下，同一通道过于拥挤时，多出的线自动改用纯曲线分流
+    if (mode === 'auto' && list.length > 6) {
+      list.forEach((p, i) => { if (i >= Math.floor(list.length / 2)) p.type = 'curve' })
+    }
+    const orth = list.filter((p) => p.type === 'orth')
+    if (!orth.length) continue
+    const minGap = Math.min(...orth.map((p) => p.gap || 0))
+    const spacing = Math.max(4, Math.min(12, (minGap > 0 ? (minGap - 16) / Math.max(1, orth.length) : 8)))
+    orth.forEach((p, i) => {
+      p.lane = p.base + ((i - (orth.length - 1) / 2) * spacing) * 1
+      p.goingPositive = goingPositive
+    })
+  }
+
+  for (const p of plans) {
+    const { e, a, b } = p
+    if (p.type === 'curve') {
       e.setRouter({ name: 'normal' })
       e.setConnector({ name: 'smooth' })
       e.setVertices([])
-      return
+      continue
     }
+    const lane = p.lane != null ? p.lane : p.base
     let vertices = []
     if (horizontal) {
-      // 横向布局：在两列之间走竖向通道，再水平进入目标节点
-      const goingRight = b.cx >= a.cx
-      const laneX = goingRight ? (a.right + b.left) / 2 : (b.right + a.left) / 2
-      const jitter = ((idx % 5) - 2) * 4
       vertices = [
-        { x: Math.round(laneX + jitter), y: Math.round(a.cy) },
-        { x: Math.round(laneX + jitter), y: Math.round(b.cy) },
+        { x: Math.round(lane), y: Math.round(a.cy) },
+        { x: Math.round(lane), y: Math.round(b.cy) },
       ]
     } else {
-      // 纵向布局：在两层之间走横向通道，再垂直进入目标节点
-      const goingDown = b.cy >= a.cy
-      const laneY = goingDown ? (a.bottom + b.top) / 2 : (b.bottom + a.top) / 2
-      const jitter = ((idx % 5) - 2) * 4
       vertices = [
-        { x: Math.round(a.cx), y: Math.round(laneY + jitter) },
-        { x: Math.round(b.cx), y: Math.round(laneY + jitter) },
+        { x: Math.round(a.cx), y: Math.round(lane) },
+        { x: Math.round(b.cx), y: Math.round(lane) },
       ]
     }
     e.setRouter({ name: 'normal' })
     e.setConnector({ name: 'rounded', args: { radius: 10 } })
     e.setVertices(vertices)
-  })
+  }
 }
 
 function disposeGraph() {
@@ -715,6 +755,11 @@ watch(
 watch(
   () => props.layout,
   (val) => applyLayout(val),
+)
+
+watch(
+  () => props.edgeStyle,
+  () => classifyEdgeRoutes(),
 )
 
 watch(

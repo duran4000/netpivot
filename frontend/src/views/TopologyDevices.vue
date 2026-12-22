@@ -6,6 +6,11 @@
         <el-radio-button value="LR" title="横向层次布局（自动分层，减少连线交叉）">横向</el-radio-button>
       </el-radio-group>
       <el-button size="small" @click="autoLayout">自动布局</el-button>
+      <el-select v-model="edgeStyle" size="small" style="width: 132px" title="连线样式">
+        <el-option label="连线：自动混用" value="auto" />
+        <el-option label="连线：纯曲线" value="curve" />
+        <el-option label="连线：折线" value="orth" />
+      </el-select>
       <el-input v-model="search" placeholder="搜索设备名称 / IP" clearable size="default" style="width: 180px"
         @keyup.enter="doSearch" @clear="doSearch">
         <template #prefix><el-icon><Search /></el-icon></template>
@@ -90,6 +95,7 @@
           :show-unmanaged="showUnmanaged"
           :show-edge-labels="showEdgeLabels"
           :positions="savedPositions"
+          :edge-style="edgeStyle"
           :group-by-floor="groupByFloor"
           :highlights="topoHighlights"
           :focus="false"
@@ -370,6 +376,7 @@ const network = ref(appState.currentNetwork || '')
 const graph = ref(null)
 const loading = ref(false)
 const layout = ref('TB')
+const edgeStyle = ref('auto')
 const search = ref('')
 
 function autoLayout() {
