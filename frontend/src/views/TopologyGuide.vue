@@ -100,9 +100,9 @@
 
             <!-- 核心到汇聚的彩色总线 -->
             <g v-for="(bus, i) in layout.buses" :key="'bus-' + i">
-              <path :d="bus.trunk" fill="none" :stroke="bus.color" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" opacity="0.92" />
+              <path :d="bus.trunk" fill="none" :stroke="bus.color" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" opacity="0.92" :stroke-dasharray="bus.inferred ? '6 4' : ''" />
               <g v-for="(br, bi) in bus.branches" :key="bi">
-                <line :x1="br.x1" :y1="br.y" :x2="br.x2" :y2="br.y" :stroke="bus.color" stroke-width="1.8" />
+                <line :x1="br.x1" :y1="br.y" :x2="br.x2" :y2="br.y" :stroke="bus.color" stroke-width="1.8" :stroke-dasharray="br.inferred ? '5 4' : ''" />
                 <circle :cx="br.x1" :cy="br.y" r="3.2" :fill="bus.color" />
                 <circle :cx="br.x2" :cy="br.y" r="2.6" :fill="bus.color" />
               </g>
@@ -236,7 +236,7 @@
                 <line :x1="lg.x" :y1="layout.height - 29" :x2="lg.x + 34" :y2="layout.height - 29" :stroke="lg.color" stroke-width="2.4" />
                 <text :x="lg.x + 42" :y="layout.height - 25" fill="#8fb8d8" font-size="11.5">{{ lg.label }}</text>
               </g>
-              <text :x="layout.width - layout.marginX" :y="layout.height - 25" fill="#6f95b5" font-size="11.5" text-anchor="end">顶部走线为核心层互联，小图标代表末端设备</text>
+              <text :x="layout.width - layout.marginX" :y="layout.height - 25" fill="#6f95b5" font-size="11.5" text-anchor="end">顶部走线为核心层互联，小图标代表末端设备，虚线为按归属推断的汇聚连线</text>
             </g>
           </svg>
         </div>
@@ -577,13 +577,16 @@ function computeLayout(data, netName = '') {
     }
   }
 
-  // 汇聚分组按名称自然排序，未分组放在最后；只有真实相邻核心才绘制总线
+  // 汇聚分组按名称自然排序，未分组放在最后；优先连真实相邻核心，没有直连核心的按根设备/主核心推断归属（虚线标识）
+  const fallbackCoreId = (rootNode && coreIds.has(rootNode.id) ? rootNode.id : cores[0]?.id) || ''
   const rowsRaw = hubs.map((h) => {
     const neighbors = adj.get(h.id) || []
     const coreLink = cores.find((c) => neighbors.includes(c.id))?.id || ''
-    const colorCore = coreLink || findAnchor(h.id).coreId || cores[0]?.id || ''
+    const busCoreId = coreLink || fallbackCoreId
+    const colorCore = busCoreId || findAnchor(h.id).coreId || ''
     return {
-      node: h, groupLabel: '', groupSub: '', coreId: coreLink, busCoreId: coreLink,
+      node: h, groupLabel: '', groupSub: '', coreId: coreLink, busCoreId,
+      inferred: !coreLink && !!busCoreId,
       color: colorOfCore.get(colorCore) || '#22d3ee',
       children: assigned.get(h.id) || [],
     }
@@ -835,11 +838,13 @@ function computeLayout(data, netName = '') {
     const color = colorOfCore.get(c.id) || '#22d3ee'
     buses.push({
       color,
+      inferred: related.every((r) => r.inferred),
       trunk: `M ${startX} ${startY} H ${busX} V ${lastY}`,
       branches: related.map((r) => ({
         x1: busX,
         x2: r.x,
         y: r.y + r.h / 2,
+        inferred: !!r.inferred,
       })),
     })
   })
