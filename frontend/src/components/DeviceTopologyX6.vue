@@ -237,8 +237,8 @@ function computePositions(nodes, edges, layoutName) {
   g.setGraph({
     rankdir,
     // 增大层间距/节点间距，使用 network-simplex 减少长边交叉，降低节点与连线重叠
-    nodesep: rankdir === 'LR' ? 46 : 52,
-    ranksep: rankdir === 'LR' ? 140 : 112,
+    nodesep: rankdir === 'LR' ? 50 : 54,
+    ranksep: rankdir === 'LR' ? 160 : 150,
     ranker: 'network-simplex',
     acyclicer: 'greedy',
     marginx: 40,
@@ -324,90 +324,231 @@ function classifyEdgeRoutes() {
     const p = cell.position()
     const s = cell.getSize()
     return {
+      id: cell.id,
       cx: p.x + s.width / 2, cy: p.y + s.height / 2,
       left: p.x, top: p.y, right: p.x + s.width, bottom: p.y + s.height,
       width: s.width, height: s.height,
     }
   }
-  const boxes = edges.map((e) => ({ a: boxOf(e.getSourceCell()), b: boxOf(e.getTargetCell()) }))
-  const rankDist = boxes.map(({ a, b }) => {
-    if (!a || !b) return 0
-    return Math.abs(horizontal ? b.cx - a.cx : b.cy - a.cy)
-  })
-  const sorted = rankDist.filter((d) => d > 1).sort((x, y) => x - y)
-  const median = sorted.length ? sorted[Math.floor(sorted.length / 2)] : (horizontal ? 140 : 112)
-  const longThreshold = Math.max(median * 1.8, horizontal ? 240 : 190)
-  const sameRankMax = Math.max(24, median * 0.35)
+  const nodeBoxes = graph.getNodes().map((n) => boxOf(n)).filter(Boolean)
+  const byId = new Map(nodeBoxes.map((b) => [b.id, b]))
+  const gMinLeft = Math.min(...nodeBoxes.map((b) => b.left))
+  const gMaxRight = Math.max(...nodeBoxes.map((b) => b.right))
+  const gMinTop = Math.min(...nodeBoxes.map((b) => b.top))
+  const gMaxBottom = Math.max(...nodeBoxes.map((b) => b.bottom))
+
+  // 按主轴坐标聚类分层（层间距较大，容差 70px）
+  const centers = nodeBoxes.map((b) => (horizontal ? b.cx : b.cy)).sort((x, y) => x - y)
+  const layers = []
+  for (const v of centers) {
+    const last = layers[layers.length - 1]
+    if (last && v - last.max <= 70) {
+      last.max = v
+      last.sum += v
+      last.count += 1
+      last.avg = last.sum / last.count
+    } else {
+      layers.push({ min: v, max: v, sum: v, count: 1, avg: v })
+    }
+  }
+  const rankOf = (b) => {
+    const v = horizontal ? b.cx : b.cy
+    let best = 0
+    let bd = Infinity
+    layers.forEach((l, i) => {
+      const d = Math.abs(v - l.avg)
+      if (d < bd) { bd = d; best = i }
+    })
+    return best
+  }
+  const rankByNode = new Map(nodeBoxes.map((b) => [b.id, rankOf(b)]))
+  const rankBounds = layers.map(() => ({ minTop: Infinity, maxBottom: -Infinity, minLeft: Infinity, maxRight: -Infinity }))
+  for (const b of nodeBoxes) {
+    const rb = rankBounds[rankByNode.get(b.id)]
+    rb.minTop = Math.min(rb.minTop, b.top)
+    rb.maxBottom = Math.max(rb.maxBottom, b.bottom)
+    rb.minLeft = Math.min(rb.minLeft, b.left)
+    rb.maxRight = Math.max(rb.maxRight, b.right)
+  }
+
+  const curveSafe = (a, b) => {
+    const ignore = new Set([a.id, b.id])
+    for (let s = 1; s <= 9; s += 1) {
+      const t = 0.12 + (s / 10) * 0.76
+      const x = a.cx + (b.cx - a.cx) * t
+      const y = a.cy + (b.cy - a.cy) * t
+      for (const n of nodeBoxes) {
+        if (ignore.has(n.id)) continue
+        if (x > n.left - 10 && x < n.right + 10 && y > n.top - 10 && y < n.bottom + 10) return false
+      }
+    }
+    return true
+  }
 
   const plans = []
   edges.forEach((e, idx) => {
-    const { a, b } = boxes[idx]
+    const a = byId.get(e.getSourceCell()?.id)
+    const b = byId.get(e.getTargetCell()?.id)
     if (!a || !b) return
-    const d = rankDist[idx]
     const raw = e.getData()?.raw || {}
-    let type = 'orth'
-    if (mode === 'curve') type = 'curve'
-    else if (mode === 'orth') type = 'orth'
-    else if (d > longThreshold || (d > 0 && d < sameRankMax) || Boolean(raw.manual)) type = 'curve'
-    if (type === 'orth') {
-      const goingDownOrRight = horizontal ? b.cx >= a.cx : b.cy >= a.cy
-      const gap = horizontal
-        ? (goingDownOrRight ? b.left - a.right : a.left - b.right)
-        : (goingDownOrRight ? b.top - a.bottom : a.top - b.bottom)
-      const base = horizontal
-        ? (goingDownOrRight ? (a.right + b.left) / 2 : (b.right + a.left) / 2)
-        : (goingDownOrRight ? (a.bottom + b.top) / 2 : (b.bottom + a.top) / 2)
-      const bucketKey = `${goingDownOrRight ? '1' : '0'}|${Math.round(base / 32)}`
-      plans.push({ e, type, a, b, base, gap: Math.max(0, gap), bucketKey, idx })
+    const ra = rankByNode.get(a.id) ?? 0
+    const rb = rankByNode.get(b.id) ?? 0
+    const dr = rb - ra
+    let plan
+    if (mode === 'curve') {
+      plan = { type: 'curve' }
+    } else if (mode === 'auto' && Math.abs(dr) <= 1 && curveSafe(a, b)) {
+      // 自动模式：不遮挡设备的相邻/同层链路使用平滑曲线
+      plan = { type: 'curve' }
+    } else if (ra === rb) {
+      plan = { type: 'orth', kind: 'same', ra, rb, a, b, idx }
+    } else if (Math.abs(dr) === 1) {
+      plan = { type: 'orth', kind: 'adj', ra, rb, a, b, idx }
     } else {
-      plans.push({ e, type, a, b, idx })
+      plan = { type: 'orth', kind: 'skip', ra, rb, a, b, idx }
     }
+    // 手工/补充长链路用曲线也需避开中间设备
+    if (mode === 'auto' && raw.manual && plan.type === 'orth' && plan.kind === 'adj' && curveSafe(a, b)) {
+      plan = { type: 'curve' }
+    }
+    plans.push({ e, ...plan })
   })
 
-  // 按通道桶给折线分配独立车道，避免多条折线挤在一起
-  const buckets = new Map()
+  // 为同层与相邻层的折线分配独立车道（平行走线，避免挤在一起）
+  const groups = new Map()
   for (const p of plans) {
-    if (p.type !== 'orth') continue
-    if (!buckets.has(p.bucketKey)) buckets.set(p.bucketKey, [])
-    buckets.get(p.bucketKey).push(p)
+    if (p.type !== 'orth' || p.kind === 'skip') continue
+    const key = p.kind === 'same' ? `same|${p.ra}` : `adj|${Math.min(p.ra, p.rb)}|${Math.max(p.ra, p.rb)}`
+    if (!groups.has(key)) groups.set(key, [])
+    groups.get(key).push(p)
   }
-  for (const [key, list] of buckets.entries()) {
-    const goingPositive = key.startsWith('1|')
-    list.sort((x, y) => (horizontal ? x.a.cy - y.a.cy : x.a.cx - y.a.cx))
-    // 自动模式下，同一通道过于拥挤时，多出的线自动改用纯曲线分流
-    if (mode === 'auto' && list.length > 6) {
-      list.forEach((p, i) => { if (i >= Math.floor(list.length / 2)) p.type = 'curve' })
+  for (const [key, list] of groups.entries()) {
+    if (key.startsWith('same|')) {
+      const r = list[0].ra
+      list.sort((x, y) => (horizontal ? x.a.cy - y.a.cy : x.a.cx - y.a.cx))
+      let low
+      let high
+      if (horizontal) {
+        const prevRight = r > 0 ? rankBounds[r - 1].maxRight : rankBounds[r].minLeft - 130
+        low = prevRight + 16
+        high = rankBounds[r].minLeft - 22
+      } else {
+        const prevBottom = r > 0 ? rankBounds[r - 1].maxBottom : rankBounds[r].minTop - 130
+        low = prevBottom + 16
+        high = rankBounds[r].minTop - 22
+      }
+      const span = Math.max(8, high - low)
+      const step = span / Math.max(1, list.length)
+      list.forEach((p, i) => {
+        p.lane = high - i * step
+      })
+    } else {
+      const [, ra, rb] = key.split('|').map(Number)
+      const down = rb > ra
+      list.sort((x, y) => (horizontal ? x.a.cy - y.a.cy : x.a.cx - y.a.cx))
+      let low
+      let high
+      if (horizontal) {
+        const gapStart = down ? rankBounds[ra].maxRight : rankBounds[rb].maxRight
+        const gapEnd = down ? rankBounds[rb].minLeft : rankBounds[ra].minLeft
+        low = gapStart + 14
+        high = gapEnd - 14
+      } else {
+        const gapStart = down ? rankBounds[ra].maxBottom : rankBounds[rb].maxBottom
+        const gapEnd = down ? rankBounds[rb].minTop : rankBounds[ra].minTop
+        low = gapStart + 14
+        high = gapEnd - 14
+      }
+      const span = Math.max(8, high - low)
+      const count = list.length
+      list.forEach((p, i) => {
+        const ratio = count === 1 ? 0.5 : i / (count - 1)
+        p.lane = low + ratio * span
+      })
     }
-    const orth = list.filter((p) => p.type === 'orth')
-    if (!orth.length) continue
-    const minGap = Math.min(...orth.map((p) => p.gap || 0))
-    const spacing = Math.max(4, Math.min(12, (minGap > 0 ? (minGap - 16) / Math.max(1, orth.length) : 8)))
-    orth.forEach((p, i) => {
-      p.lane = p.base + ((i - (orth.length - 1) / 2) * spacing) * 1
-      p.goingPositive = goingPositive
-    })
   }
 
   for (const p of plans) {
-    const { e, a, b } = p
+    const { e, a, b, idx } = p
     if (p.type === 'curve') {
       e.setRouter({ name: 'normal' })
       e.setConnector({ name: 'smooth' })
       e.setVertices([])
       continue
     }
-    const lane = p.lane != null ? p.lane : p.base
     let vertices = []
-    if (horizontal) {
-      vertices = [
-        { x: Math.round(lane), y: Math.round(a.cy) },
-        { x: Math.round(lane), y: Math.round(b.cy) },
-      ]
+    if (p.kind === 'skip') {
+      if (horizontal) {
+        const right = p.rb > p.ra
+        const outX = right ? rankBounds[p.ra].maxRight + 26 : rankBounds[p.ra].minLeft - 26
+        const inX = right ? rankBounds[p.rb].minLeft - 26 : rankBounds[p.rb].maxRight + 26
+        const useTop = (a.cy + b.cy) / 2 < (gMinTop + gMaxBottom) / 2
+        const stagger = 22 + (idx % 6) * 14
+        const gy = useTop ? gMinTop - stagger : gMaxBottom + stagger
+        vertices = [
+          { x: Math.round(outX), y: Math.round(a.cy) },
+          { x: Math.round(outX), y: Math.round(gy) },
+          { x: Math.round(inX), y: Math.round(gy) },
+          { x: Math.round(inX), y: Math.round(b.cy) },
+        ]
+      } else {
+        const down = p.rb > p.ra
+        const outY = down ? rankBounds[p.ra].maxBottom + 26 : rankBounds[p.ra].minTop - 26
+        const inY = down ? rankBounds[p.rb].minTop - 26 : rankBounds[p.rb].maxBottom + 26
+        const useLeft = (a.cx + b.cx) / 2 < (gMinLeft + gMaxRight) / 2
+        const stagger = 22 + (idx % 6) * 14
+        const gx = useLeft ? gMinLeft - stagger : gMaxRight + stagger
+        vertices = [
+          { x: Math.round(a.cx), y: Math.round(outY) },
+          { x: Math.round(gx), y: Math.round(outY) },
+          { x: Math.round(gx), y: Math.round(inY) },
+          { x: Math.round(b.cx), y: Math.round(inY) },
+        ]
+      }
+    } else if (p.kind === 'same') {
+      const lane = p.lane != null ? p.lane : (horizontal ? rankBounds[p.ra].minLeft - 24 : rankBounds[p.ra].minTop - 24)
+      if (horizontal) {
+        vertices = [
+          { x: Math.round(lane), y: Math.round(a.cy) },
+          { x: Math.round(lane), y: Math.round(b.cy) },
+        ]
+      } else {
+        vertices = [
+          { x: Math.round(a.cx), y: Math.round(lane) },
+          { x: Math.round(b.cx), y: Math.round(lane) },
+        ]
+      }
     } else {
-      vertices = [
-        { x: Math.round(a.cx), y: Math.round(lane) },
-        { x: Math.round(b.cx), y: Math.round(lane) },
-      ]
+      // 相邻层：在两层之间的空白通道走折线
+      const lane = p.lane
+      if (lane != null) {
+        if (horizontal) {
+          vertices = [
+            { x: Math.round(lane), y: Math.round(a.cy) },
+            { x: Math.round(lane), y: Math.round(b.cy) },
+          ]
+        } else {
+          vertices = [
+            { x: Math.round(a.cx), y: Math.round(lane) },
+            { x: Math.round(b.cx), y: Math.round(lane) },
+          ]
+        }
+      } else {
+        const down = p.rb > p.ra
+        if (horizontal) {
+          const laneX = down ? (a.right + b.left) / 2 : (b.right + a.left) / 2
+          vertices = [
+            { x: Math.round(laneX), y: Math.round(a.cy) },
+            { x: Math.round(laneX), y: Math.round(b.cy) },
+          ]
+        } else {
+          const laneY = down ? (a.bottom + b.top) / 2 : (b.bottom + a.top) / 2
+          vertices = [
+            { x: Math.round(a.cx), y: Math.round(laneY) },
+            { x: Math.round(b.cx), y: Math.round(laneY) },
+          ]
+        }
+      }
     }
     e.setRouter({ name: 'normal' })
     e.setConnector({ name: 'rounded', args: { radius: 10 } })
