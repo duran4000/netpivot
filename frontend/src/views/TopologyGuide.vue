@@ -475,43 +475,42 @@ function computeLayout(data, netName = '') {
   }))
   const coreBox = new Map(coreCards.map((c) => [c.node.id, c]))
 
-  // 直连核心的设备：直接挂在所属核心卡片下方（由核心卡片底部的彩色竖线引出），不再单独画伪分组
+  // 直连核心的设备：直接挂在所属核心卡片下方，统一排成一行（由核心卡片底部的彩色竖线引出），不再单独画伪分组
   const directBlocks = []
   let directBottom = tierY + tierCardH
-  const directCols = 5
   const directStep = 44
+  let directRight = 0
+  let prevDirectRight = -Infinity
   for (const c of coreCards) {
     const nodes = [...(directByCore.get(c.node.id) || [])]
       .sort((a, b) => String(a.label || a.ip || '').localeCompare(String(b.label || b.ip || ''), 'zh', { numeric: true }))
     if (!nodes.length) continue
-    const startX = c.x + 24
+    const rowW = (nodes.length - 1) * directStep + iconW
     const spineX = c.x + 10
     const topY = tierY + tierCardH
-    const lineCount = Math.ceil(nodes.length / directCols)
-    const rails = []
-    const icons = []
-    for (let line = 0; line < lineCount; line += 1) {
-      const chunk = nodes.slice(line * directCols, (line + 1) * directCols)
-      const railY = topY + 22 + line * (iconH + 14)
-      const iconTop = railY + 12
-      const lastCenter = startX + (chunk.length - 1) * directStep + iconW / 2
-      rails.push({
-        x1: spineX,
-        x2: lastCenter,
-        y: railY,
-        drops: chunk.map((_, idx) => ({ x: startX + idx * directStep + iconW / 2, y2: iconTop })),
-      })
-      chunk.forEach((n, idx) => {
-        icons.push({ node: n, x: startX + idx * directStep, y: iconTop, fill: '#0a2436' })
-      })
-      directBottom = Math.max(directBottom, iconTop + iconH)
-    }
+    // 单行从左向右排布；多个核心都有直连设备时顺延错开，避免相互遮挡
+    let startX = c.x + 24
+    if (startX < prevDirectRight + 16) startX = prevDirectRight + 16
+    prevDirectRight = startX + rowW
+    directRight = Math.max(directRight, prevDirectRight)
+    const railY = topY + 22
+    const iconTop = railY + 12
+    const firstCenter = startX + iconW / 2
+    const lastCenter = startX + (nodes.length - 1) * directStep + iconW / 2
+    const rails = [{
+      x1: Math.min(spineX, firstCenter),
+      x2: Math.max(spineX, lastCenter),
+      y: railY,
+      drops: nodes.map((_, idx) => ({ x: startX + idx * directStep + iconW / 2, y2: iconTop })),
+    }]
+    const icons = nodes.map((n, idx) => ({ node: n, x: startX + idx * directStep, y: iconTop, fill: '#0a2436' }))
+    directBottom = Math.max(directBottom, iconTop + iconH)
     directBlocks.push({
       coreId: c.node.id,
       color: c.color,
       spineX,
       spineTop: topY,
-      spineBottom: rails[rails.length - 1].y,
+      spineBottom: railY,
       label: `直连 ${nodes.length} 台`,
       labelX: c.x + c.w - 10,
       labelY: topY + 17,
@@ -519,6 +518,7 @@ function computeLayout(data, netName = '') {
       icons,
     })
   }
+  if (directRight + marginX > width) width = directRight + marginX
 
   // 接入图标在可用宽度内均匀铺开，右侧台数对齐到画布右缘
   const countX = width - marginX - 46
