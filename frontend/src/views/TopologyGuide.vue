@@ -638,20 +638,27 @@ function computeLayout(data, netName = '') {
     parentOf.set(n.id, cands[0])
   }
 
-  const childrenOf = new Map()
-  for (const [id, pid] of parentOf) {
-    if (!childrenOf.has(pid)) childrenOf.set(pid, [])
-    childrenOf.get(pid).push(id)
+  // 只有汇聚角色作为分组卡片；接入交换机/AP 即使下挂终端也统一和同组交换机排在同一行，下挂关系用额外虚线表达
+  const isGroup = (id) => !coreIds.has(id) && nodeById.get(id)?.role === 'aggregation'
+  const displayParent = new Map()
+  for (const n of allNodes) {
+    if (coreIds.has(n.id)) continue
+    let p = parentOf.get(n.id)
+    while (p && !coreIds.has(p) && !isGroup(p)) p = parentOf.get(p)
+    if (p) displayParent.set(n.id, p)
   }
-  // 有下级设备的非核心设备作为分组卡片（汇聚/接入/未知都按真实层级展示），汇聚角色即使无下级也保留卡片，其余为末端
-  const isGroup = (id) => !coreIds.has(id) && (nodeById.get(id)?.role === 'aggregation' || (childrenOf.get(id)?.length || 0) > 0)
+  const displayChildrenOf = new Map()
+  for (const [id, pid] of displayParent) {
+    if (!displayChildrenOf.has(pid)) displayChildrenOf.set(pid, [])
+    displayChildrenOf.get(pid).push(id)
+  }
 
   const topGroupIds = []
   const directByCore = new Map()
   const ungrouped = []
   for (const n of allNodes) {
     if (coreIds.has(n.id)) continue
-    const pid = parentOf.get(n.id)
+    const pid = displayParent.get(n.id)
     if (isGroup(n.id)) {
       if (!pid || coreIds.has(pid)) topGroupIds.push(n.id)
       continue
@@ -667,7 +674,7 @@ function computeLayout(data, netName = '') {
   // 按真实层级递归生成分组行：父分组 → 子分组行 → 末端图标
   const rowDefs = []
   const emit = (groupId, depth, parentRowId, attachCoreId, inferred, topId) => {
-    const kids = childrenOf.get(groupId) || []
+    const kids = displayChildrenOf.get(groupId) || []
     const leaves = kids.filter((k) => !isGroup(k)).map((k) => nodeById.get(k)).sort(byName)
     const subs = kids.filter((k) => isGroup(k)).map((k) => nodeById.get(k)).sort(byName)
     const def = {
@@ -688,7 +695,7 @@ function computeLayout(data, netName = '') {
     for (const s of def.subs) emit(s, depth + 1, def.id, '', false, def.topId)
   }
   for (const g of topGroupIds.map((id) => nodeById.get(id)).sort(byName)) {
-    const pid = parentOf.get(g.id)
+    const pid = displayParent.get(g.id)
     const directCore = pid && coreIds.has(pid) ? pid : ''
     emit(g.id, 0, null, directCore || fallbackCoreId, !directCore, g.id)
   }
@@ -1099,7 +1106,10 @@ function computeLayout(data, netName = '') {
 
   // 生成树之外的真实链路（环形、双上联、汇聚互联）以细虚线叠加展示，不参与布局
   const treeEdgeKeys = new Set()
-  for (const [id, pid] of parentOf) treeEdgeKeys.add(id < pid ? `${id}|${pid}` : `${pid}|${id}`)
+  for (const [id, pid] of displayParent) {
+    // 只有实际按该父子关系绘制的边才算生成树边；被提升到上级分组的设备其原下挂边按额外虚线展示
+    if (parentOf.get(id) === pid) treeEdgeKeys.add(id < pid ? `${id}|${pid}` : `${pid}|${id}`)
+  }
   const centerOf = new Map()
   for (const c of coreCards) centerOf.set(c.node.id, { x: c.x + c.w / 2, y: c.y + c.h / 2 })
   for (const blk of directBlocks) for (const ic of blk.icons) centerOf.set(ic.node.id, { x: ic.cx, y: ic.y + iconH / 2 })
