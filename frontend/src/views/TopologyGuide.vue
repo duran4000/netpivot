@@ -3,7 +3,7 @@
     <div class="guide-toolbar card card-pad">
       <div class="gt-title">
         <b>导览视图</b>
-        <span class="muted">按核心 / 汇聚 / 接入分区聚合展示，适合汇报与整体导览</span>
+        <span class="muted">按核心 / 汇聚 / 接入分区聚合展示；滚轮缩放、空白处拖拽平移</span>
       </div>
       <div class="flex1"></div>
       <el-button size="small" :icon="Refresh" :loading="loading" @click="loadData">刷新</el-button>
@@ -15,7 +15,13 @@
       <el-button size="small" :icon="Picture" @click="downloadPng">导出 PNG</el-button>
     </div>
 
-    <div v-loading="loading" class="guide-stage card" ref="stageRef">
+    <div
+      v-loading="loading"
+      class="guide-stage card"
+      ref="stageRef"
+      @wheel.prevent="onWheel"
+      @mousedown="onStageMouseDown"
+    >
       <template v-if="layout">
         <div class="guide-paper" :style="{ width: (layout.width * zoom) + 'px', height: (layout.height * zoom) + 'px' }">
           <svg
@@ -42,7 +48,7 @@
               </filter>
             </defs>
 
-            <rect x="0" y="0" :width="layout.width" :height="layout.height" rx="10" fill="url(#tg-bg)" @click="selectedId = ''" />
+            <rect x="0" y="0" :width="layout.width" :height="layout.height" rx="10" fill="url(#tg-bg)" @click="onBgClick" />
             <rect x="0" y="0" :width="layout.width" :height="layout.height * 0.55" rx="10" fill="url(#tg-glow)" pointer-events="none" />
 
             <!-- 标题 -->
@@ -72,9 +78,13 @@
                 <rect x="0" y="0" width="32" height="22" rx="4" :fill="c.color" fill-opacity="0.2" :stroke="c.color" stroke-width="1.2" />
                 <rect v-for="(slot, si) in slots" :key="si" :x="slot.x" :y="slot.y" width="5" height="4" rx="1" :fill="c.color" />
               </g>
-              <text :x="c.x + 60" :y="c.y + 26" fill="#f1f8ff" font-size="14" font-weight="700">{{ truncate(c.node.label || c.node.ip, 18) }}</text>
-              <text :x="c.x + 60" :y="c.y + 45" fill="#7dd3fc" font-size="12.5" font-family="ui-monospace, Consolas, monospace">{{ c.node.ip || '-' }}</text>
-              <text :x="c.x + c.w - 12" :y="c.y + 20" fill="#7f9db8" font-size="10.5" text-anchor="end">{{ roleLabel(c.node.role) }}</text>
+              <text
+                v-for="(ln, li) in c.nameLines" :key="li"
+                :x="c.x + 58" :y="c.y + 29 + li * 18"
+                fill="#f1f8ff" font-size="13.5" font-weight="700"
+              >{{ ln }}</text>
+              <text :x="c.x + 58" :y="c.y + 66" fill="#7dd3fc" font-size="12.5" font-family="ui-monospace, Consolas, monospace">{{ c.node.ip || '-' }}</text>
+              <text :x="c.x + c.w - 12" :y="c.y + 66" fill="#7f9db8" font-size="10.5" text-anchor="end">{{ roleLabel(c.node.role) }}</text>
             </g>
 
             <!-- 顶层设备之间的互联链路 -->
@@ -107,13 +117,13 @@
                   <rect x="0" y="0" width="28" height="20" rx="4" :fill="row.color" fill-opacity="0.18" :stroke="row.color" stroke-width="1.1" />
                   <rect v-for="(slot, si) in slots" :key="si" :x="slot.x * 0.88" :y="slot.y * 0.88" width="4.4" height="3.6" rx="1" :fill="row.color" />
                 </g>
-                <text :x="row.x + 52" :y="row.y + 26" fill="#f1f8ff" font-size="14.5" font-weight="700">{{ truncate(row.node.label || row.node.ip, 15) }}</text>
+                <text :x="row.x + 52" :y="row.y + 26" fill="#f1f8ff" font-size="14.5" font-weight="700">{{ truncatePx(row.node.label || row.node.ip, 148) }}</text>
                 <text :x="row.x + 52" :y="row.y + 45" fill="#7dd3fc" font-size="12" font-family="ui-monospace, Consolas, monospace">{{ row.node.ip || '-' }}</text>
               </g>
               <g v-else>
                 <rect :x="row.x" :y="row.y" :width="row.w" :height="row.h" rx="8" fill="#0d1f33" stroke="#475569" stroke-width="1.2" stroke-dasharray="5 4" />
-                <text :x="row.x + 18" :y="row.y + 27" fill="#cbd5e1" font-size="14.5" font-weight="700">{{ row.groupLabel }}</text>
-                <text :x="row.x + 18" :y="row.y + 46" fill="#7f9db8" font-size="11.5">未归属到汇聚的设备</text>
+                <text :x="row.x + 18" :y="row.y + 27" fill="#cbd5e1" font-size="14.5" font-weight="700">{{ truncatePx(row.groupLabel, 176) }}</text>
+                <text :x="row.x + 18" :y="row.y + 46" fill="#7f9db8" font-size="11.5">{{ row.groupSub || '未归属到汇聚的设备' }}</text>
               </g>
 
               <!-- 汇聚到接入图标的支线 -->
@@ -199,7 +209,7 @@
 </template>
 
 <script setup>
-import { computed, nextTick, onMounted, reactive, ref, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import { ElMessage } from 'element-plus'
 import { Refresh, Download, Picture } from '@element-plus/icons-vue'
 import DeviceSnapshotDialog from '../components/DeviceSnapshotDialog.vue'
@@ -239,6 +249,52 @@ function truncate(text, max = 18) {
   return `${s.slice(0, max - 1)}…`
 }
 
+function charPx(ch) {
+  return ch.charCodeAt(0) > 255 ? 12.5 : 7
+}
+function textPx(s) {
+  let w = 0
+  for (const ch of String(s || '')) w += charPx(ch)
+  return w
+}
+function truncatePx(text, maxPx) {
+  const s = String(text || '')
+  if (textPx(s) <= maxPx) return s
+  let out = ''
+  let w = 0
+  for (const ch of s) {
+    const cw = charPx(ch)
+    if (w + cw + 7 > maxPx) break
+    out += ch
+    w += cw
+  }
+  return `${out}…`
+}
+function wrapLinesPx(text, maxPx, maxLines = 2) {
+  const s = String(text || '')
+  const lines = []
+  let cur = ''
+  let curW = 0
+  let consumed = 0
+  for (const ch of s) {
+    const cw = charPx(ch)
+    if (cur && curW + cw > maxPx) {
+      if (lines.length + 1 >= maxLines) break
+      lines.push(cur)
+      cur = ''
+      curW = 0
+    }
+    cur += ch
+    curW += cw
+    consumed += ch.length
+  }
+  if (cur && lines.length < maxLines) lines.push(cur)
+  if (consumed < s.length && lines.length) {
+    lines[lines.length - 1] = truncatePx(`${lines[lines.length - 1]}…`, maxPx)
+  }
+  return lines.length ? lines : ['']
+}
+
 const selectedNode = computed(() => {
   if (!selectedId.value || !graph.value) return null
   return (graph.value.nodes || []).find((n) => n.id === selectedId.value) || null
@@ -257,7 +313,7 @@ function openSnap(tab) {
   snap.visible = true
 }
 
-function computeLayout(data) {
+function computeLayout(data, netName = '') {
   if (!data) return null
   const allNodes = data.nodes || []
   const allEdges = data.edges || []
@@ -310,51 +366,59 @@ function computeLayout(data) {
     }
   }
 
-  // 直连核心的设备按核心归并成伪分组
-  const directGroups = []
-  for (const c of cores) {
-    const list = leftovers.filter((x) => x.coreId === c.id).map((x) => x.node)
-    if (list.length) directGroups.push({ coreId: c.id, label: `${c.label || c.ip} 直连设备`, nodes: list })
-  }
   const ungrouped = leftovers.filter((x) => !x.coreId).map((x) => x.node)
+  const directByCore = new Map()
+  for (const x of leftovers) {
+    if (!x.coreId) continue
+    if (!directByCore.has(x.coreId)) directByCore.set(x.coreId, [])
+    directByCore.get(x.coreId).push(x.node)
+  }
+  const directGroups = [...directByCore.entries()].map(([cid, nodes], idx, arr) => ({
+    coreId: cid,
+    label: arr.length > 1 ? `核心直连设备 ${idx + 1}` : '核心直连设备',
+    sub: '仅直连核心、未经过汇聚的设备',
+    nodes,
+  }))
 
-  const rowsRaw = aggs.map((a) => {
-    const neighbors = adj.get(a.id) || []
-    const coreId = cores.find((c) => neighbors.includes(c.id))?.id || cores[0]?.id || ''
-    return { node: a, groupLabel: '', coreId, color: colorOfCore.get(coreId) || '#22d3ee', children: assigned.get(a.id) || [] }
-  })
+  // 汇聚分组按名称自然排序，直连/未分组放在最后，避免顺序看起来随机
+  const rowsRaw = aggs
+    .map((a) => {
+      const neighbors = adj.get(a.id) || []
+      const coreId = cores.find((c) => neighbors.includes(c.id))?.id || cores[0]?.id || ''
+      return { node: a, groupLabel: '', groupSub: '', coreId, color: colorOfCore.get(coreId) || '#22d3ee', children: assigned.get(a.id) || [] }
+    })
+    .sort((a, b) => String(a.node.label || a.node.ip || '').localeCompare(String(b.node.label || b.node.ip || ''), 'zh', { numeric: true }))
   for (const g of directGroups) {
     rowsRaw.push({
-      node: null, groupLabel: g.label, coreId: g.coreId,
+      node: null, groupLabel: g.label, groupSub: g.sub, coreId: g.coreId,
       color: colorOfCore.get(g.coreId) || '#22d3ee', children: g.nodes,
     })
   }
   if (ungrouped.length) {
-    rowsRaw.push({ node: null, groupLabel: '未分组设备', coreId: cores[0]?.id || '', color: '#94a3b8', children: ungrouped })
+    rowsRaw.push({
+      node: null, groupLabel: '未分组设备', groupSub: '未识别到核心/汇聚归属的设备',
+      coreId: cores[0]?.id || '', color: '#94a3b8', children: ungrouped,
+    })
   }
-  // 让设备较多的分组靠前，视觉更稳定
-  rowsRaw.sort((a, b) => b.children.length - a.children.length)
 
   const maxChildren = Math.max(1, ...rowsRaw.map((r) => r.children.length))
   const maxCols = Math.min(16, maxChildren)
   const iconW = 30
   const iconH = 22
-  const iconGapX = 16
+  const minGapX = 16
   const marginX = 48
   const aggX = 64
   const aggW = 220
   const aggH = 62
   const accessStartX = aggX + aggW + 50
-  const iconsSpan = maxCols * (iconW + iconGapX) - iconGapX
-  const countX = accessStartX + iconsSpan + 22
-  let width = Math.max(1080, countX + 78 + marginX)
-  const tierCardW = 224
-  const tierGap = 30
+  const baseCountX = accessStartX + maxCols * (iconW + minGapX) - minGapX + 22
+  let width = Math.max(1080, baseCountX + 78 + marginX)
+  const tierCardW = 250
+  const tierCardH = 78
+  const tierGap = 24
   const tierTotalW = cores.length * tierCardW + Math.max(0, cores.length - 1) * tierGap
-  width = Math.max(width, tierTotalW + marginX * 2 + 80)
-
+  width = Math.max(width, tierTotalW + marginX * 2)
   const tierY = 120
-  const tierCardH = 62
   const tierStartX = Math.max(marginX, (width - tierTotalW) / 2)
   const coreCards = cores.map((n, i) => ({
     node: n,
@@ -363,8 +427,16 @@ function computeLayout(data) {
     w: tierCardW,
     h: tierCardH,
     color: colorOfCore.get(n.id),
+    nameLines: wrapLinesPx(n.label || n.ip || n.id, 170, 2),
   }))
   const coreBox = new Map(coreCards.map((c) => [c.node.id, c]))
+
+  // 接入图标在可用宽度内均匀铺开，右侧台数对齐到画布右缘
+  const countX = width - marginX - 46
+  const iconSpan = Math.max(0, countX - 22 - accessStartX - iconW)
+  const iconStep = maxCols > 1
+    ? Math.max(iconW + minGapX, Math.min(76, Math.floor(iconSpan / (maxCols - 1))))
+    : iconW + minGapX
 
   // 顶层设备之间的连线
   const tierLinks = []
@@ -384,10 +456,10 @@ function computeLayout(data) {
     const y2 = right.y + right.h / 2
     const midX = (x1 + x2) / 2
     tierLinks.push({
-      path: `M ${x1} ${y1} C ${midX} ${y1 - 18}, ${midX} ${y2 - 18}, ${x2} ${y2}`,
+      path: `M ${x1} ${y1} C ${midX} ${y1 - 46}, ${midX} ${y2 - 46}, ${x2} ${y2}`,
       label: '互联',
       labelX: midX,
-      labelY: Math.min(y1, y2) - 16,
+      labelY: tierY - 8,
     })
   }
 
@@ -409,20 +481,20 @@ function computeLayout(data) {
       const railY = y + 8 + line * (iconH + 16)
       const iconTop = railY + 14
       const firstX = accessStartX
-      const lastCenter = firstX + Math.max(0, chunk.length - 1) * (iconW + iconGapX) + iconW / 2
+      const lastCenter = firstX + Math.max(0, chunk.length - 1) * iconStep + iconW / 2
       rails.push({
         x1: trunkX,
         x2: lastCenter,
         y: railY,
         drops: chunk.map((_, idx) => ({
-          x: firstX + idx * (iconW + iconGapX) + iconW / 2,
+          x: firstX + idx * iconStep + iconW / 2,
           y2: iconTop,
         })),
       })
       chunk.forEach((n, idx) => {
         children.push({
           node: n,
-          x: firstX + idx * (iconW + iconGapX),
+          x: firstX + idx * iconStep,
           y: iconTop,
           fill: '#0a2436',
         })
@@ -477,10 +549,10 @@ function computeLayout(data) {
   const aggCount = aggs.length
   const accessCount = allNodes.filter((n) => !coreIds.has(n.id) && !aggIds.has(n.id)).length
   const subtitleParts = [
+    netName ? `网络：${netName}` : '',
     `核心层 ${cores.length} 台`,
     `汇聚层 ${aggCount} 台`,
     `接入/其他 ${accessCount} 台`,
-    cores.length > 1 ? `${cores.map((c) => c.label || c.ip).join(' / ')} 双核心架构` : '',
   ].filter(Boolean)
   const height = cursorY + 78
 
@@ -497,7 +569,7 @@ function computeLayout(data) {
   }
 }
 
-const layout = computed(() => computeLayout(graph.value))
+const layout = computed(() => computeLayout(graph.value, network.value))
 
 async function loadData() {
   if (!network.value) return
@@ -534,6 +606,67 @@ function zoomIn() {
 }
 function zoomOut() {
   zoom.value = Math.max(0.3, Math.round((zoom.value - 0.1) * 100) / 100)
+}
+
+function onWheel(e) {
+  const stage = stageRef.value
+  if (!stage) return
+  const old = zoom.value
+  const factor = e.deltaY > 0 ? 0.9 : 1.1
+  const next = Math.max(0.3, Math.min(2.4, Math.round(old * factor * 100) / 100))
+  if (next === old) return
+  const rect = stage.getBoundingClientRect()
+  const px = e.clientX - rect.left
+  const py = e.clientY - rect.top
+  const contentX = stage.scrollLeft + px
+  const contentY = stage.scrollTop + py
+  const ratio = next / old
+  zoom.value = next
+  nextTick(() => {
+    stage.scrollLeft = Math.max(0, contentX * ratio - px)
+    stage.scrollTop = Math.max(0, contentY * ratio - py)
+  })
+}
+
+let panDrag = null
+let panMoved = false
+
+function onStageMouseDown(e) {
+  if (e.button !== 0) return
+  const stage = stageRef.value
+  if (!stage) return
+  const target = e.target
+  if (target && typeof target.closest === 'function' && target.closest('.tg-clickable')) return
+  panDrag = { x: e.clientX, y: e.clientY, left: stage.scrollLeft, top: stage.scrollTop }
+  panMoved = false
+  window.addEventListener('mousemove', onStageMouseMove)
+  window.addEventListener('mouseup', onStageMouseUp)
+}
+
+function onStageMouseMove(e) {
+  if (!panDrag || !stageRef.value) return
+  const dx = e.clientX - panDrag.x
+  const dy = e.clientY - panDrag.y
+  if (!panMoved && (Math.abs(dx) > 3 || Math.abs(dy) > 3)) {
+    panMoved = true
+    stageRef.value.style.cursor = 'grabbing'
+  }
+  if (!panMoved) return
+  stageRef.value.scrollLeft = panDrag.left - dx
+  stageRef.value.scrollTop = panDrag.top - dy
+}
+
+function onStageMouseUp() {
+  if (panDrag && stageRef.value) stageRef.value.style.cursor = ''
+  panDrag = null
+  window.removeEventListener('mousemove', onStageMouseMove)
+  window.removeEventListener('mouseup', onStageMouseUp)
+  setTimeout(() => { panMoved = false }, 0)
+}
+
+function onBgClick() {
+  if (panMoved) return
+  selectedId.value = ''
 }
 
 function serializeSvg() {
@@ -618,6 +751,11 @@ onMounted(async () => {
   await loadData()
 })
 
+onBeforeUnmount(() => {
+  window.removeEventListener('mousemove', onStageMouseMove)
+  window.removeEventListener('mouseup', onStageMouseUp)
+})
+
 defineExpose({ refresh: loadData })
 </script>
 
@@ -669,10 +807,10 @@ defineExpose({ refresh: loadData })
   padding: 12px;
   background: #071320;
   border-color: #17314a;
+  cursor: grab;
 }
 .guide-paper {
   margin: 0 auto;
-  transition: width 0.12s ease, height 0.12s ease;
 }
 .guide-svg {
   display: block;
