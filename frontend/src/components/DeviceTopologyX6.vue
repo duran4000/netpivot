@@ -310,34 +310,62 @@ function classifyEdgeRoutes() {
   const edges = graph.getEdges()
   if (!edges.length) return
   const horizontal = (props.layout || 'TB') === 'LR'
-  const centerOf = (cell) => {
+  const boxOf = (cell) => {
     if (!cell) return null
     const p = cell.position()
     const s = cell.getSize()
-    return { x: p.x + s.width / 2, y: p.y + s.height / 2 }
+    return {
+      cx: p.x + s.width / 2, cy: p.y + s.height / 2,
+      left: p.x, top: p.y, right: p.x + s.width, bottom: p.y + s.height,
+      width: s.width, height: s.height,
+    }
   }
-  const rankDist = edges.map((e) => {
-    const a = centerOf(e.getSourceCell())
-    const b = centerOf(e.getTargetCell())
+  const boxes = edges.map((e) => ({ a: boxOf(e.getSourceCell()), b: boxOf(e.getTargetCell()) }))
+  const rankDist = boxes.map(({ a, b }) => {
     if (!a || !b) return 0
-    return Math.abs(horizontal ? b.x - a.x : b.y - a.y)
+    return Math.abs(horizontal ? b.cx - a.cx : b.cy - a.cy)
   })
-  const sorted = rankDist.filter((d) => d > 1).sort((a, b) => a - b)
+  const sorted = rankDist.filter((d) => d > 1).sort((x, y) => x - y)
   const median = sorted.length ? sorted[Math.floor(sorted.length / 2)] : (horizontal ? 140 : 112)
   const longThreshold = Math.max(median * 1.8, horizontal ? 240 : 190)
   const sameRankMax = Math.max(24, median * 0.35)
   edges.forEach((e, idx) => {
+    const { a, b } = boxes[idx]
+    if (!a || !b) return
     const d = rankDist[idx]
     const raw = e.getData()?.raw || {}
-    // 跨多层的长链路、同层设备间的横向链路、手工/补充链路使用平滑曲线，其余使用正交折线
+    // 跨多层的长链路、同层设备间链路、手工/补充链路使用平滑曲线，其余使用受控正交通道折线
     const useCurve = d > longThreshold || (d > 0 && d < sameRankMax) || Boolean(raw.manual)
+    // 每次重算前清空旧顶点，避免残留路由点
     if (useCurve) {
       e.setRouter({ name: 'normal' })
       e.setConnector({ name: 'smooth' })
-    } else {
-      e.setRouter({ name: 'manhattan', args: { padding: 18 } })
-      e.setConnector({ name: 'rounded', args: { radius: 6 } })
+      e.setVertices([])
+      return
     }
+    let vertices = []
+    if (horizontal) {
+      // 横向布局：在两列之间走竖向通道，再水平进入目标节点
+      const goingRight = b.cx >= a.cx
+      const laneX = goingRight ? (a.right + b.left) / 2 : (b.right + a.left) / 2
+      const jitter = ((idx % 5) - 2) * 4
+      vertices = [
+        { x: Math.round(laneX + jitter), y: Math.round(a.cy) },
+        { x: Math.round(laneX + jitter), y: Math.round(b.cy) },
+      ]
+    } else {
+      // 纵向布局：在两层之间走横向通道，再垂直进入目标节点
+      const goingDown = b.cy >= a.cy
+      const laneY = goingDown ? (a.bottom + b.top) / 2 : (b.bottom + a.top) / 2
+      const jitter = ((idx % 5) - 2) * 4
+      vertices = [
+        { x: Math.round(a.cx), y: Math.round(laneY + jitter) },
+        { x: Math.round(b.cx), y: Math.round(laneY + jitter) },
+      ]
+    }
+    e.setRouter({ name: 'normal' })
+    e.setConnector({ name: 'rounded', args: { radius: 10 } })
+    e.setVertices(vertices)
   })
 }
 
@@ -397,6 +425,7 @@ function initGraph() {
         y: p.y,
         width: s.width,
         height: s.height,
+        zIndex: 10,
         data: { raw: n },
         attrs: {
           body: {
@@ -418,6 +447,7 @@ function initGraph() {
         id: e.id,
         source: e.source,
         target: e.target,
+        zIndex: 1,
         data: { raw: e },
         router: { name: 'manhattan', args: { padding: 18 } },
         connector: { name: 'rounded', args: { radius: 6 } },
