@@ -87,10 +87,11 @@
               <text :x="c.x + c.w - 12" :y="c.y + 66" fill="#7f9db8" font-size="10.5" text-anchor="end">{{ roleLabel(c.node.role) }}</text>
             </g>
 
-            <!-- 顶层设备之间的互联链路 -->
+            <!-- 顶层设备之间的互联链路（卡片上方走线） -->
             <g v-for="(l, i) in layout.tierLinks" :key="'tl-' + i">
-              <path :d="l.path" fill="none" stroke="#5eead4" stroke-width="1.8" stroke-linecap="round" />
-              <text v-if="l.label" :x="l.labelX" :y="l.labelY" fill="#8fb8d8" font-size="11.5" text-anchor="middle">{{ l.label }}</text>
+              <path :d="l.path" fill="none" stroke="#5eead4" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" opacity="0.85" />
+              <circle :cx="l.ax" :cy="l.y" r="2.6" fill="#5eead4" />
+              <circle :cx="l.bx" :cy="l.y" r="2.6" fill="#5eead4" />
             </g>
 
             <!-- 核心到汇聚的彩色总线 -->
@@ -117,12 +118,12 @@
                   <rect x="0" y="0" width="28" height="20" rx="4" :fill="row.color" fill-opacity="0.18" :stroke="row.color" stroke-width="1.1" />
                   <rect v-for="(slot, si) in slots" :key="si" :x="slot.x * 0.88" :y="slot.y * 0.88" width="4.4" height="3.6" rx="1" :fill="row.color" />
                 </g>
-                <text :x="row.x + 52" :y="row.y + 26" fill="#f1f8ff" font-size="14.5" font-weight="700">{{ truncatePx(row.node.label || row.node.ip, 148) }}</text>
+                <text :x="row.x + 52" :y="row.y + 26" fill="#f1f8ff" font-size="14.5" font-weight="700">{{ truncatePx(row.node.label || row.node.ip, 150, 14.5, true) }}</text>
                 <text :x="row.x + 52" :y="row.y + 45" fill="#7dd3fc" font-size="12" font-family="ui-monospace, Consolas, monospace">{{ row.node.ip || '-' }}</text>
               </g>
               <g v-else>
                 <rect :x="row.x" :y="row.y" :width="row.w" :height="row.h" rx="8" fill="#0d1f33" stroke="#475569" stroke-width="1.2" stroke-dasharray="5 4" />
-                <text :x="row.x + 18" :y="row.y + 27" fill="#cbd5e1" font-size="14.5" font-weight="700">{{ truncatePx(row.groupLabel, 176) }}</text>
+                <text :x="row.x + 18" :y="row.y + 27" fill="#cbd5e1" font-size="14.5" font-weight="700">{{ truncatePx(row.groupLabel, 180, 14.5, true) }}</text>
                 <text :x="row.x + 18" :y="row.y + 46" fill="#7f9db8" font-size="11.5">{{ row.groupSub || '未归属到汇聚的设备' }}</text>
               </g>
 
@@ -177,7 +178,7 @@
                 <line :x1="layout.marginX + i * 190" :y1="layout.height - 29" :x2="layout.marginX + 34 + i * 190" :y2="layout.height - 29" :stroke="c.color" stroke-width="2.4" />
                 <text :x="layout.marginX + 42 + i * 190" :y="layout.height - 25" fill="#8fb8d8" font-size="11.5">{{ truncate(c.node.label || c.node.ip, 18) }}</text>
               </g>
-              <text :x="layout.width - layout.marginX" :y="layout.height - 25" fill="#6f95b5" font-size="11.5" text-anchor="end">小图标代表接入设备，连线颜色对应所属核心/分区</text>
+              <text :x="layout.width - layout.marginX" :y="layout.height - 25" fill="#6f95b5" font-size="11.5" text-anchor="end">顶部走线为核心层互联，小图标代表接入设备</text>
             </g>
           </svg>
         </div>
@@ -249,37 +250,57 @@ function truncate(text, max = 18) {
   return `${s.slice(0, max - 1)}…`
 }
 
-function charPx(ch) {
-  return ch.charCodeAt(0) > 255 ? 12.5 : 7
+const NARROW_CHARS = new Set(['i', 'l', 'I', 'j', 't', 'f', 'r', '1', '|', '!', '.', ',', ':', ';', "'", ' '])
+// 按字号/字重估算字符宽度（SVG 文本不会自动缩小，宁保守勿溢出）
+function charPx(ch, fontSize = 12, bold = false) {
+  if (ch.charCodeAt(0) > 255) return fontSize * (bold ? 1.04 : 1)
+  if (NARROW_CHARS.has(ch)) return fontSize * 0.36
+  if (ch === '-' || ch === '_') return fontSize * 0.46
+  if (/[A-Z0-9&@%#]/.test(ch)) return fontSize * (bold ? 0.7 : 0.66)
+  if (/[a-z]/.test(ch)) return fontSize * (bold ? 0.6 : 0.56)
+  return fontSize * 0.62
 }
-function textPx(s) {
+function textPx(s, fontSize = 12, bold = false) {
   let w = 0
-  for (const ch of String(s || '')) w += charPx(ch)
+  for (const ch of String(s || '')) w += charPx(ch, fontSize, bold)
   return w
 }
-function truncatePx(text, maxPx) {
+function truncatePx(text, maxPx, fontSize = 12, bold = false) {
   const s = String(text || '')
-  if (textPx(s) <= maxPx) return s
+  if (textPx(s, fontSize, bold) <= maxPx) return s
   let out = ''
   let w = 0
   for (const ch of s) {
-    const cw = charPx(ch)
-    if (w + cw + 7 > maxPx) break
+    const cw = charPx(ch, fontSize, bold)
+    if (w + cw + fontSize * 0.8 > maxPx) break
     out += ch
     w += cw
   }
   return `${out}…`
 }
-function wrapLinesPx(text, maxPx, maxLines = 2) {
+function wrapLinesPx(text, maxPx, maxLines = 2, fontSize = 12, bold = false) {
   const s = String(text || '')
   const lines = []
   let cur = ''
   let curW = 0
   let consumed = 0
   for (const ch of s) {
-    const cw = charPx(ch)
+    const cw = charPx(ch, fontSize, bold)
     if (cur && curW + cw > maxPx) {
       if (lines.length + 1 >= maxLines) break
+      // 设备名多为连字符分段，优先在最近的连字符后换行，避免单词被截断
+      const hy = cur.lastIndexOf('-')
+      if (hy > 0 && hy < cur.length - 1) {
+        const rest = cur.slice(hy + 1)
+        const restW = textPx(rest + ch, fontSize, bold)
+        if (restW <= maxPx) {
+          lines.push(cur.slice(0, hy + 1))
+          cur = rest + ch
+          curW = restW
+          consumed += ch.length
+          continue
+        }
+      }
       lines.push(cur)
       cur = ''
       curW = 0
@@ -290,7 +311,7 @@ function wrapLinesPx(text, maxPx, maxLines = 2) {
   }
   if (cur && lines.length < maxLines) lines.push(cur)
   if (consumed < s.length && lines.length) {
-    lines[lines.length - 1] = truncatePx(`${lines[lines.length - 1]}…`, maxPx)
+    lines[lines.length - 1] = truncatePx(`${lines[lines.length - 1]}…`, maxPx, fontSize, bold)
   }
   return lines.length ? lines : ['']
 }
@@ -418,7 +439,7 @@ function computeLayout(data, netName = '') {
   const tierGap = 24
   const tierTotalW = cores.length * tierCardW + Math.max(0, cores.length - 1) * tierGap
   width = Math.max(width, tierTotalW + marginX * 2)
-  const tierY = 120
+  const tierY = 164
   const tierStartX = Math.max(marginX, (width - tierTotalW) / 2)
   const coreCards = cores.map((n, i) => ({
     node: n,
@@ -427,7 +448,7 @@ function computeLayout(data, netName = '') {
     w: tierCardW,
     h: tierCardH,
     color: colorOfCore.get(n.id),
-    nameLines: wrapLinesPx(n.label || n.ip || n.id, 170, 2),
+    nameLines: wrapLinesPx(n.label || n.ip || n.id, 166, 2, 13.5, true),
   }))
   const coreBox = new Map(coreCards.map((c) => [c.node.id, c]))
 
@@ -438,30 +459,37 @@ function computeLayout(data, netName = '') {
     ? Math.max(iconW + minGapX, Math.min(76, Math.floor(iconSpan / (maxCols - 1))))
     : iconW + minGapX
 
-  // 顶层设备之间的连线
-  const tierLinks = []
+  // 顶层设备之间的互联：走卡片上方的独立走线通道，按跨度由内到外分层，避免穿过卡片
+  const tierPairs = []
   const seenTierPairs = new Set()
   for (const e of allEdges) {
     if (!coreIds.has(e.source) || !coreIds.has(e.target)) continue
     const a = coreBox.get(e.source)
     const b = coreBox.get(e.target)
-    if (!a || !b) continue
+    if (!a || !b || a === b) continue
     const [left, right] = a.x <= b.x ? [a, b] : [b, a]
     const key = `${left.node.id}|${right.node.id}`
     if (seenTierPairs.has(key)) continue
     seenTierPairs.add(key)
-    const x1 = left.x + left.w
-    const y1 = left.y + left.h / 2
-    const x2 = right.x
-    const y2 = right.y + right.h / 2
-    const midX = (x1 + x2) / 2
-    tierLinks.push({
-      path: `M ${x1} ${y1} C ${midX} ${y1 - 46}, ${midX} ${y2 - 46}, ${x2} ${y2}`,
-      label: '互联',
-      labelX: midX,
-      labelY: tierY - 8,
-    })
+    const li = cores.findIndex((c) => c.id === left.node.id)
+    const ri = cores.findIndex((c) => c.id === right.node.id)
+    tierPairs.push({ left, right, span: Math.abs(ri - li) })
   }
+  tierPairs.sort((p1, p2) => p1.span - p2.span)
+  const tierLaneTop = 108
+  const laneStep = tierPairs.length > 1
+    ? Math.min(11, Math.max(6, (tierY - 14 - tierLaneTop) / (tierPairs.length - 1)))
+    : 11
+  const tierLinks = tierPairs.map((pair, i) => {
+    const ax = pair.left.x + pair.left.w / 2
+    const bx = pair.right.x + pair.right.w / 2
+    const laneY = tierY - 12 - i * laneStep
+    const r = Math.min(7, Math.max(3, laneStep / 2))
+    return {
+      ax, bx, laneY, y: tierY,
+      path: `M ${ax} ${tierY} V ${laneY + r} Q ${ax} ${laneY} ${ax + r} ${laneY} H ${bx - r} Q ${bx} ${laneY} ${bx} ${laneY + r} V ${tierY}`,
+    }
+  })
 
   // 汇聚行布局
   const railBase = tierY + tierCardH + 26 + Math.max(1, cores.length) * 9 + 14
