@@ -7,7 +7,7 @@
       </div>
       <div class="toolbar-row">
         <el-button :icon="Refresh" :loading="loading" @click="load">刷新</el-button>
-        <el-button type="primary" :icon="Plus" @click="openCreate">新建工单</el-button>
+        <el-button v-if="canManage" type="primary" :icon="Plus" @click="openCreate">新建工单</el-button>
       </div>
     </div>
 
@@ -17,6 +17,8 @@
       <div class="stat-card"><div class="stat-label">已解决</div><div class="stat-value">{{ counts.resolved || 0 }}</div></div>
       <div class="stat-card"><div class="stat-label">已关闭</div><div class="stat-value">{{ counts.closed || 0 }}</div></div>
     </div>
+
+    <load-error :message="loadError" @retry="load" />
 
     <div class="card card-pad">
       <div class="toolbar-row" style="margin-bottom: 10px">
@@ -36,7 +38,7 @@
         <el-select v-model="filters.network" placeholder="全部网络" clearable style="width: 170px" @change="load">
           <el-option v-for="n in networks" :key="n.network" :label="n.network" :value="n.network" />
         </el-select>
-        <el-input v-model="filters.q" placeholder="搜索标题 / 内容 / 处理人 / 编号" clearable style="width: 240px" @keyup.enter="load" />
+        <recent-search-input v-model="filters.q" history-key="tickets.q" placeholder="搜索标题 / 内容 / 处理人 / 编号" clearable style="width: 240px" @keyup.enter="load" @select="load()" />
         <el-button type="primary" plain @click="load">查询</el-button>
       </div>
       <el-table :data="items" size="small" v-loading="loading" max-height="calc(100vh - 360px)">
@@ -61,7 +63,7 @@
         <el-table-column prop="assignee" label="处理人" width="100"><template #default="{ row }">{{ row.assignee || '-' }}</template></el-table-column>
         <el-table-column prop="created_by" label="创建人" width="100" />
         <el-table-column prop="created_at" label="创建时间" width="160" />
-        <el-table-column label="操作" width="90" fixed="right">
+        <el-table-column v-if="canManage" label="操作" width="90" fixed="right">
           <template #default="{ row }"><el-button link type="primary" size="small" @click="openEdit(row)">处理</el-button></template>
         </el-table-column>
       </el-table>
@@ -116,27 +118,35 @@
 
 <script setup>
 import { computed, onMounted, reactive, ref } from 'vue'
+import { useRoute } from 'vue-router'
 import { ElMessage } from 'element-plus'
 import { Refresh, Plus } from '@element-plus/icons-vue'
 import { api, get, post, qs } from '../api'
 import { appState } from '../store'
 
+const route = useRoute()
+const canManage = computed(() => appState.auth.user?.role === 'admin')
 const networks = computed(() => appState.networks || [])
 const loading = ref(false)
+const loadError = ref('')
 const items = ref([])
 const counts = ref({})
-const filters = reactive({ status: '', priority: '', network: '', q: '' })
+const filters = reactive({
+  status: '', priority: '', network: '',
+  q: typeof route.query.q === 'string' ? route.query.q : '',
+})
 const createDlg = reactive({ visible: false, title: '', content: '', priority: 'normal', network_name: '', assignee: '', saving: false })
 const editDlg = reactive({ visible: false, id: 0, title: '', content: '', status: 'open', priority: 'normal', assignee: '', resolution: '', saving: false })
 
 async function load() {
   loading.value = true
+  loadError.value = ''
   try {
     const res = await get(`/api/tickets${qs({ ...filters, page_size: 100 })}`)
     items.value = res.items || []
     counts.value = res.counts || {}
   } catch (e) {
-    ElMessage.error(e.message)
+    loadError.value = e.message || '加载失败'
   } finally {
     loading.value = false
   }

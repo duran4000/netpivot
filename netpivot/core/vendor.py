@@ -70,6 +70,19 @@ VENDOR_COMMANDS: dict[str, dict[str, str]] = {
         "get_interface_detail": "show interface configuration",
         "get_stp": "",
     },
+    "raisecom": {
+        "get_version": "show version",
+        "get_config": "show running-config",
+        "get_lldp_brief": "show lldp remote",
+        "get_lldp_detail": "show lldp remote",
+        "get_mac": "show mac-address",
+        "get_arp": "show arp",
+        "get_route": "show ip route",
+        "get_interface_brief": "show interface",
+        "get_interface_desc": "show interface",
+        "get_interface_detail": "show interface",
+        "get_stp": "",
+    },
     "linux": {
         "get_version": "uname -a",
         "get_config": "cat /etc/hosts",
@@ -184,6 +197,7 @@ VENDOR_LABELS: dict[str, str] = {
     "cisco": "思科",
     "zte": "中兴",
     "tplink": "TP-Link",
+    "raisecom": "瑞斯康达",
     "linux": "Linux",
 }
 
@@ -234,6 +248,8 @@ def normalize_vendor(raw: str) -> str:
         return "zte"
     if "tplink" in v or "tp-link" in v or "tp-link" in v:
         return "tplink"
+    if "raisecom" in v:
+        return "raisecom"
     if "linux" in v:
         return "linux"
     if "huawei" in v or "hikvision" in v:
@@ -258,6 +274,8 @@ def netmiko_device_type(vendor: str, protocol: str = "telnet") -> str:
         ("zte", "ssh"): "zte_zxros",
         ("tplink", "telnet"): "tplink_jetstream_telnet",
         ("tplink", "ssh"): "tplink_jetstream",
+        ("raisecom", "telnet"): "raisecom_ros_telnet",
+        ("raisecom", "ssh"): "raisecom_ros_ssh",
         ("linux", "telnet"): "generic_telnet",
         ("linux", "ssh"): "linux",
     }
@@ -282,12 +300,16 @@ def detect_vendor(content: str) -> str:
         return "huawei"
     if "h3c comware software" in ver or "comware software, version" in ver:
         return "h3c"
+    if "raisecom operating system" in ver or "raisecom technology" in ver or "raisecom" in ver:
+        return "raisecom"
     if "cisco ios" in ver or "cisco systems" in ver:
         return "cisco"
     if "zxr10" in ver or "zte" in ver:
         return "zte"
 
     # 2) 命令组合特征
+    if "raisecom operating system" in low or "show lldp remote" in low:
+        return "raisecom"
     if "show system-info" in low or "tl-sg" in low:
         return "tplink"
     if "uname -a" in low or "ip -s link" in low or "ip route show" in low:

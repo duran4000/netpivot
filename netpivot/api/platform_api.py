@@ -69,7 +69,7 @@ def observability_overview(user: dict[str, Any] = Depends(get_current_user)):
                    "listen_port": observability.syslog_server.port,
                    "error": observability.syslog_server.error},
         "probes": observability.probe_settings(),
-        "snmp": observability.snmp_settings(),
+        "snmp": observability.snmp_settings(mask=True),
     }
 
 
@@ -142,6 +142,8 @@ def save_probes(payload: dict[str, Any] = Body(...), user: dict[str, Any] = Depe
     except ValueError as exc:
         raise HTTPException(400, str(exc)) from exc
     db.set_setting("probe_targets", json.dumps(targets, ensure_ascii=False))
+    if "enabled" in payload:
+        db.set_setting("probe_enabled", "true" if payload["enabled"] else "false")
     if "interval_minutes" in payload:
         try:
             minutes = max(1, min(int(float(payload["interval_minutes"])), 1440))
@@ -160,6 +162,10 @@ def run_probes_now(payload: dict[str, Any] = Body(default={}), user: dict[str, A
             targets = observability.normalize_probe_targets(payload.get("targets"))
         except ValueError as exc:
             raise HTTPException(400, str(exc)) from exc
+    if targets is None:
+        targets = observability.probe_settings()["targets"]
+    if not targets:
+        raise HTTPException(400, "请先添加探测目标并保存配置")
     return observability.run_probes(targets)
 
 
@@ -171,7 +177,8 @@ def snmp_overview(user: dict[str, Any] = Depends(get_current_user)):
 @router.put("/observability/snmp")
 def save_snmp(payload: dict[str, Any] = Body(...), user: dict[str, Any] = Depends(get_current_user)):
     try:
-        targets = observability.normalize_snmp_targets(payload.get("targets") or [])
+        existing = observability.snmp_settings()["targets"]
+        targets = observability.normalize_snmp_targets(payload.get("targets") or [], existing=existing)
     except ValueError as exc:
         raise HTTPException(400, str(exc)) from exc
     db.set_setting("snmp_targets", json.dumps(targets, ensure_ascii=False))
@@ -229,7 +236,12 @@ def save_webhook(payload: dict[str, Any] = Body(...), user: dict[str, Any] = Dep
         if url and not url.startswith(("http://", "https://")):
             raise HTTPException(400, "Webhook 地址必须以 http:// 或 https:// 开头")
         db.set_setting("webhook_url", url[:500])
-    audit.log("修改 Webhook 设置", "告警通知", str(webhook.config()), user)
+    if "events" in payload:
+        raw = payload.get("events")
+        items = raw if isinstance(raw, list) else str(raw or "").split(",")
+        events = [e for e in (str(x).strip() for x in items) if e in webhook.EVENT_LABELS]
+        db.set_setting("webhook_events", ",".join(events) or "alert")
+    audit.log("修改 Webhook 设置", "通知事件", str(webhook.config()), user)
     return webhook.config()
 
 

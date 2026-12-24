@@ -93,7 +93,7 @@ const STYLE = [
       'font-size': 9,
       'color': '#475569',
       'text-background-color': '#ffffff',
-      'text-background-opacity': 0.88,
+      'text-background-opacity': 0,
       'text-background-padding': '2px',
       'text-rotation': 'autorotate',
       'text-margin-y': -4,
@@ -121,7 +121,7 @@ const STYLE = [
   { selector: 'edge.hl', style: {
       'line-color': '#16a34a', 'target-arrow-color': '#16a34a', 'width': 4, 'color': '#166534',
       'label': 'data(label)', 'font-size': 11, 'font-weight': 'bold',
-      'text-background-color': '#ffffff', 'text-background-opacity': 1, 'text-background-padding': '3px',
+      'text-background-color': '#ffffff', 'text-background-opacity': 0, 'text-background-padding': '3px',
       'z-index': 20,
     } },
   { selector: 'edge.flow', style: { 'line-style': 'dashed', 'line-dash-pattern': [10, 6], 'width': 5 } },
@@ -146,14 +146,16 @@ function nodeLabel(n) {
 }
 
 function edgeLabel(e) {
-  if (e.manual) {
-    const kind = e.linkType === 'manual' || e.kind === 'manual' ? '手工' : '经传输'
-    return `${kind} · ${e.transportLabel || e.circuitNo || '补充链路'}`
-  }
   const a = shortPort(e.sourcePort)
   const b = shortPort(e.targetPort)
-  if (a && b) return `${a} -- ${b}`
-  return a || b || ''
+  const ports = a && b ? `${a} -- ${b}` : (a || b || '')
+  if (e.manual) {
+    const base = e.autoInferred
+      ? (e.transportLabel || '自推')
+      : `${e.linkType === 'manual' || e.kind === 'manual' ? '手工' : '经传输'} · ${e.transportLabel || e.circuitNo || '补充链路'}`
+    return ports ? `${base}（${ports}）` : base
+  }
+  return ports
 }
 
 function floorOf(n) {

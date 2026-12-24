@@ -10,6 +10,7 @@ from pathlib import Path
 # 在导入 netpivot 前指定独立测试数据目录
 _TMP_DATA = tempfile.mkdtemp(prefix="netpivot_unittest_")
 os.environ["NETPIVOT_DATA_DIR"] = _TMP_DATA
+os.environ["NETPIVOT_TEST_MODE"] = "1"
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from netpivot import db  # noqa: E402
@@ -1062,7 +1063,7 @@ class IpamTests(unittest.TestCase):
                 sid = sub["id"]
                 self.assertEqual(sub["usable_total"], 6)
                 self.assertEqual(sub["gateway"], 1)   # 网关单独统计
-                self.assertEqual(sub["reserved"], 1)  # 保留地址
+                self.assertEqual(sub["reserved"], 3)  # 保留地址（含网段网络/广播地址）
                 self.assertEqual(sub["free"], 4)
                 self.assertEqual(c.post("/api/ipam/subnets", json={"network_name": net, "cidr": "10.77.0.0/28"}, headers=ah).status_code, 400)
                 # IP 列表
@@ -1075,12 +1076,14 @@ class IpamTests(unittest.TestCase):
                 grid = c.get(f"/api/ipam/grid?subnet_id={sid}", headers=ah).json()
                 self.assertEqual(len(grid["groups"]), 1)
                 self.assertEqual(grid["groups"][0]["c_segment"], "10.77.0.0/24")
-                self.assertEqual(grid["totals"]["ips"], 6)
+                self.assertEqual(grid["totals"]["ips"], 8)
                 tiles = {t["ip_address"]: t["tile_state"] for t in grid["groups"][0]["ips"]}
+                self.assertEqual(tiles["10.77.0.0"], "reserved")   # 网段网络地址补齐显示
                 self.assertEqual(tiles["10.77.0.1"], "gateway")
-                self.assertTrue(grid["groups"][0]["ips"][0]["is_gateway"])
+                self.assertTrue(next(t for t in grid["groups"][0]["ips"] if t["ip_address"] == "10.77.0.1")["is_gateway"])
                 self.assertEqual(tiles["10.77.0.2"], "free")
                 self.assertEqual(tiles["10.77.0.6"], "reserved")
+                self.assertEqual(tiles["10.77.0.7"], "reserved")   # 网段广播地址补齐显示
                 # 分配
                 r = c.post("/api/ipam/ips/allocate", json={
                     "network_name": net, "ip_address": "10.77.0.2", "mac_address": "00:e0:fc:00:00:02",
@@ -1093,11 +1096,13 @@ class IpamTests(unittest.TestCase):
                 grid2 = c.get(f"/api/ipam/grid?subnet_id={sid}", headers=ah).json()
                 tiles2 = {t["ip_address"]: t["tile_state"] for t in grid2["groups"][0]["ips"]}
                 self.assertEqual(tiles2["10.77.0.2"], "allocated")
-                # 重复分配 / 网关 / 保留地址 / MAC 冲突
+                # 重复分配 / 网关 / 保留地址校验；多个 IP 共用同一 MAC（如多子网网关）允许登记
                 self.assertEqual(c.post("/api/ipam/ips/allocate", json={"network_name": net, "ip_address": "10.77.0.2", "owner": "李四"}, headers=ah).status_code, 400)
                 self.assertEqual(c.post("/api/ipam/ips/allocate", json={"network_name": net, "ip_address": "10.77.0.1", "owner": "x"}, headers=ah).status_code, 400)
                 self.assertEqual(c.post("/api/ipam/ips/allocate", json={"network_name": net, "ip_address": "10.77.0.6", "owner": "x"}, headers=ah).status_code, 400)
-                self.assertEqual(c.post("/api/ipam/ips/allocate", json={"network_name": net, "ip_address": "10.77.0.3", "mac_address": "00e0-fc00-0002", "owner": "x"}, headers=ah).status_code, 400)
+                r = c.post("/api/ipam/ips/allocate", json={"network_name": net, "ip_address": "10.77.0.3", "mac_address": "00e0-fc00-0002", "owner": "共用网关MAC"}, headers=ah)
+                self.assertEqual(r.status_code, 200, r.text)
+                self.assertEqual(r.json()["mac_address"], "00e0fc000002")
                 # 保留 / 释放 / 编辑 / 绑定
                 r = c.post("/api/ipam/ips/reserve", json={"network_name": net, "ip_address": "10.77.0.4", "owner": "预留", "purpose": "扩容预留"}, headers=ah)
                 self.assertEqual(r.status_code, 200, r.text)
@@ -1207,18 +1212,14 @@ class IpamTests(unittest.TestCase):
                 self.assertEqual(db.query_one("SELECT mac_address FROM ip_addresses WHERE id = ?", (row5["id"],))["mac_address"], "00e0fc999999")
                 conflicts = c.get(f"/api/ipam/conflicts?network={net}", headers=ah).json()["items"]
                 self.assertFalse(any(x["type"] == "mac_mismatch" and x["ip_address"] == "10.88.0.5" for x in conflicts))
-                # 冲突处理：同一 MAC 绑定多个 IP 时选择保留哪个 IP 的绑定
-                self.assertEqual(c.post("/api/ipam/ips/allocate", json={"network_name": net, "ip_address": "10.88.0.6", "owner": "重复MAC"}, headers=ah).status_code, 200)
-                db.execute("UPDATE ip_addresses SET mac_address = '00e0fc999999' WHERE network_name = ? AND ip_address = '10.88.0.6'", (net,))
-                conflicts = c.get(f"/api/ipam/conflicts?network={net}", headers=ah).json()["items"]
-                self.assertTrue(any(x["type"] == "duplicate_mac" and x["ip_address"] == "10.88.0.6" for x in conflicts))
-                row6 = c.get(f"/api/ipam/ips?subnet_id={sid}&q=10.88.0.6", headers=ah).json()["items"][0]
-                r = c.post("/api/ipam/conflicts/resolve", json={"ip_id": row6["id"], "action": "keep_only_this_mac"}, headers=ah)
+                # 多个 IP 共用同一 MAC（如同 VLAN 接口下的多个子网网关）视为正常，不产生冲突
+                r = c.post("/api/ipam/ips/allocate", json={"network_name": net, "ip_address": "10.88.0.6", "mac_address": "00e0-fc99-99-99", "owner": "共用MAC"}, headers=ah)
                 self.assertEqual(r.status_code, 200, r.text)
                 conflicts = c.get(f"/api/ipam/conflicts?network={net}", headers=ah).json()["items"]
-                self.assertFalse(any(x["type"] == "duplicate_mac" for x in conflicts))
-                self.assertEqual(db.query_one("SELECT mac_address FROM ip_addresses WHERE id = ?", (row5["id"],))["mac_address"], "")
-                self.assertEqual(db.query_one("SELECT mac_address FROM ip_addresses WHERE id = ?", (row6["id"],))["mac_address"], "00e0fc999999")
+                self.assertFalse(any(x["type"].startswith("duplicate_mac") for x in conflicts))
+                row6 = c.get(f"/api/ipam/ips?subnet_id={sid}&q=10.88.0.6", headers=ah).json()["items"][0]
+                self.assertEqual(row6["mac_address"], "00e0fc999999")
+                self.assertEqual(db.query_one("SELECT mac_address FROM ip_addresses WHERE id = ?", (row5["id"],))["mac_address"], "00e0fc999999")
                 # 导出 CSV
                 exp = c.get(f"/api/ipam/export?network={net}", headers=ah)
                 self.assertEqual(exp.status_code, 200)
@@ -1452,6 +1453,502 @@ class OpsFeatureTests(unittest.TestCase):
                     c.delete(f"/api/networks/{db.query_one('SELECT id FROM networks WHERE name = ?', (net,))['id']}", headers=ah)
                 except Exception:
                     pass
+
+    def test_alert_silence_flap_ip_expiry_and_sessions(self):
+        """告警静默/抖动抑制、IP 到期回收提示、登录会话列表。"""
+        from fastapi.testclient import TestClient
+        from netpivot import db
+        from netpivot.app import app
+        from netpivot.services import alerts as alerts_svc
+
+        with TestClient(app) as c:
+            ah = self._admin(c)
+            s = self._suffix()
+            net = f"UTSIL_{s}"
+            self.assertEqual(c.post("/api/networks", json={"name": net}, headers=ah).status_code, 200)
+            sil_id = 0
+            try:
+                # 维护窗口：静默期间告警照常记录，但标记 silenced
+                r = c.post("/api/alerts/silences",
+                           json={"network_name": net, "hours": 2, "reason": "割接测试"}, headers=ah)
+                self.assertEqual(r.status_code, 200, r.text)
+                sil_id = r.json()["id"]
+                listed = c.get("/api/alerts/silences", headers=ah).json()["items"]
+                self.assertTrue(any(x["id"] == sil_id and x["active"] for x in listed))
+                row = alerts_svc.create(net, "link_removed", "测试链路消失", "GE0/0/1",
+                                        object_type="link", object_id="l1")
+                self.assertEqual(int(row["silenced"]), 1)
+                # 删除静默后新告警不再静默
+                self.assertEqual(c.delete(f"/api/alerts/silences/{sil_id}", headers=ah).status_code, 200)
+                sil_id = 0
+                self.assertIsNone(alerts_svc.active_silence(net, "link_removed"))
+                row2 = alerts_svc.create(net, "link_removed", "测试链路消失2", "GE0/0/2",
+                                         object_type="link", object_id="l2")
+                self.assertEqual(int(row2["silenced"]), 0)
+                # 抖动抑制：关闭后立即重现，累计抖动次数
+                alerts_svc.close(row2["id"], {"username": "admin"})
+                again = alerts_svc.create(net, "link_removed", "测试链路消失2", "GE0/0/2",
+                                          object_type="link", object_id="l2")
+                self.assertGreaterEqual(int(again["flap_count"]), 1)
+
+                # IP 到期：过去时间应出现在临期清单并标记已过期
+                subnet = c.post("/api/ipam/subnets",
+                                json={"network_name": net, "cidr": "10.201.0.0/24", "gateway": "10.201.0.1"},
+                                headers=ah).json()
+                self.assertIsNotNone(subnet.get("id"))
+                a = c.post("/api/ipam/ips/allocate",
+                           json={"network_name": net, "ip_address": "10.201.0.20", "owner": "张三",
+                                 "expires_at": "2020-01-01 00:00:00"}, headers=ah)
+                self.assertEqual(a.status_code, 200, a.text)
+                self.assertEqual(a.json()["expires_at"], "2020-01-01 00:00:00")
+                self.assertTrue(a.json()["expired"])
+                exp = c.get(f"/api/ipam/ips/expiring?days=30&network={net}", headers=ah).json()
+                self.assertGreaterEqual(exp["expired"], 1)
+                self.assertTrue(any(x["ip_address"] == "10.201.0.20" for x in exp["items"]))
+
+                # 登录会话：当前会话可见，且不返回令牌
+                sess = c.get("/api/auth/sessions", headers=ah).json()["items"]
+                self.assertTrue(any(x.get("current") for x in sess))
+                self.assertTrue(all("token" not in x for x in sess))
+            finally:
+                try:
+                    if sil_id:
+                        db.execute("DELETE FROM alert_silences WHERE id = ?", (sil_id,))
+                    db.execute("DELETE FROM alert_silences WHERE network_name = ?", (net,))
+                    db.execute("DELETE FROM ip_addresses WHERE network_name = ?", (net,))
+                    db.execute("DELETE FROM ip_subnets WHERE network_name = ?", (net,))
+                    db.execute("DELETE FROM ip_history WHERE network_name = ?", (net,))
+                    db.execute("DELETE FROM alerts WHERE network_name = ?", (net,))
+                    nid = db.query_one("SELECT id FROM networks WHERE name = ?", (net,))
+                    if nid:
+                        c.delete(f"/api/networks/{nid['id']}", headers=ah)
+                except Exception:
+                    pass
+
+    def test_migration_package_export(self):
+        """整机迁移包应包含数据库、主密钥与清单，且不把历史迁移包再次打包。"""
+        import json
+        import zipfile
+
+        from netpivot.services import crypto, migration
+
+        crypto.encrypt("probe")  # 确保主密钥已生成，迁移包必须携带
+        res = migration.export_package(include_files=True)
+        self.assertTrue(res["name"].endswith(".zip"))
+        self.assertGreater(res["size"], 1000)
+        with zipfile.ZipFile(res["path"]) as zf:
+            names = set(zf.namelist())
+            manifest = json.loads(zf.read("manifest.json").decode("utf-8"))
+        self.assertIn("db/netpivot.db", names)
+        self.assertIn("secret/.master.key", names)
+        self.assertEqual(manifest["package_version"], migration.PACKAGE_VERSION)
+        self.assertTrue(manifest["has_master_key"])
+        self.assertIn("counts", manifest)
+        self.assertFalse(any(n.startswith("files/exports/netpivot-migration-") for n in names))
+        try:
+            from pathlib import Path
+
+            Path(res["path"]).unlink()
+        except OSError:
+            pass
+
+    def test_oui_vendor_lookup(self):
+        """内置 IEEE OUI 数据库应识别常见厂商，并排除 1111-1111-1111 占位 MAC。"""
+        from netpivot.services import terminals
+
+        self.assertEqual(terminals.oui_vendor("00:00:0c:11:22:33"), "Cisco")
+        self.assertEqual(terminals.oui_vendor("48:27:c5:37:3d:e7"), "Huawei")
+        self.assertEqual(terminals.oui_vendor("2c:f0:5d:46:31:22"), "MSI")
+        self.assertEqual(terminals.oui_vendor("64:6e:97:11:22:33"), "TP-Link")
+        self.assertEqual(terminals.oui_vendor("11:11:11:11:11:11"), "")
+        self.assertEqual(terminals.oui_vendor("ffff-ffff-ffff"), "")
+        self.assertEqual(terminals.oui_vendor("not-a-mac"), "")
+        self.assertEqual(terminals.guess_kind("48:27:c5:37:3d:e7"), "网络设备")
+
+    def test_raisecom_vendor_and_lldp_parse(self):
+        """Raisecom 设备识别厂商、版本资产与 show lldp remote 邻居表解析。"""
+        from netpivot.core import vendor as V
+        from netpivot.core.parser import parse_snapshot_text
+
+        sample = """AL-yidong-xindalou-OA-SW#show lldp remote
+Port       ChassisId          PortId       SysName   MgtAddress      ExpiredTime
+--------------------------------------------------------------------------------
+line1      CC1A.FAA5.9E90     gei_5/4      6220_anlu 189.134.6.40    101
+client3    YANG               10E7.C638.90           N/A             2969
+client3    DESKTOP-E38IGBC    00E0.4CF8.6B           N/A             2666
+AL-yidong-xindalou-OA-SW#show arp
+ARP table aging-time: 1200 seconds(default: 1200s)
+Ip Address         Mac Address           Type     Interface ip
+-------------------------------------------------------
+     172.31.7.30  4827.c537.3dee        dynamic   0
+Total: 1
+AL-yidong-xindalou-OA-SW#show version
+Raisecom Operating System Software
+Product name: RC551B-4FE-S1-AC
+Software Version: V1.0.2.20121211
+Serial number: 100504005920S13513S0069P
+Switch uptime is 11 days, 17 hours, 1 minutes
+AL-yidong-xindalou-OA-SW#
+"""
+        self.assertEqual(V.detect_vendor(sample), "raisecom")
+        self.assertEqual(V.normalize_vendor("Raisecom"), "raisecom")
+        self.assertEqual(V.netmiko_device_type("raisecom", "telnet"), "raisecom_ros_telnet")
+        self.assertEqual(V.VENDOR_COMMANDS["raisecom"]["get_lldp_detail"], "show lldp remote")
+        res = parse_snapshot_text(sample, "172.31.7.60", "OA")
+        self.assertEqual(res["vendor"], "raisecom")
+        self.assertEqual(res["asset"]["hostname"], "AL-yidong-xindalou-OA-SW")
+        self.assertEqual(res["asset"]["model"], "RC551B-4FE-S1-AC")
+        self.assertEqual(res["asset"]["software_version"], "V1.0.2.20121211")
+        # 只有带 SysName + 管理 IP 的条目是网络邻居（进入拓扑）；client3 上的都是终端
+        self.assertEqual(len(res["lldp"]), 1)
+        first = res["lldp"][0]
+        self.assertEqual(first["local_interface"], "line1")
+        self.assertEqual(first["remote_device_name"], "6220_anlu")
+        self.assertEqual(first["remote_interface"], "gei_5/4")
+        self.assertEqual(first["remote_ip"], "189.134.6.40")
+        self.assertEqual(len(res["terminal_lldp"]), 2)
+        client = res["terminal_lldp"][0]
+        self.assertEqual(client["local_interface"], "client3")
+        self.assertEqual(client["remote_device_name"], "YANG")
+        self.assertEqual(client["remote_interface"], "10E7.C638.90")
+        self.assertEqual(client["remote_ip"], "")
+        # Raisecom ARP 解析
+        self.assertEqual(len(res["arp"]), 1)
+        self.assertEqual(res["arp"][0]["ip_address"], "172.31.7.30")
+        self.assertEqual(res["arp"][0]["type"], "Dynamic")
+
+    def test_vlan_interface_gateways_and_reserved_detection(self):
+        """VLAN 接口子网网关与子网网络/广播地址应自动识别为网关/保留地址，不再算未登记占用。"""
+        import uuid
+        from fastapi.testclient import TestClient
+        from netpivot import db
+        from netpivot.app import app
+
+        with TestClient(app) as c:
+            ah = self._admin(c)
+            s = uuid.uuid4().hex[:6]
+            o = uuid.uuid4().int % 60 + 120
+            net = f"UTGW_{s}"
+            gw1, gw2, dev_ip = f"10.{o}.0.1", f"10.{o}.0.65", f"10.{o}.0.254"
+            base = f"10.{o}.0.0/22"
+            nid = None
+            did = None
+            try:
+                nid = c.post("/api/networks", json={"name": net}, headers=ah).json()["id"]
+                r = c.post("/api/ipam/subnets", json={"network_name": net, "cidr": base, "gateway": gw1}, headers=ah)
+                self.assertEqual(r.status_code, 200, r.text)
+                sid = r.json()["id"]
+                with db.session() as conn:
+                    cur = conn.execute("INSERT INTO devices(name, ip, device_uid, vendor) VALUES (?,?,?,?)",
+                                       (f"UT-GW-{s}", dev_ip, f"NP-GW-{s}", "huawei"))
+                    did = cur.lastrowid
+                    conn.execute("INSERT INTO network_devices(network_id, device_id) VALUES (?,?)", (nid, did))
+                    for dest, mask, nh, iface in ((f"10.{o}.0.0", "26", gw1, "Vlanif2"),
+                                                  (f"10.{o}.0.64", "26", gw2, "Vlanif3")):
+                        conn.execute(
+                            "INSERT INTO route_table(network_name, device_ip, dest_network, mask, proto, pre, cost, next_hop, interface) "
+                            "VALUES (?,?,?,?,?,?,?,?,?)", (net, dev_ip, dest, mask, "Direct", 0, 0, nh, iface))
+                    conn.execute(
+                        "INSERT INTO arp_table(network_name, device_ip, ip_address, mac_address, vlan, interface, type, vpn_instance) "
+                        "VALUES (?,?,?,?,?,?,?,?)", (net, dev_ip, gw1, "00e0-fc00-0001", "", "Vlanif2", "Interface", "vrf2"))
+                    conn.execute(
+                        "INSERT INTO arp_table(network_name, device_ip, ip_address, mac_address, vlan, interface, type, vpn_instance) "
+                        "VALUES (?,?,?,?,?,?,?,?)", (net, dev_ip, gw2, "00e0-fc00-0002", "", "Vlanif3", "Interface", "vrf3"))
+                    conn.execute(
+                        "INSERT INTO arp_table(network_name, device_ip, ip_address, mac_address, vlan, interface, type, vpn_instance) "
+                        "VALUES (?,?,?,?,?,?,?,?)", (net, dev_ip, f"10.{o}.0.10", "00e0-fc00-0010", "2", "GE0/0/1", "Dynamic", ""))
+                self.assertEqual(c.post("/api/ipam/reconcile", json={"network": net}, headers=ah).status_code, 200)
+
+                items = c.get("/api/ipam/ips", params={"subnet_id": sid, "page_size": 500}, headers=ah).json()["items"]
+                by_ip = {x["ip_address"]: x for x in items}
+                self.assertTrue(by_ip[gw2]["purpose"].startswith("VLAN接口网关"))
+                self.assertIn("Vlanif3", by_ip[gw2]["purpose"])
+                self.assertEqual(by_ip[gw2]["ledger_status"], "reserved")
+                # 每个 IP 标注所属 VLAN 接口子网、VLAN/VRF 与子网网关
+                self.assertEqual(by_ip[f"10.{o}.0.10"]["vlan_cidr"], f"10.{o}.0.0/26")
+                self.assertEqual(by_ip[f"10.{o}.0.10"]["vlan_interface"], "Vlanif2")
+                self.assertEqual(by_ip[f"10.{o}.0.10"]["vlan_id"], "2")
+                self.assertEqual(by_ip[f"10.{o}.0.10"]["vlan_vrf"], "vrf2")
+                self.assertEqual(by_ip[f"10.{o}.0.10"]["vlan_gateway"], gw1)
+                self.assertEqual(by_ip[gw2]["vlan_cidr"], f"10.{o}.0.64/26")
+                self.assertEqual(by_ip[gw2]["vlan_interface"], "Vlanif3")
+                self.assertEqual(by_ip[gw2]["vlan_vrf"], "vrf3")
+                self.assertIn("网络地址", by_ip[f"10.{o}.0.64"]["purpose"])
+                self.assertIn("广播地址", by_ip[f"10.{o}.0.63"]["purpose"])
+                self.assertIn("广播地址", by_ip[f"10.{o}.0.127"]["purpose"])
+                self.assertEqual(by_ip[f"10.{o}.0.10"]["status"], "observed")
+
+                # 网关与子网保留地址不提示未登记占用
+                conflicts = c.get("/api/ipam/conflicts", params={"network": net}, headers=ah).json()["items"]
+                self.assertFalse(any(x["type"] == "unregistered" and x["ip_address"] == gw2 for x in conflicts))
+
+                grid = c.get("/api/ipam/grid", params={"subnet_id": sid}, headers=ah).json()
+                tiles = {t["ip_address"]: t["tile_state"] for g in grid["groups"] for t in g["ips"]}
+                self.assertEqual(tiles[gw1], "gateway")
+                self.assertEqual(tiles[gw2], "gateway")
+                self.assertEqual(tiles[f"10.{o}.0.64"], "reserved")
+                self.assertEqual(tiles[f"10.{o}.0.63"], "reserved")
+                self.assertEqual(tiles[f"10.{o}.0.127"], "reserved")
+                self.assertEqual(tiles[f"10.{o}.0.10"], "observed")
+
+                sub = next(x for x in c.get("/api/ipam/subnets", params={"network": net}, headers=ah).json()["subnets"]
+                           if x["id"] == sid)
+                self.assertEqual(sub["gateway"], 2)
+                self.assertGreaterEqual(sub["reserved"], 3)
+                self.assertEqual(sub["observed"], 1)
+
+                # 不允许把 VLAN 接口网关/子网保留地址再分配给终端
+                r = c.post("/api/ipam/ips/allocate", json={"network_name": net, "ip_address": gw2, "owner": "x"}, headers=ah)
+                self.assertEqual(r.status_code, 400)
+                self.assertIn("网关", r.json()["detail"])
+            finally:
+                with db.session() as conn:
+                    for table in ("device_assets", "arp_table", "mac_table", "lldp_neighbors", "route_table",
+                                  "interface_table", "stp_table", "change_events", "parse_runs",
+                                  "device_configs", "alerts"):
+                        conn.execute(f"DELETE FROM {table} WHERE network_name = ?", (net,))
+                    conn.execute("DELETE FROM ip_user_mappings WHERE network_name = ?", (net,))
+                    conn.execute("DELETE FROM ip_history WHERE network_name = ?", (net,))
+                    conn.execute("DELETE FROM ip_addresses WHERE network_name = ?", (net,))
+                    conn.execute("DELETE FROM ip_subnets WHERE network_name = ?", (net,))
+                    if did:
+                        conn.execute("DELETE FROM devices WHERE id = ?", (did,))
+                    if nid:
+                        conn.execute("DELETE FROM network_devices WHERE network_id = ?", (nid,))
+                        conn.execute("DELETE FROM networks WHERE id = ?", (nid,))
+
+    def test_arp_dynamic_list_and_bind(self):
+        """动态 ARP 列表与单个/批量绑定为静态（含命令生成、设备提交、失败不落库）。"""
+        import uuid
+        from unittest import mock
+        from fastapi.testclient import TestClient
+        from netpivot import db
+        from netpivot.app import app
+        from netpivot.services import arp_binding
+
+        with TestClient(app) as c:
+            ah = self._admin(c)
+            s = uuid.uuid4().hex[:6]
+            net = f"UTBIND_{s}"
+            dev_ip = f"10.{uuid.uuid4().int % 50 + 140}.0.1"
+            nid = None
+            did = None
+            try:
+                nid = c.post("/api/networks", json={"name": net}, headers=ah).json()["id"]
+                r = c.post("/api/devices", json={
+                    "name": f"UT-BIND-{s}", "ip": dev_ip, "vendor": "huawei", "device_type": "core",
+                    "network_ids": [nid], "arp_bind_enforce": True,
+                }, headers=ah)
+                self.assertEqual(r.status_code, 200, r.text)
+                did = r.json()["id"]
+                r1 = db.execute(
+                    "INSERT INTO arp_table(network_name, device_ip, ip_address, mac_address, vlan, interface, type, vpn_instance) "
+                    "VALUES (?,?,?,?,?,?,?,?)", (net, dev_ip, "10.140.0.10", "00e0-fc00-0010", "10", "GE0/0/1", "Dynamic", "vrf10"))
+                r2 = db.execute(
+                    "INSERT INTO arp_table(network_name, device_ip, ip_address, mac_address, vlan, interface, type, vpn_instance) "
+                    "VALUES (?,?,?,?,?,?,?,?)", (net, dev_ip, "10.140.0.11", "00e0-fc00-0011", "", "", "Dynamic", ""))
+
+                data = c.get("/api/ipam/arp-dynamic", params={"network": net}, headers=ah).json()
+                self.assertEqual(data["total"], 2)
+                cmds = {x["ip_address"]: x["command"] for x in data["items"]}
+                self.assertEqual(cmds["10.140.0.10"], "arp static 10.140.0.10 00e0-fc00-0010 vpn-instance vrf10")
+                self.assertEqual(cmds["10.140.0.11"], "arp static 10.140.0.11 00e0-fc00-0011")
+
+                # 华为 CE 型号自动追加 commit
+                captured = {}
+
+                class FakeConn:
+                    def send_config_set(self, cmds, **kwargs):
+                        captured["cmds"] = list(cmds)
+                        return "ok\n"
+
+                    def disconnect(self):
+                        pass
+
+                with mock.patch.object(arp_binding, "_open_connection", return_value=(FakeConn(), "huawei")):
+                    out = arp_binding._apply_on_device(net, dev_ip, {"model": "CE6881-48S6CQ"}, ["arp static 1.1.1.1 00e0-fc00-0001"])
+                self.assertEqual(out.strip(), "ok")
+                self.assertEqual(captured["cmds"][-1], "commit")
+
+                # 批量绑定成功：类型改为 Static，告警自动解除
+                with mock.patch.object(arp_binding, "_apply_on_device", return_value="Applied\n"):
+                    r = c.post("/api/ipam/arp-dynamic/bind", json={"ids": [r1, r2]}, headers=ah)
+                self.assertEqual(r.status_code, 200, r.text)
+                self.assertTrue(r.json()["ok"], r.json())
+                self.assertEqual(r.json()["applied"], 2)
+                self.assertEqual(
+                    db.query_one("SELECT type FROM arp_table WHERE id = ?", (r1,))["type"], "Static")
+                self.assertEqual(c.get("/api/ipam/arp-dynamic", params={"network": net}, headers=ah).json()["total"], 0)
+
+                # 设备返回错误时不应落库
+                r3 = db.execute(
+                    "INSERT INTO arp_table(network_name, device_ip, ip_address, mac_address, vlan, interface, type, vpn_instance) "
+                    "VALUES (?,?,?,?,?,?,?,?)", (net, dev_ip, "10.140.0.12", "00e0-fc00-0012", "", "", "Dynamic", ""))
+                with mock.patch.object(arp_binding, "_apply_on_device",
+                                       return_value="Error: Unrecognized command found at '^' position.\n"):
+                    r = c.post("/api/ipam/arp-dynamic/bind", json={"ids": [r3]}, headers=ah)
+                self.assertEqual(r.status_code, 200, r.text)
+                self.assertFalse(r.json()["ok"])
+                self.assertEqual(r.json()["applied"], 0)
+                self.assertEqual(
+                    db.query_one("SELECT type FROM arp_table WHERE id = ?", (r3,))["type"], "Dynamic")
+            finally:
+                if did:
+                    try:
+                        c.delete(f"/api/devices/{did}", headers=ah)
+                    except Exception:  # noqa: BLE001
+                        pass
+                with db.session() as conn:
+                    for table in ("device_assets", "arp_table", "mac_table", "lldp_neighbors", "route_table",
+                                  "interface_table", "stp_table", "change_events", "parse_runs",
+                                  "device_configs", "alerts"):
+                        conn.execute(f"DELETE FROM {table} WHERE network_name = ?", (net,))
+                    if nid:
+                        conn.execute("DELETE FROM network_devices WHERE network_id = ?", (nid,))
+                        conn.execute("DELETE FROM networks WHERE id = ?", (nid,))
+
+    def test_arp_bind_enforce_device_alerts_on_dynamic_arp(self):
+        """IP-MAC 绑定生效设备解析 ARP 表时，动态 ARP 表项产生告警，恢复静态绑定后自动关闭。"""
+        import shutil
+        from fastapi.testclient import TestClient
+        from netpivot import db
+        from netpivot.app import app
+        from netpivot.core import sync
+
+        with TestClient(app) as c:
+            ah = self._admin(c)
+            s = self._suffix()
+            net = f"UTARP_{s}"
+            r = c.post("/api/networks", json={"name": net}, headers=ah)
+            self.assertEqual(r.status_code, 200, r.text)
+            nid = r.json()["id"]
+            root = sync.get_snapshot_root()
+            batch1 = root / net / "20261219_000001_full_snapshot"
+            batch2 = root / net / "20261219_000002_full_snapshot"
+            ip = "192.168.1.1"
+            text_dyn = HUAWEI_SAMPLE.replace("sysname SW-CORE", f"sysname SW-CORE-{s}")
+            text_static = text_dyn.replace("D-0  GE0/0/2", "S/10 GE0/0/2")
+            dev_id = None
+            try:
+                r = c.post("/api/devices", json={
+                    "name": f"SW-CORE-{s}", "ip": ip, "vendor": "huawei", "device_type": "core",
+                    "network_ids": [nid], "arp_bind_enforce": False,
+                }, headers=ah)
+                self.assertEqual(r.status_code, 200, r.text)
+                dev_id = r.json()["id"]
+                batch1.mkdir(parents=True, exist_ok=True)
+                (batch1 / f"{ip}.txt").write_text(text_dyn, encoding="utf-8")
+                self.assertEqual(sync.sync_snapshots(network=net)["failed"], 0)
+                alerts = c.get(f"/api/alerts?network={net}", headers=ah).json()["items"]
+                self.assertFalse(any(a["rule_key"] == "arp_binding_dynamic" for a in alerts))
+
+                # 标记为 IP-MAC 绑定生效设备后，立即按现有 ARP 检查并产生告警
+                r = c.put(f"/api/devices/{dev_id}", json={
+                    "name": f"SW-CORE-{s}", "ip": ip, "vendor": "huawei", "device_type": "core",
+                    "network_ids": [nid], "arp_bind_enforce": True,
+                }, headers=ah)
+                self.assertEqual(r.status_code, 200, r.text)
+                alerts = c.get(f"/api/alerts?network={net}", headers=ah).json()["items"]
+                hit = [a for a in alerts if a["rule_key"] == "arp_binding_dynamic"]
+                self.assertEqual(len(hit), 1)
+                self.assertEqual(hit[0]["status"], "open")
+                self.assertIn("172.16.1.10", hit[0]["detail"])
+                self.assertNotIn("172.16.1.1 ", hit[0]["detail"])  # 接口地址不算动态表项
+
+                # 重新解析后 ARP 全部为静态绑定 → 告警自动关闭
+                batch2.mkdir(parents=True, exist_ok=True)
+                (batch2 / f"{ip}.txt").write_text(text_static, encoding="utf-8")
+                self.assertEqual(sync.sync_snapshots(network=net)["failed"], 0)
+                alerts = c.get(f"/api/alerts?network={net}", headers=ah).json()["items"]
+                hit = [a for a in alerts if a["rule_key"] == "arp_binding_dynamic"]
+                self.assertEqual(len(hit), 1)
+                self.assertEqual(hit[0]["status"], "closed")
+            finally:
+                shutil.rmtree(root / net, ignore_errors=True)
+                if dev_id:
+                    try:
+                        c.delete(f"/api/devices/{dev_id}", headers=ah)
+                    except Exception:  # noqa: BLE001
+                        pass
+                with db.session() as conn:
+                    for table in ("device_assets", "lldp_neighbors", "arp_table", "mac_table", "route_table",
+                                  "interface_table", "stp_table", "change_events", "parse_runs",
+                                  "device_configs", "alerts"):
+                        conn.execute(f"DELETE FROM {table} WHERE network_name = ?", (net,))
+                    conn.execute("DELETE FROM network_devices WHERE network_id = ?", (nid,))
+                    conn.execute("DELETE FROM networks WHERE id = ?", (nid,))
+
+    def test_partial_snapshot_parse_preserves_other_tables(self):
+        """仅含 MAC/ARP 段的局部快照只刷新对应表，不清空设备资产与其他解析数据。"""
+        import shutil
+        from netpivot import db
+        from netpivot.core import sync
+
+        s = self._suffix()
+        net = f"UTPART_{s}"
+        db.execute("INSERT INTO networks(name, description) VALUES (?,?)", (net, "partial parse test"))
+        root = sync.get_snapshot_root()
+        full_batch = root / net / "20261219_000001_full_snapshot"
+        l2_batch = root / net / "20261219_000002_l2_forwarding"
+        ip = "192.168.1.1"
+        full_text = HUAWEI_SAMPLE.replace("sysname SW-CORE", f"sysname SW-CORE-{s}")
+        l2_text = (
+            f"<SW-CORE-{s}>display mac-address\n"
+            "-------------------------------------------------------------------------------\n"
+            "MAC Address    VLAN/VSI/BD   Learned-From        Type\n"
+            "-------------------------------------------------------------------------------\n"
+            "00e0-fc00-0001 10/-/-        GE0/0/1             dynamic\n"
+            f"<SW-CORE-{s}>display arp\n"
+            "-------------------------------------------------------------------------------\n"
+            "IP ADDRESS      MAC ADDRESS    EXP(M) TYPE/VLAN       INTERFACE        VPN-INSTANCE\n"
+            "-------------------------------------------------------------------------------\n"
+            "192.168.1.50    00e0-fc00-0002        S/10            GE0/0/2\n"
+            "-------------------------------------------------------------------------------\n"
+            f"<SW-CORE-{s}>\n"
+        )
+        try:
+            full_batch.mkdir(parents=True, exist_ok=True)
+            (full_batch / f"{ip}.txt").write_text(full_text, encoding="utf-8")
+            self.assertEqual(sync.sync_snapshots(network=net)["failed"], 0)
+            asset = db.query_one("SELECT * FROM device_assets WHERE network_name = ? AND device_ip = ?", (net, ip))
+            self.assertEqual(asset["hostname"], f"SW-CORE-{s}")
+            lldp_before = db.query_one(
+                "SELECT COUNT(*) AS c FROM lldp_neighbors WHERE network_name = ? AND device_ip = ?", (net, ip))["c"]
+            iface_before = db.query_one(
+                "SELECT COUNT(*) AS c FROM interface_table WHERE network_name = ? AND device_ip = ?", (net, ip))["c"]
+            self.assertGreater(lldp_before, 0)
+            self.assertGreater(iface_before, 0)
+
+            # 采集 L2 转发表（仅 MAC + ARP）后重新解析
+            l2_batch.mkdir(parents=True, exist_ok=True)
+            (l2_batch / f"{ip}.txt").write_text(l2_text, encoding="utf-8")
+            self.assertEqual(sync.sync_snapshots(network=net)["failed"], 0)
+            asset2 = db.query_one("SELECT * FROM device_assets WHERE network_name = ? AND device_ip = ?", (net, ip))
+            self.assertEqual(asset2["hostname"], f"SW-CORE-{s}")
+            self.assertEqual(asset2["model"], asset["model"])
+            self.assertEqual(db.query_one(
+                "SELECT COUNT(*) AS c FROM lldp_neighbors WHERE network_name = ? AND device_ip = ?", (net, ip))["c"],
+                lldp_before)
+            self.assertEqual(db.query_one(
+                "SELECT COUNT(*) AS c FROM interface_table WHERE network_name = ? AND device_ip = ?", (net, ip))["c"],
+                iface_before)
+            arp = db.query_one(
+                "SELECT * FROM arp_table WHERE network_name = ? AND device_ip = ? AND ip_address = '192.168.1.50'", (net, ip))
+            self.assertIsNotNone(arp)
+            self.assertEqual(arp["mac_address"], "00e0-fc00-0002")
+            # 局部快照不应产生“LLDP 邻居消失”等虚假变更
+            self.assertFalse(any(
+                e["title"] == "LLDP 邻居消失"
+                for e in db.query("SELECT title FROM change_events WHERE network_name = ?", (net,))
+            ))
+        finally:
+            shutil.rmtree(root / net, ignore_errors=True)
+            with db.session() as conn:
+                for table in ("device_assets", "lldp_neighbors", "arp_table", "mac_table", "route_table",
+                              "interface_table", "stp_table", "change_events", "parse_runs",
+                              "device_configs", "alerts"):
+                    conn.execute(f"DELETE FROM {table} WHERE network_name = ?", (net,))
+                conn.execute("DELETE FROM networks WHERE name = ?", (net,))
 
     def test_changes_timeline_alerts_and_crypto(self):
         from fastapi.testclient import TestClient
@@ -1821,6 +2318,51 @@ class CollectSelectionTests(unittest.TestCase):
         self.assertTrue(ran.get("res", {}).get("success"))
         self.assertTrue(any("last_run" in s for s in executed))
 
+    def test_scheduler_dispatches_periodic_jobs_async_without_reentry(self):
+        import threading
+        import time
+        from concurrent.futures import ThreadPoolExecutor
+        from netpivot.services.scheduler import Scheduler
+
+        sch = Scheduler(interval_seconds=3600)
+        sch._executor = ThreadPoolExecutor(max_workers=2)
+        started = threading.Event()
+        release = threading.Event()
+        calls: list[int] = []
+
+        def slow_job():
+            calls.append(1)
+            started.set()
+            release.wait(2)
+
+        try:
+            t0 = time.monotonic()
+            sch._dispatch_periodic("慢任务", slow_job)
+            self.assertLess(time.monotonic() - t0, 0.5)
+            self.assertTrue(started.wait(1))
+            # 同一任务仍在执行时再次调度应被跳过，避免重入
+            sch._dispatch_periodic("慢任务", slow_job)
+            time.sleep(0.05)
+            self.assertEqual(calls, [1])
+        finally:
+            release.set()
+            deadline = time.monotonic() + 1
+            while time.monotonic() < deadline:
+                with sch._periodic_lock:
+                    if not sch._running_periodic:
+                        break
+                time.sleep(0.01)
+            sch.stop()
+
+    def test_permissions_unknown_api_defaults_to_admin_only(self):
+        from netpivot.permissions import has_permission, required_permission
+
+        self.assertEqual(required_permission("GET", "/api/some-new-feature"), "data.manage")
+        self.assertEqual(required_permission("POST", "/api/some-new-feature"), "data.manage")
+        self.assertFalse(has_permission("maintainer", "data.manage"))
+        self.assertFalse(has_permission("requester", "data.manage"))
+        self.assertTrue(has_permission("admin", "data.manage"))
+
 
 class InterfaceAlignmentTests(unittest.TestCase):
     """端口名对齐应与厂商无关：拓扑链路合并与端口面板邻居挂载都用设备自身接口清单校正。"""
@@ -1955,6 +2497,52 @@ class ManualLinkTests(unittest.TestCase):
                 row = db.query_one("SELECT id FROM networks WHERE name = ?", (net,))
                 if row:
                     c.delete(f"/api/networks/{row['id']}", headers=ah)
+
+
+    def test_auto_infer_transit_link_from_arp_when_no_lldp(self):
+        """无 LLDP 的经传输设备互联：两端 ARP 互证时应自动补出逻辑链路。"""
+        import uuid
+
+        from netpivot import db
+        from netpivot.core import topology
+
+        db.init_db()
+        net = f"UTAT_{uuid.uuid4().hex[:8]}"
+        try:
+            db.execute("INSERT INTO networks(name, created_at) VALUES (?, datetime('now'))", (net,))
+            OpsFeatureTests._register_device(net, "10.91.1.1", "CORE-A")
+            OpsFeatureTests._register_device(net, "10.91.1.2", "AGG-B")
+            for ip, port in (("10.91.1.1", "GigabitEthernet0/0/1"), ("10.91.1.2", "GigabitEthernet0/0/2")):
+                db.execute("INSERT INTO interface_table(network_name, device_ip, name, phy_status, proto_status) "
+                           "VALUES (?,?,?,?,?)", (net, ip, port, "up", "up"))
+            # 核心侧经未纳管传输设备（LLDP 只看到传输设备）
+            db.execute("INSERT INTO lldp_neighbors(network_name, device_ip, local_interface, "
+                       "remote_device_name, remote_interface, remote_ip) VALUES (?,?,?,?,?,?)",
+                       (net, "10.91.1.1", "GigabitEthernet0/0/1", "TRANS-C", "GE0/1", ""))
+            # 双方各自 Vlan 接口 ARP（Interface 类型）
+            db.execute("INSERT INTO arp_table(network_name, device_ip, ip_address, mac_address, vlan, interface, type) "
+                       "VALUES (?,?,?,?,?,?,?)", (net, "10.91.1.1", "10.92.0.1", "0011-2233-4401", "", "Vlanif10", "Interface"))
+            db.execute("INSERT INTO arp_table(network_name, device_ip, ip_address, mac_address, vlan, interface, type) "
+                       "VALUES (?,?,?,?,?,?,?)", (net, "10.91.1.2", "10.92.0.2", "0011-2233-4402", "", "Vlanif20", "Interface"))
+            # 互指对端接口 IP/MAC 的动态 ARP，出接口分别是两侧物理上联口
+            db.execute("INSERT INTO arp_table(network_name, device_ip, ip_address, mac_address, vlan, interface, type) "
+                       "VALUES (?,?,?,?,?,?,?)", (net, "10.91.1.1", "10.92.0.2", "0011-2233-4402", "10", "GigabitEthernet0/0/1", "Dynamic"))
+            db.execute("INSERT INTO arp_table(network_name, device_ip, ip_address, mac_address, vlan, interface, type) "
+                       "VALUES (?,?,?,?,?,?,?)", (net, "10.91.1.2", "10.92.0.1", "0011-2233-4401", "20", "GigabitEthernet0/0/2", "Dynamic"))
+            g = topology.build_graph(net)
+            inferred = [e for e in g["edges"] if e.get("autoInferred")]
+            self.assertEqual(len(inferred), 1, g["edges"])
+            e = inferred[0]
+            byid = {n["id"]: n for n in g["nodes"]}
+            ips = {byid[e["source"]]["ip"], byid[e["target"]]["ip"]}
+            self.assertEqual(ips, {"10.91.1.1", "10.91.1.2"})
+            self.assertEqual({e["sourcePort"], e["targetPort"]}, {"GigabitEthernet0/0/1", "GigabitEthernet0/0/2"})
+            self.assertTrue(e["manual"])
+            self.assertEqual(e["transportLabel"], "自推")
+        finally:
+            for table in ("manual_links", "arp_table", "lldp_neighbors", "interface_table", "device_assets"):
+                db.execute(f"DELETE FROM {table} WHERE network_name = ?", (net,))
+            db.execute("DELETE FROM networks WHERE name = ?", (net,))
 
 
 class SecurityGuardTests(unittest.TestCase):
@@ -2576,6 +3164,8 @@ class PlatformFeatureTests(unittest.TestCase):
                 self.assertEqual(listed["total"], 1)
                 manual = c.post("/api/tickets", json={"title": "人工工单", "priority": "high", "network_name": net}, headers=ah)
                 self.assertEqual(manual.status_code, 200)
+                searched = c.get("/api/ops/search?q=人工工单", headers=ah).json().get("items", [])
+                self.assertTrue(any(x.get("type") == "ticket" and x.get("label") == "人工工单" for x in searched))
                 self.assertEqual(c.post("/api/tickets", json={"title": ""}, headers=ah).status_code, 400)
                 put = c.put("/api/observability/webhook", json={"enabled": True, "url": "http://127.0.0.1:9/hook"}, headers=ah)
                 self.assertEqual(put.status_code, 200)
@@ -2695,6 +3285,23 @@ class PlatformFeatureTests(unittest.TestCase):
                 self.assertEqual(polled["ok"], 1)
                 row = db.query_one("SELECT * FROM snmp_samples WHERE target = '10.72.0.9' AND metric = 'sysName' ORDER BY id DESC LIMIT 1")
                 self.assertEqual(row["text_value"], "TEST-SNMP")
+                # SNMP 团体字应加密存储，接口只返回掩码；再次保存掩码时保留原团体字
+                saved = c.put("/api/observability/snmp", json={
+                    "targets": [{"name": "SW", "host": "10.72.0.9", "port": 161, "community": "SecretComm1"}],
+                    "interval_minutes": 10,
+                }, headers=ah)
+                self.assertEqual(saved.status_code, 200, saved.text)
+                self.assertEqual(saved.json()["targets"][0]["community"], "******")
+                raw_targets = db.get_setting("snmp_targets", "[]")
+                self.assertIn("enc:v1:", raw_targets)
+                self.assertNotIn("SecretComm1", raw_targets)
+                resaved = c.put("/api/observability/snmp", json={
+                    "targets": [{"name": "SW", "host": "10.72.0.9", "port": 161, "community": "******"}],
+                    "interval_minutes": 10,
+                }, headers=ah)
+                self.assertEqual(resaved.status_code, 200, resaved.text)
+                self.assertIn("enc:v1:", db.get_setting("snmp_targets", "[]"))
+                self.assertEqual(observability.snmp_settings()["targets"][0]["community"], "SecretComm1")
             finally:
                 db.execute("DELETE FROM syslog_events WHERE host = 'SW-CORE'")
                 db.execute("DELETE FROM alerts WHERE rule_key IN ('syslog_keyword','probe_down')")
@@ -2741,6 +3348,10 @@ class PlatformFeatureTests(unittest.TestCase):
                 bak = config.BACKUP_DIR / f"old_{uuid.uuid4().hex[:6]}.db"
                 bak.write_bytes(b"x")
                 os.utime(bak, (old_ts, old_ts))
+                edit_bak = config.BACKUP_DIR / "snapshot_edits" / "2020" / f"old_edit_{uuid.uuid4().hex[:6]}.txt"
+                edit_bak.parent.mkdir(parents=True, exist_ok=True)
+                edit_bak.write_text("edited", encoding="utf-8")
+                os.utime(edit_bak, (old_ts, old_ts))
                 for key, default in retention.RETENTION_KEYS.items():
                     db.set_setting(key, str(default))
                 prev = retention.preview()
@@ -2751,6 +3362,7 @@ class PlatformFeatureTests(unittest.TestCase):
                 self.assertFalse(old_batch.exists())
                 self.assertTrue(new_batch.exists())
                 self.assertFalse(bak.exists())
+                self.assertFalse(edit_bak.exists())
                 self.assertIsNone(db.query_one("SELECT 1 AS x FROM backup_logs WHERE network_name = ?", (net,)))
                 self.assertIsNone(db.query_one("SELECT 1 AS x FROM device_exec_sessions WHERE username = 'ret_olduser'"))
                 self.assertIsNone(db.query_one("SELECT 1 AS x FROM syslog_events WHERE host = 'RET_OLDHOST'"))
@@ -2895,8 +3507,12 @@ class PlatformFeatureTests(unittest.TestCase):
                 r1 = c.post("/api/auth/login", json={"username": uname, "password": pw})
                 self.assertEqual(r1.status_code, 400)
                 self.assertIn("动态验证码", r1.json()["detail"])
-                r2 = c.post("/api/auth/login", json={"username": uname, "password": pw, "otp_code": totp_svc.totp(sec)})
+                code = totp_svc.totp(sec)
+                r2 = c.post("/api/auth/login", json={"username": uname, "password": pw, "otp_code": code})
                 self.assertEqual(r2.status_code, 200, r2.text)
+                r_replay = c.post("/api/auth/login", json={"username": uname, "password": pw, "otp_code": code})
+                self.assertEqual(r_replay.status_code, 400)
+                self.assertIn("已被使用", r_replay.json()["detail"])
                 lh2 = {"Authorization": f"Bearer {r2.json()['token']}"}
                 self.assertEqual(c.post("/api/auth/totp/disable", json={"password": "wrong"}, headers=lh2).status_code, 400)
                 self.assertEqual(c.post("/api/auth/totp/disable", json={"password": pw}, headers=lh2).status_code, 200)
@@ -3901,7 +4517,7 @@ class UserMappingAndAliasTests(unittest.TestCase):
                 sub = next(x for x in c.get("/api/ipam/subnets", params={"network": net}, headers=ah).json()["subnets"]
                            if x["id"] == sid)
                 self.assertEqual(sub["gateway"], 0)
-                self.assertEqual(sub["reserved"], 1)
+                self.assertEqual(sub["reserved"], 3)  # 保留地址 + 网段网络/广播地址
 
                 # 快照观测到首个可用地址 .1 → 自动推断为网关并保留，与保留地址分开显示
                 with db.session() as conn:
@@ -3916,13 +4532,13 @@ class UserMappingAndAliasTests(unittest.TestCase):
                 sub = next(x for x in c.get("/api/ipam/subnets", params={"network": net}, headers=ah).json()["subnets"]
                            if x["id"] == sid)
                 self.assertEqual(sub["gateway"], 1)
-                self.assertEqual(sub["reserved"], 1)
+                self.assertEqual(sub["reserved"], 3)
                 grid = c.get("/api/ipam/grid", params={"subnet_id": sid}, headers=ah).json()
                 tiles = {t["ip_address"]: t["tile_state"] for t in grid["groups"][0]["ips"]}
                 self.assertEqual(tiles[gw], "gateway")
                 self.assertEqual(tiles[rsv], "reserved")
                 self.assertEqual(grid["groups"][0]["counts"]["gateway"], 1)
-                self.assertEqual(grid["groups"][0]["counts"]["reserved"], 1)
+                self.assertEqual(grid["groups"][0]["counts"]["reserved"], 3)
             finally:
                 with db.session() as conn:
                     conn.execute("DELETE FROM arp_table WHERE network_name = ?", (net,))
@@ -4009,6 +4625,109 @@ class UserMappingAndAliasTests(unittest.TestCase):
                     conn.execute("DELETE FROM ip_history WHERE network_name = ?", (net,))
                     conn.execute("DELETE FROM ip_addresses WHERE network_name = ?", (net,))
                     conn.execute("DELETE FROM ip_subnets WHERE network_name = ?", (net,))
+                    if net_id:
+                        conn.execute("DELETE FROM network_devices WHERE network_id = ?", (net_id,))
+                        conn.execute("DELETE FROM networks WHERE id = ?", (net_id,))
+
+    def test_disabled_mac_and_mac_binding_anomalies(self):
+        """1111-1111-1111 视为网络侧禁用；同 MAC 绑多 IP、同 IP 绑多 MAC 判为异常告警。"""
+        import uuid
+        from fastapi.testclient import TestClient
+        from netpivot import db
+        from netpivot.app import app
+
+        s = uuid.uuid4().hex[:6]
+        net = f"UTDIS_{s}"
+        o = uuid.uuid4().int % 150 + 20
+        net_id = None
+        gw, ip_dis1, ip_dis2, ip_dup1, ip_dup2, ip_multi = (
+            f"10.89.{o}.1", f"10.89.{o}.2", f"10.89.{o}.3",
+            f"10.89.{o}.4", f"10.89.{o}.5", f"10.89.{o}.6")
+        with TestClient(app) as c:
+            ah = OpsFeatureTests._admin(c)
+            try:
+                net_id = c.post("/api/networks", json={"name": net}, headers=ah).json()["id"]
+                r = c.post("/api/ipam/subnets", json={
+                    "network_name": net, "cidr": f"10.89.{o}.0/29", "gateway": gw,
+                }, headers=ah)
+                self.assertEqual(r.status_code, 200, r.text)
+                sid = r.json()["id"]
+                with db.session() as conn:
+                    conn.execute("DELETE FROM arp_table WHERE network_name = ?", (net,))
+                    # 该网络已纳管的设备（gw）与设备资产，用于验证设备名展示
+                    cur = conn.execute(
+                        "INSERT INTO devices(name, ip, device_uid, vendor) VALUES (?,?,?,?)",
+                        (f"UT-SW-{s}", gw, f"NP-UT-{s}", "huawei"))
+                    conn.execute("INSERT INTO network_devices(network_id, device_id) VALUES (?,?)",
+                                 (net_id, cur.lastrowid))
+                    conn.execute(
+                        "INSERT INTO device_assets(network_name, device_ip, hostname, vendor, model) VALUES (?,?,?,?,?)",
+                        (net, gw, f"UT-SW-{s}", "Huawei", "CE6881"))
+                    rows = [
+                        (gw, ip_dis1, "11:11:11:11:11:11"),
+                        (gw, ip_dis2, "11:11:11:11:11:11"),
+                        (gw, ip_dup1, "00:e0:fc:aa:00:01"),
+                        (gw, ip_dup2, "00:e0:fc:aa:00:01"),
+                        (gw, ip_multi, "00:e0:fc:bb:00:01"),
+                        (gw, ip_multi, "00:e0:fc:bb:00:02"),
+                        # 设备列表之外的历史残留设备（同一台交换机旧管理 IP）不应参与判定
+                        ("172.31.7.30", ip_multi, "00:e0:fc:cc:00:09"),
+                    ]
+                    for dev, tip, mac in rows:
+                        conn.execute(
+                            "INSERT INTO arp_table(network_name, device_ip, ip_address, mac_address) VALUES (?,?,?,?)",
+                            (net, dev, tip, mac),
+                        )
+                r = c.post("/api/ipam/reconcile", json={"network": net}, headers=ah)
+                self.assertEqual(r.status_code, 200, r.text)
+
+                items = c.get("/api/ipam/ips", params={"subnet_id": sid}, headers=ah).json()["items"]
+                by_ip = {x["ip_address"]: x for x in items}
+                # 绑定占位 MAC → 已禁用，不计未登记占用
+                for tip in (ip_dis1, ip_dis2):
+                    self.assertEqual(by_ip[tip]["status"], "disabled")
+                    self.assertEqual(by_ip[tip]["status_label"], "已禁用")
+                    self.assertEqual(by_ip[tip]["ledger_status"], "observed")
+                disabled_list = c.get("/api/ipam/ips", params={"subnet_id": sid, "status": "disabled"}, headers=ah).json()
+                self.assertEqual({x["ip_address"] for x in disabled_list["items"]}, {ip_dis1, ip_dis2})
+                conflicts = c.get("/api/ipam/conflicts", params={"network": net}, headers=ah).json()["items"]
+                self.assertFalse(any(x["type"] == "unregistered" and x["ip_address"] in (ip_dis1, ip_dis2) for x in conflicts))
+                # 占位 MAC 被多个 IP 共用不算异常
+                self.assertFalse(any("1111-1111-1111" in x["message"] for x in conflicts))
+                # 多个 IP 共用同一 MAC（含非占位，如多子网网关）一律视为正常，不告警
+                self.assertFalse(any(x["type"].startswith("duplicate_mac") for x in conflicts))
+                self.assertEqual(by_ip[ip_dup1]["observed_macs"], ["00e0-fcaa-0001"])
+                self.assertEqual(by_ip[ip_dup2]["observed_macs"], ["00e0-fcaa-0001"])
+                # 同一 IP 绑定多个 MAC → 异常
+                multi = [x for x in conflicts if x["type"] == "multi_mac"]
+                self.assertTrue(any(
+                    x["ip_address"] == ip_multi
+                    and "00e0-fcbb-0001" in x["message"] and "00e0-fcbb-0002" in x["message"]
+                    and f"UT-SW-{s}" in x["message"] and "172.31.7.30" not in x["message"]
+                    for x in multi))
+                # 未在设备列表中的残留设备 ARP 不参与观测
+                self.assertEqual(by_ip[ip_multi]["observed_macs"], ["00e0-fcbb-0001", "00e0-fcbb-0002"])
+                grid = c.get("/api/ipam/grid", params={"subnet_id": sid}, headers=ah).json()
+                tiles = {t["ip_address"]: t["tile_state"] for g in grid["groups"] for t in g["ips"]}
+                self.assertEqual(tiles[ip_dis1], "disabled")
+                self.assertEqual(tiles[ip_dup1], "observed")
+                self.assertEqual(tiles[ip_dup2], "observed")
+                self.assertEqual(tiles[ip_multi], "conflict")
+                sub = next(x for x in c.get("/api/ipam/subnets", params={"network": net}, headers=ah).json()["subnets"]
+                           if x["id"] == sid)
+                self.assertEqual(sub["disabled"], 2)
+                self.assertEqual(sub["observed"], 3)
+                summ = c.get("/api/ipam/summary", headers=ah).json()
+                self.assertGreaterEqual(summ.get("disabled", 0), 2)
+            finally:
+                with db.session() as conn:
+                    for table in ("arp_table", "mac_table", "device_assets", "lldp_neighbors"):
+                        conn.execute(f"DELETE FROM {table} WHERE network_name = ?", (net,))
+                    conn.execute("DELETE FROM ip_user_mappings WHERE network_name = ?", (net,))
+                    conn.execute("DELETE FROM ip_history WHERE network_name = ?", (net,))
+                    conn.execute("DELETE FROM ip_addresses WHERE network_name = ?", (net,))
+                    conn.execute("DELETE FROM ip_subnets WHERE network_name = ?", (net,))
+                    conn.execute("DELETE FROM devices WHERE ip = ?", (gw,))
                     if net_id:
                         conn.execute("DELETE FROM network_devices WHERE network_id = ?", (net_id,))
                         conn.execute("DELETE FROM networks WHERE id = ?", (net_id,))

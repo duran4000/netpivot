@@ -464,7 +464,8 @@ export function buildTopologyModel(
       const short = shortPort(p.name || p.key)
       const spec: DevicePortSpec = {
         portId,
-        key: p.key,
+        // 与链路端口名保持同一归一化口径，避免端口排序/行分配匹配失败
+        key: normalizeIfName(p.key),
         name: p.name || p.key,
         short,
         state,
@@ -786,6 +787,14 @@ function portTreeLayout(devices: DeviceSpec[], links: LinkSpec[]): PositionMap |
     const allLeaf = kidIds.every((k) => (children.get(k) || []).length === 0)
     const allUnmanaged = kidIds.every((k) => !byId.get(k)!.managed)
     const grid = allLeaf && kids.length > 3 && (allUnmanaged || kids.length > 8)
+    // 非网格子树按后代数量做左右均衡；根设备保持端口顺序，避免直连叶子被推到远端
+    if (!grid && kids.length > 1 && (depth.get(id) ?? 0) > 0) {
+      const sorted = [...kids].sort((a, b) => b.block.w - a.block.w)
+      const left: typeof kids = []
+      const right: typeof kids = []
+      sorted.forEach((k, i) => { if (i % 2 === 0) right.push(k); else left.push(k) })
+      kids.splice(0, kids.length, ...left.reverse(), ...right)
+    }
     let rowW = 0
     let rowH = 0
     let cols = kids.length
@@ -888,50 +897,349 @@ export function layoutPositions(
   links: LinkSpec[],
   direction: 'TB' | 'LR' = 'TB',
 ): PositionMap {
-  if (direction === 'TB' && devices.length <= 60) {
-    const tree = portTreeLayout(devices, links)
-    if (tree) return tree
-  }
+  // 与设备拓扑一致：统一使用 dagre 分层布局，自动平衡宽高并让每层居中，减少线缆交叉
   return dagreLayout(devices, links, direction)
 }
 
-/** 基于 dagre 的设备级自动布局；每对设备只取一条边参与布局，避免并行链路放大权重 */
+export interface TopoLayoutResult {
+  positions: PositionMap
+  routes: Record<string, Array<{ x: number; y: number }>>
+}
+
+/**
+ * 端口拓扑布局：纵向使用按子树规模均衡的端口树布局，横向回退 dagre。
+ * 返回节点位置；走线由组件按新位置统一规划。
+ */
+export async function layoutTopology(
+  devices: DeviceSpec[],
+  links: LinkSpec[],
+  direction: 'TB' | 'LR' = 'TB',
+): Promise<TopoLayoutResult> {
+  if (!devices.length) return { positions: {}, routes: {} }
+  if (direction !== 'TB') return { positions: dagreLayout(devices, links, direction), routes: {} }
+  // 纵向优先使用“按子树规模均衡”的端口树布局，保证根与各子树左右对称
+  const tree = portTreeLayout(devices, links)
+  if (tree) {
+    const peerX = new Map<string, number>()
+    const byId = new Map(devices.map((d) => [d.id, d]))
+    for (const l of links) {
+      const s = byId.get(l.source)
+      const t = byId.get(l.target)
+      const sp = tree[l.source]
+      const tp = tree[l.target]
+      if (!s || !t || !sp || !tp) continue
+      peerX.set(`${l.source}|${l.sourcePortKey}`, tp.x + t.width / 2)
+      peerX.set(`${l.target}|${l.targetPortKey}`, sp.x + s.width / 2)
+    }
+    for (const d of devices) {
+      const p = tree[d.id]
+      if (!p || !d.ports.length) continue
+      const mid = p.x + d.width / 2
+      const sortByPeer = (arr: DevicePortSpec[]) => arr.slice().sort((a, b) =>
+        (peerX.get(`${d.id}|${a.key}`) ?? mid) - (peerX.get(`${d.id}|${b.key}`) ?? mid))
+      const top = sortByPeer(d.ports.filter((x) => x.row === 'top'))
+      const bottom = sortByPeer(d.ports.filter((x) => x.row !== 'top'))
+      if (top.length + bottom.length !== d.ports.length) continue
+      const assign = (arr: DevicePortSpec[], row: 'top' | 'bottom') => {
+        arr.forEach((x, col) => {
+          x.col = col
+          x.cellX = PORT_PAD_X + col * (PORT_CELL_W + PORT_GAP_X)
+          x.cellY = row === 'top' ? PORT_TOP_Y : PORT_BOTTOM_Y
+          x.x = x.cellX + PORT_CELL_W / 2
+          x.y = row === 'top' ? 0 : d.height
+        })
+      }
+      assign(top, 'top')
+      assign(bottom, 'bottom')
+      // 只有单个端口时按对端方向贴到设备左/右侧，避免右侧上联从左边引出
+      const alignSingle = (arr: DevicePortSpec[]) => {
+        if (arr.length !== 1) return
+        const px = peerX.get(`${d.id}|${arr[0].key}`)
+        if (px == null) return
+        const center = p.x + d.width / 2
+        if (px > center + 1) {
+          arr[0].cellX = Math.max(0, d.width - PORT_CELL_W)
+          arr[0].x = arr[0].cellX + PORT_CELL_W / 2
+        } else if (px < center - 1) {
+          arr[0].cellX = 0
+          arr[0].x = PORT_CELL_W / 2
+        }
+      }
+      alignSingle(top)
+      alignSingle(bottom)
+      d.ports = [...top, ...bottom]
+    }
+    for (const l of links) {
+      const sp = byId.get(l.source)?.ports.find((x) => x.key === l.sourcePortKey)
+      const tp = byId.get(l.target)?.ports.find((x) => x.key === l.targetPortKey)
+      if (sp) l.sourceCol = sp.col
+      if (tp) l.targetCol = tp.col
+    }
+    // 树布局偏宽时纵向拉开层间距；走线随后会按新位置重新规划
+    return { positions: balanceAspect(devices, tree, 2.6), routes: {} }
+  }
+}
+
+/**
+ * 自适应拉开较短方向：端口设备节点较宽，树形布局容易变成很扁的一条，
+ * 这里把行/列中心间距按比例放大，使整体接近正方形。
+ */
+export function balanceAspect(devices: DeviceSpec[], positions: PositionMap, maxStretch = 4): PositionMap {
+  const recs = devices
+    .map((d) => {
+      const p = positions[d.id]
+      return p ? { id: d.id, w: d.width, h: d.height, x: p.x, y: p.y } : null
+    })
+    .filter(Boolean) as Array<{ id: string; w: number; h: number; x: number; y: number }>
+  if (recs.length < 2) return positions
+  const minX = Math.min(...recs.map((r) => r.x))
+  const minY = Math.min(...recs.map((r) => r.y))
+  const maxX = Math.max(...recs.map((r) => r.x + r.w))
+  const maxY = Math.max(...recs.map((r) => r.y + r.h))
+  const W = Math.max(1, maxX - minX)
+  const H = Math.max(1, maxY - minY)
+  const ratio = W / H
+  if (ratio >= 0.82 && ratio <= 1.22) return positions
+  const out: PositionMap = { ...positions }
+  if (W > H) {
+    const centers = recs.map((r) => r.y + r.h / 2)
+    const span = Math.max(...centers) - Math.min(...centers)
+    const extra = H - span
+    if (span <= 1) return positions
+    const k = Math.min(maxStretch, Math.max(1, (W - extra) / span))
+    if (k <= 1.01) return positions
+    const center = (minY + maxY) / 2
+    for (const r of recs) {
+      const cy = r.y + r.h / 2
+      out[r.id] = { x: r.x, y: Math.round(center + (cy - center) * k - r.h / 2) }
+    }
+    return out
+  }
+  const centers = recs.map((r) => r.x + r.w / 2)
+  const span = Math.max(...centers) - Math.min(...centers)
+  const extra = W - span
+  if (span <= 1) return positions
+  const k = Math.min(maxStretch, Math.max(1, (H - extra) / span))
+  if (k <= 1.01) return positions
+  const center = (minX + maxX) / 2
+  for (const r of recs) {
+    const cx = r.x + r.w / 2
+    out[r.id] = { x: Math.round(center + (cx - center) * k - r.w / 2), y: r.y }
+  }
+  return out
+}
+
+/** 基于 dagre 的设备级自动布局：以根设备为起点分层，并自适应间距使整体接近正方形 */
+/** 统一准备层次方向与端口行：以根设备分层，父设备链路端口放底排、子设备端口放顶排 */
+function preparePortLayout(devices: DeviceSpec[], links: LinkSpec[]) {
+  const byId = new Map(devices.map((d) => [d.id, d]))
+  const adj = new Map<string, Set<string>>()
+  const pairs = new Set<string>()
+  const baseEdges: Array<[string, string]> = []
+  for (const l of links) {
+    if (!byId.has(l.source) || !byId.has(l.target) || l.source === l.target) continue
+    const pair = l.source < l.target ? `${l.source}|${l.target}` : `${l.target}|${l.source}`
+    if (pairs.has(pair)) continue
+    pairs.add(pair)
+    baseEdges.push([l.source, l.target])
+    if (!adj.has(l.source)) adj.set(l.source, new Set())
+    if (!adj.has(l.target)) adj.set(l.target, new Set())
+    adj.get(l.source)!.add(l.target)
+    adj.get(l.target)!.add(l.source)
+  }
+  const roleRank: Record<string, number> = { core: 4, router: 3, firewall: 3, aggregation: 2, server: 1, access: 1 }
+  const root = [...devices].sort((a, b) => {
+    const da = adj.get(a.id)?.size || 0
+    const db = adj.get(b.id)?.size || 0
+    if (da !== db) return db - da
+    const ra = roleRank[a.role] || 0
+    const rb = roleRank[b.role] || 0
+    if (ra !== rb) return rb - ra
+    return String(a.id).localeCompare(String(b.id))
+  })[0]
+  const depth = new Map<string, number>()
+  if (root) {
+    depth.set(root.id, 0)
+    const queue = [root.id]
+    while (queue.length) {
+      const cur = queue.shift()!
+      for (const nb of adj.get(cur) || []) {
+        if (!depth.has(nb)) {
+          depth.set(nb, (depth.get(cur) || 0) + 1)
+          queue.push(nb)
+        }
+      }
+    }
+  }
+  const orientedEdges = baseEdges.map(([a, b]) => {
+    const da = depth.get(a)
+    const db = depth.get(b)
+    return da != null && db != null && da > db ? [b, a] as [string, string] : [a, b] as [string, string]
+  })
+  const forcedRows = new Map<string, Map<string, 'top' | 'bottom'>>()
+  const forceRow = (id: string, portKey: string, row: 'top' | 'bottom') => {
+    if (!id || !portKey) return
+    if (!forcedRows.has(id)) forcedRows.set(id, new Map())
+    forcedRows.get(id)!.set(portKey, row)
+  }
+  for (const l of links) {
+    const ds = depth.get(l.source)
+    const dt = depth.get(l.target)
+    if (ds == null || dt == null || l.source === l.target) continue
+    if (ds < dt) {
+      forceRow(l.source, l.sourcePortKey, 'bottom')
+      forceRow(l.target, l.targetPortKey, 'top')
+    } else if (dt < ds) {
+      forceRow(l.source, l.sourcePortKey, 'top')
+      forceRow(l.target, l.targetPortKey, 'bottom')
+    }
+  }
+  for (const d of devices) {
+    if (!d.ports.length) continue
+    const fm = forcedRows.get(d.id) || new Map()
+    const top: DevicePortSpec[] = []
+    const bottom: DevicePortSpec[] = []
+    const rest: DevicePortSpec[] = []
+    for (const p of d.ports) {
+      const f = fm.get(p.key)
+      if (f === 'top') top.push(p)
+      else if (f === 'bottom') bottom.push(p)
+      else rest.push(p)
+    }
+    for (const p of rest) {
+      if (top.length <= bottom.length) top.push(p)
+      else bottom.push(p)
+    }
+    const cols = Math.max(top.length, bottom.length, 1)
+    const hasBottom = bottom.length > 0
+    const width = PORT_PAD_X * 2 + cols * PORT_CELL_W + (cols - 1) * PORT_GAP_X
+    const height = hasBottom ? DEV_NODE_2ROW_H : DEV_NODE_1ROW_H
+    d.width = width
+    d.height = height
+    const assign = (arr: DevicePortSpec[], row: 'top' | 'bottom') => {
+      arr.forEach((p, col) => {
+        const cellX = PORT_PAD_X + col * (PORT_CELL_W + PORT_GAP_X)
+        p.row = row
+        p.col = col
+        p.cellX = cellX
+        p.cellY = row === 'top' ? PORT_TOP_Y : PORT_BOTTOM_Y
+        p.x = cellX + PORT_CELL_W / 2
+        p.y = row === 'top' ? 0 : height
+      })
+    }
+    assign(top, 'top')
+    assign(bottom, 'bottom')
+    d.ports = [...top, ...bottom]
+  }
+  for (const l of links) {
+    const sp = byId.get(l.source)?.ports.find((p) => p.key === l.sourcePortKey)
+    const tp = byId.get(l.target)?.ports.find((p) => p.key === l.targetPortKey)
+    if (sp) {
+      l.sourceRow = sp.row
+      l.sourceCol = sp.col
+    }
+    if (tp) {
+      l.targetRow = tp.row
+      l.targetCol = tp.col
+    }
+  }
+  return { depth, orientedEdges }
+}
+
 export function dagreLayout(
   devices: DeviceSpec[],
   links: LinkSpec[],
   direction: 'TB' | 'LR' = 'TB',
 ): PositionMap {
-  const g = new dagre.graphlib.Graph({ multigraph: true })
-  g.setGraph({
-    rankdir: direction,
-    // 留出更宽的走线通道，方便同一组链路在通道内错开成多条可区分的线
-    nodesep: direction === 'TB' ? 84 : 64,
-    ranksep: direction === 'TB' ? 108 : 136,
-    marginx: 10,
-    marginy: 10,
-  })
-  g.setDefaultEdgeLabel(() => ({}))
-  const ids = new Set<string>()
-  for (const d of devices) {
-    g.setNode(d.id, { width: d.width, height: d.height })
-    ids.add(d.id)
+  if (!devices.length) return {}
+  const { orientedEdges } = preparePortLayout(devices, links)
+
+  const isLR = direction === 'LR'
+  const runDagre = (ranksep: number, nodesep: number) => {
+    const g = new dagre.graphlib.Graph({ multigraph: true })
+    g.setGraph({
+      rankdir: direction,
+      nodesep,
+      ranksep,
+      ranker: 'network-simplex',
+      acyclicer: 'greedy',
+      marginx: 16,
+      marginy: 16,
+    })
+    g.setDefaultEdgeLabel(() => ({}))
+    for (const d of devices) {
+      g.setNode(d.id, { width: d.width, height: d.height })
+    }
+    orientedEdges.forEach(([a, b], i) => g.setEdge(a, b, { minlen: 1, weight: 1 }, `e${i}`))
+    dagre.layout(g)
+    const out: PositionMap = {}
+    let minX = Infinity
+    let minY = Infinity
+    let maxX = -Infinity
+    let maxY = -Infinity
+    for (const d of devices) {
+      const n = g.node(d.id)
+      if (!n) continue
+      const x = Math.round(n.x - d.width / 2)
+      const y = Math.round(n.y - d.height / 2)
+      out[d.id] = { x, y }
+      minX = Math.min(minX, x)
+      minY = Math.min(minY, y)
+      maxX = Math.max(maxX, x + d.width)
+      maxY = Math.max(maxY, y + d.height)
+    }
+    return { out, W: Math.max(1, maxX - minX), H: Math.max(1, maxY - minY) }
   }
-  const seenPairs = new Set<string>()
-  let idx = 0
-  for (const l of links) {
-    if (!ids.has(l.source) || !ids.has(l.target) || l.source === l.target) continue
-    const pair = l.source < l.target ? `${l.source}|${l.target}` : `${l.target}|${l.source}`
-    if (seenPairs.has(pair)) continue
-    seenPairs.add(pair)
-    g.setEdge(l.source, l.target, { minlen: 1, weight: 1 }, `e${idx}`)
-    idx += 1
+
+  const clamp = (v: number, lo: number, hi: number) => Math.min(hi, Math.max(lo, v))
+  let ranksep = isLR ? 380 : 260
+  let nodesep = 110
+  let result = runDagre(ranksep, nodesep)
+  for (let i = 0; i < 6; i += 1) {
+    const ratio = result.W / result.H
+    if (ratio >= 0.85 && ratio <= 1.18) break
+    const factor = Math.sqrt(ratio)
+    // 限制层间距上限，避免为了接近正方形把上下层拉得过远
+    const nextRanksep = clamp(isLR ? ranksep / factor : ranksep * factor, 180, isLR ? 620 : 420)
+    const nextNodesep = clamp(isLR ? nodesep * factor : nodesep / factor, 90, 420)
+    if (Math.abs(nextRanksep - ranksep) < 1 && Math.abs(nextNodesep - nodesep) < 1) break
+    ranksep = nextRanksep
+    nodesep = nextNodesep
+    result = runDagre(ranksep, nodesep)
   }
-  dagre.layout(g)
-  const pos: PositionMap = {}
-  for (const d of devices) {
-    const n = g.node(d.id)
-    if (!n) continue
-    pos[d.id] = { x: Math.round(n.x - d.width / 2), y: Math.round(n.y - d.height / 2) }
+
+  // 每一层以整图中心线对齐，避免设备偏向一侧
+  const recs = devices
+    .map((d) => {
+      const p = result.out[d.id]
+      return p ? { id: d.id, w: d.width, h: d.height, x: p.x, y: p.y } : null
+    })
+    .filter(Boolean) as Array<{ id: string; w: number; h: number; x: number; y: number }>
+  if (recs.length > 1) {
+    const primaryOf = (r: { x: number; y: number; w: number; h: number }) => (isLR ? r.x + r.w / 2 : r.y + r.h / 2)
+    const crossMinOf = (r: { x: number; y: number; h: number }) => (isLR ? r.y : r.x)
+    const crossMaxOf = (r: { x: number; y: number; w: number; h: number }) => (isLR ? r.y + r.h : r.x + r.w)
+    const globalMin = Math.min(...recs.map(crossMinOf))
+    const globalMax = Math.max(...recs.map(crossMaxOf))
+    const targetCenter = (globalMin + globalMax) / 2
+    const sorted = [...recs].sort((a, b) => primaryOf(a) - primaryOf(b))
+    const clusters: Array<Array<{ id: string; w: number; h: number; x: number; y: number }>> = []
+    for (const r of sorted) {
+      const last = clusters[clusters.length - 1]
+      if (last && Math.abs(primaryOf(r) - primaryOf(last[0])) <= 60) last.push(r)
+      else clusters.push([r])
+    }
+    for (const group of clusters) {
+      const lo = Math.min(...group.map(crossMinOf))
+      const hi = Math.max(...group.map(crossMaxOf))
+      const delta = Math.round(targetCenter - (lo + hi) / 2)
+      if (!delta) continue
+      for (const r of group) {
+        result.out[r.id] = isLR
+          ? { x: r.x, y: r.y + delta }
+          : { x: r.x + delta, y: r.y }
+      }
+    }
   }
-  return pos
+  return result.out
 }

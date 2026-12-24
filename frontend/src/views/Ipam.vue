@@ -24,7 +24,7 @@
         <div class="stat-label">已分配 / 占用 IP</div>
         <div class="stat-value">{{ summary.allocated || 0 }}</div>
         <div class="stat-hint">
-          按快照观测统计 · 网关 {{ summary.gateway || 0 }} · 保留 {{ summary.reserved || 0 }} · 未登记占用 {{ summary.observed || 0 }}<template v-if="summary.registered"> · 仅登记参考 {{ summary.registered }}</template><template v-if="summary.out_of_subnet"> · 网段外台账 {{ summary.out_of_subnet }}</template>
+          按快照观测统计 · 网关 {{ summary.gateway || 0 }} · 保留 {{ summary.reserved || 0 }} · 未登记占用 {{ summary.observed || 0 }}<template v-if="summary.disabled"> · 已禁用 {{ summary.disabled }}</template><template v-if="summary.registered"> · 仅登记参考 {{ summary.registered }}</template><template v-if="summary.out_of_subnet"> · 网段外台账 {{ summary.out_of_subnet }}</template>
         </div>
       </div>
       <div class="stat-card">
@@ -67,6 +67,7 @@
             <div class="subnet-counts">
               <span><b>{{ s.allocated }}</b> 已分配</span>
               <span><b>{{ s.observed }}</b> 未登记</span>
+              <span v-if="s.disabled"><b>{{ s.disabled }}</b> 已禁用</span>
               <span v-if="s.registered"><b>{{ s.registered }}</b> 仅登记</span>
               <span><b>{{ s.gateway ?? 0 }}</b> 网关</span>
               <span><b>{{ s.reserved }}</b> 保留</span>
@@ -92,9 +93,10 @@
             <el-select v-model="filter.subnetId" placeholder="全部 IP 网段" clearable style="width: 220px" @change="onFilterChange">
               <el-option v-for="s in filteredSubnetOptions" :key="s.id" :label="`${s.name || s.cidr}（${s.cidr}）`" :value="s.id" />
             </el-select>
-            <el-input v-model="keyword" placeholder="高亮查找 IP / MAC / 主机名 / 使用人" clearable style="flex: 1; min-width: 220px">
+            <recent-search-input v-model="keyword" history-key="ipam.highlight" placeholder="高亮查找 IP / MAC / 主机名 / 使用人" clearable style="flex: 1; min-width: 220px">
               <template #prefix><el-icon><Search /></el-icon></template>
-            </el-input>
+            </recent-search-input>
+            <el-button size="small" :icon="Timer" plain @click="openExpiring">临期地址</el-button>
             <span v-if="keyword.trim()" class="muted">匹配 {{ matchedTileCount }} 个 IP</span>
           </div>
 
@@ -102,6 +104,7 @@
             <span class="legend-item"><i class="sq state-free"></i>空闲</span>
             <span class="legend-item"><i class="sq state-allocated"></i>已分配 / 快照观测在用</span>
             <span class="legend-item"><i class="sq state-observed"></i>已观测未登记（占用）</span>
+            <span class="legend-item"><i class="sq state-disabled"></i>已禁用（绑定 1111-1111-1111）</span>
             <span class="legend-item"><i class="sq state-registered"></i>仅登记（参考，未观测）</span>
             <span class="legend-item"><i class="sq state-gateway"></i>网关（自动保留）</span>
             <span class="legend-item"><i class="sq state-reserved"></i>保留地址</span>
@@ -116,29 +119,39 @@
                 <span class="mono tile-ip">{{ selectedTile.ip_address }}</span>
                 <el-tag size="small" :type="tileTagType(selectedTile.tile_state)">{{ tileStateLabel(selectedTile.tile_state) }}</el-tag>
                 <el-tag v-if="selectedTile.status === 'registered'" size="small" type="info" effect="plain">参考登记</el-tag>
+                <span v-if="selectedTile.status === 'disabled'" class="muted">网络侧已绑定禁用占位 MAC 1111-1111-1111</span>
                 <span v-if="selectedTile.is_gateway" class="muted">网关地址</span>
                 <span class="muted">{{ selectedTile.network_name }} · {{ selectedTile.subnet_name || selectedTile.subnet_cidr }}</span>
               </div>
               <div class="tile-info-detail">
                 <span v-if="selectedTile.owner || selectedTile.org">使用人：{{ [selectedTile.owner, selectedTile.org].filter(Boolean).join(' / ') }}</span>
+                <span v-if="selectedTile.vlan_cidr" class="muted">
+                  所属子网 {{ selectedTile.vlan_cidr }} · {{ selectedTile.vlan_interface || '-' }}<template v-if="selectedTile.vlan_id">（VLAN {{ selectedTile.vlan_id }}）</template> · VRF {{ selectedTile.vlan_vrf || '默认' }} · 网关 {{ selectedTile.vlan_gateway }}
+                </span>
+                <span v-else-if="selectedTile.subnet_cidr" class="muted">所属网段 {{ selectedTile.subnet_cidr }}<template v-if="selectedTile.subnet_gateway"> · 网关 {{ selectedTile.subnet_gateway }}</template></span>
                 <span v-if="selectedTile.mac_display" class="mono">MAC {{ selectedTile.mac_display }}</span>
                 <span v-if="selectedTile.hostname">主机名 {{ selectedTile.hostname }}</span>
                 <span v-if="selectedTile.purpose">用途 {{ selectedTile.purpose }}</span>
                 <span v-if="selectedTile.source_label">来源 {{ selectedTile.source_label }}<template v-if="selectedTile.request_id"> #{{ selectedTile.request_id }}</template></span>
-                <span v-if="selectedTile.observed_mac_display || selectedTile.observed_hostname" class="muted">快照观测：{{ [selectedTile.observed_mac_display, selectedTile.observed_hostname].filter(Boolean).join(' / ') }}</span>
+                <span v-if="selectedTile.observed_mac_display || selectedTile.observed_hostname" class="muted">快照观测：{{ [selectedTile.observed_macs?.length ? selectedTile.observed_macs.join(' / ') : selectedTile.observed_mac_display, selectedTile.observed_hostname].filter(Boolean).join(' / ') }}</span>
+                <span v-if="selectedTile.expires_at" :class="selectedTile.expired ? 'expiry-expired' : selectedTile.expiring ? 'expiry-soon' : 'muted'">
+                  到期时间 {{ selectedTile.expires_at }}
+                  <template v-if="selectedTile.expired">（已过期，建议回收）</template>
+                  <template v-else-if="selectedTile.expires_in_days !== null">（剩余 {{ selectedTile.expires_in_days }} 天）</template>
+                </span>
                 <span v-if="selectedTile.note" class="muted">备注 {{ selectedTile.note }}</span>
               </div>
               <div v-if="selectedTile.conflict_messages?.length" class="tile-conflict">{{ selectedTile.conflict_messages.join('；') }}</div>
             </div>
             <div class="toolbar-row tile-info-actions">
               <template v-if="isAdmin">
-                <el-button v-if="selectedTile.status === 'free'" size="small" type="primary" @click="openAllocate(selectedTile)">分配</el-button>
-                <el-button v-if="selectedTile.status === 'free'" size="small" @click="openReserve(selectedTile)">保留</el-button>
-                <el-button v-if="selectedTile.status === 'observed'" size="small" type="primary" @click="openAllocate(selectedTile)">登记归属</el-button>
-                <el-button v-if="selectedTile.id && ['allocated', 'registered'].includes(selectedTile.status)" size="small" @click="openEdit(selectedTile)">编辑</el-button>
-                <el-button v-if="selectedTile.id && selectedTile.status === 'reserved' && selectedTile.source !== 'auto'" size="small" @click="openEdit(selectedTile)">编辑</el-button>
-                <el-button v-if="selectedTile.id && selectedTile.status !== 'free' && selectedTile.status !== 'observed' && selectedTile.source !== 'auto'" size="small" type="danger" plain @click="releaseIp(selectedTile)">
-                  {{ selectedTile.status === 'registered' ? '删除登记' : '释放' }}
+                <el-button v-if="(selectedTile.ledger_status || selectedTile.status) === 'free'" size="small" type="primary" @click="openAllocate(selectedTile)">分配</el-button>
+                <el-button v-if="(selectedTile.ledger_status || selectedTile.status) === 'free'" size="small" @click="openReserve(selectedTile)">保留</el-button>
+                <el-button v-if="(selectedTile.ledger_status || selectedTile.status) === 'observed'" size="small" type="primary" @click="openAllocate(selectedTile)">登记归属</el-button>
+                <el-button v-if="selectedTile.id && ['allocated', 'registered'].includes(selectedTile.ledger_status || selectedTile.status)" size="small" @click="openEdit(selectedTile)">编辑</el-button>
+                <el-button v-if="selectedTile.id && (selectedTile.ledger_status || selectedTile.status) === 'reserved' && selectedTile.source !== 'auto'" size="small" @click="openEdit(selectedTile)">编辑</el-button>
+                <el-button v-if="selectedTile.id && !['free', 'observed'].includes(selectedTile.ledger_status || selectedTile.status) && selectedTile.source !== 'auto'" size="small" type="danger" plain @click="releaseIp(selectedTile)">
+                  {{ (selectedTile.ledger_status || selectedTile.status) === 'registered' ? '删除登记' : '释放' }}
                 </el-button>
               </template>
               <el-button v-if="selectedTile.id" size="small" @click="openDetail(selectedTile.id)">详情</el-button>
@@ -158,6 +171,7 @@
                 <div class="cseg-counts">
                   <span class="cc"><i class="sq state-allocated"></i>{{ g.counts.allocated }}</span>
                   <span class="cc"><i class="sq state-observed"></i>{{ g.counts.observed }}</span>
+                  <span v-if="g.counts.disabled" class="cc"><i class="sq state-disabled"></i>{{ g.counts.disabled }}</span>
                   <span v-if="g.counts.registered" class="cc"><i class="sq state-registered"></i>{{ g.counts.registered }}</span>
                   <span v-if="g.counts.gateway" class="cc"><i class="sq state-gateway"></i>{{ g.counts.gateway }}</span>
                   <span class="cc"><i class="sq state-reserved"></i>{{ g.counts.reserved }}</span>
@@ -165,12 +179,19 @@
                   <span v-if="g.counts.conflict" class="cc"><i class="sq state-conflict"></i>{{ g.counts.conflict }}</span>
                 </div>
               </div>
-              <div class="tile-grid">
+              <div class="tile-grid" :ref="(el) => registerTileGrid(g, el)">
+                <div v-if="subnetBoxes[g.network_name + '|' + g.c_segment]"
+                     class="subnet-box"
+                     :style="subnetBoxes[g.network_name + '|' + g.c_segment].style">
+                  <span class="subnet-box-label">{{ subnetBoxes[g.network_name + '|' + g.c_segment].label }}</span>
+                </div>
                 <div v-for="ip in g.ips" :key="ip.network_name + ip.ip_address"
                      class="ip-tile"
+                     :data-ip="ip.ip_address"
                      :class="['state-' + ip.tile_state, {
                        selected: isSelected(ip),
                        'is-gateway': ip.is_gateway,
+                       'is-expiring': ip.expiring || ip.expired,
                        match: keyword.trim() && isMatch(ip),
                        dim: keyword.trim() && !isMatch(ip),
                      }]"
@@ -202,8 +223,9 @@
           <span class="muted">对账基于已解析快照中的 ARP / 设备资产 / LLDP 数据；在「系统设置」或「快照管理」重新解析后会自动更新</span>
         </div>
         <div class="muted" style="margin-bottom: 10px">
-          MAC 与快照不一致时，可选择「采纳快照 MAC」覆盖登记值，或「保留登记 MAC」忽略本次观测差异（快照观测值变化后会重新提示）；
-          同一 MAC 绑定多个 IP 时，可「保留此 IP 绑定」并解除其他 IP 的绑定，或「解除此 IP 绑定」。
+          MAC 与快照不一致时，可选择「采纳快照 MAC」覆盖登记值，或「保留登记 MAC」忽略本次观测差异（快照观测值变化后会重新提示）。
+          绑定到 1111-1111-1111 的 IP 视为网络侧禁用，不再提示未登记占用；多个 IP 共用同一 MAC（如同一 VLAN 接口下的多个子网网关）
+          属于正常情况，不单独告警；同一 IP 在快照中绑定多个 MAC 时按冲突告警。
         </div>
         <el-table v-if="filteredConflicts.length" :data="pagedConflicts" size="small" v-loading="conflictLoading">
           <el-table-column label="级别" width="76">
@@ -237,12 +259,6 @@
                     <el-button link size="small" @click="askResolveConflict(row, 'keep_ledger_mac')">保留登记 MAC</el-button>
                   </template>
                 </template>
-                <template v-else-if="row.type === 'duplicate_mac'">
-                  <el-button link size="small" type="primary"
-                             @click="resolveConflict(row, 'keep_only_this_mac', `确定只保留 ${row.ip_address} 与该 MAC（${fmtMac(row.mac_address)}）的绑定，并解除其他 IP 的 MAC 绑定吗？`)">保留此 IP 绑定</el-button>
-                  <el-button link size="small"
-                             @click="resolveConflict(row, 'unbind_this_mac', `确定解除 ${row.ip_address} 的 MAC 绑定（${fmtMac(row.mac_address)}）吗？`)">解除此 IP 绑定</el-button>
-                </template>
                 <el-button v-else-if="row.type === 'unregistered' || row.type === 'observed_on_free'" link size="small" type="primary"
                            @click="openAllocateByConflict(row)">登记归属</el-button>
               </template>
@@ -267,10 +283,10 @@
           <el-select v-model="mappingFilter.network" placeholder="全部网络" clearable style="width: 140px" @change="loadMappings(1)">
             <el-option v-for="n in networks" :key="n" :label="n" :value="n" />
           </el-select>
-          <el-input v-model="mappingFilter.q" placeholder="搜索 IP / MAC / 使用人 / 单位" clearable style="flex: 1; min-width: 220px"
-                    @keyup.enter="loadMappings(1)" @clear="loadMappings(1)">
+          <recent-search-input v-model="mappingFilter.q" history-key="ipam.mapping" placeholder="搜索 IP / MAC / 使用人 / 单位" clearable style="flex: 1; min-width: 220px"
+                    @keyup.enter="loadMappings(1)" @clear="loadMappings(1)" @select="loadMappings(1)">
             <template #prefix><el-icon><Search /></el-icon></template>
-          </el-input>
+          </recent-search-input>
           <el-button @click="loadMappings(1)">查询</el-button>
           <div class="flex1"></div>
           <el-button v-if="isAdmin" size="small" plain :disabled="!mappingTotal" @click="selectAllMatchingMappings">
@@ -331,6 +347,57 @@
                          layout="prev, pager, next" small background @current-change="onMappingPageChange" />
         </div>
       </el-tab-pane>
+
+      <!-- 动态 ARP 绑定 -->
+      <el-tab-pane name="arp-dynamic">
+        <template #label>
+          动态 ARP
+          <span v-if="arpDynamic.items.length" class="tab-count warn">{{ arpDynamic.items.length }}</span>
+        </template>
+        <div class="toolbar-row" style="margin-bottom: 10px">
+          <span class="muted">
+            「IP-MAC 绑定生效设备」ARP 表中的动态表项（未配置静态绑定），可单个或批量在设备上绑定为静态 ARP；绑定成功后相关告警自动解除。
+          </span>
+          <div class="flex1"></div>
+          <el-button size="small" :icon="Refresh" :loading="arpDyLoading" @click="loadArpDynamic">刷新</el-button>
+          <el-button v-if="isAdmin" size="small" type="primary" :disabled="!arpDySelection.length" :loading="arpDyBinding"
+                     @click="openBindDialog(arpDySelection)">
+            批量绑定 ({{ arpDySelection.length }})
+          </el-button>
+        </div>
+        <el-table v-if="arpDynamic.items.length" :data="arpDynamic.items" size="small" v-loading="arpDyLoading"
+                  @selection-change="(rows) => (arpDySelection = rows)">
+          <el-table-column type="selection" width="42" />
+          <el-table-column label="网络 / 设备" min-width="190" show-overflow-tooltip>
+            <template #default="{ row }">
+              <el-tag size="small" type="info" style="margin-right: 4px">{{ row.network_name }}</el-tag>
+              {{ row.device_name }}<span class="muted mono">（{{ row.device_ip }}）</span>
+            </template>
+          </el-table-column>
+          <el-table-column label="IP 地址" width="130">
+            <template #default="{ row }"><span class="mono">{{ row.ip_address }}</span></template>
+          </el-table-column>
+          <el-table-column label="MAC 地址" width="150">
+            <template #default="{ row }"><span class="mono">{{ row.mac_display }}</span></template>
+          </el-table-column>
+          <el-table-column label="VLAN / 接口 / VPN" min-width="150" show-overflow-tooltip>
+            <template #default="{ row }">{{ [row.vlan ? 'VLAN ' + row.vlan : '', row.interface, row.vpn_instance].filter(Boolean).join(' · ') || '-' }}</template>
+          </el-table-column>
+          <el-table-column label="将执行的绑定命令" min-width="280" show-overflow-tooltip>
+            <template #default="{ row }"><span class="mono">{{ row.command || '暂不支持该厂商' }}</span></template>
+          </el-table-column>
+          <el-table-column label="操作" width="90" fixed="right">
+            <template #default="{ row }">
+              <el-button v-if="isAdmin" link size="small" type="primary" :disabled="!row.command"
+                         @click="openBindDialog([row])">绑定</el-button>
+              <span v-else class="muted">只读</span>
+            </template>
+          </el-table-column>
+        </el-table>
+        <el-empty v-else-if="!arpDyLoading"
+                  :description="arpDynamic.devices.length ? '绑定生效设备当前没有动态 ARP 表项' : '尚未指定 IP-MAC 绑定生效设备，请先在「网络与设备」编辑设备并开启该开关'"
+                  :image-size="64" />
+      </el-tab-pane>
     </el-tabs>
 
     <!-- IP 方块右键圆形菜单 -->
@@ -351,307 +418,108 @@
     </div>
 
     <!-- 网段新增/编辑 -->
-    <el-dialog v-model="subnetDialog.visible" :title="subnetDialog.form.id ? '编辑网段' : '新增网段'" width="560px">
-      <el-form label-width="96px">
-        <el-form-item label="所属网络">
-          <el-select v-model="subnetDialog.form.network_name" placeholder="选择网络" filterable allow-create default-first-option style="width: 100%" :disabled="!!subnetDialog.form.id">
-            <el-option v-for="n in networks" :key="n" :label="n" :value="n" />
-          </el-select>
-        </el-form-item>
-        <el-form-item label="网段名称">
-          <el-input v-model="subnetDialog.form.name" placeholder="例如 办公终端网段" />
-        </el-form-item>
-        <el-form-item label="CIDR">
-          <el-input v-model="subnetDialog.form.cidr" class="mono" placeholder="例如 192.168.1.0/24（至少 /20，最多 /30）" :disabled="!!subnetDialog.form.id" />
-          <div class="hint">CIDR 创建后不可修改；网段范围过大可能影响列表性能。</div>
-        </el-form-item>
-        <el-form-item label="VLAN">
-          <el-input v-model="subnetDialog.form.vlan" placeholder="例如 10" style="width: 160px" />
-        </el-form-item>
-        <el-form-item label="网关地址">
-          <el-input v-model="subnetDialog.form.gateway" class="mono" placeholder="例如 192.168.1.1（自动保留）" />
-        </el-form-item>
-        <el-form-item label="保留地址">
-          <el-input v-model="subnetDialog.form.reserved_ranges" placeholder="例如 192.168.1.10-192.168.1.20,192.168.1.254" />
-          <div class="hint">多个范围用逗号分隔，支持单 IP 或 start-end 区间。</div>
-        </el-form-item>
-        <el-form-item label="用途">
-          <el-input v-model="subnetDialog.form.purpose" placeholder="例如 办公终端 DHCP 段" />
-        </el-form-item>
-        <el-form-item label="描述">
-          <el-input v-model="subnetDialog.form.description" type="textarea" :rows="2" />
-        </el-form-item>
-        <el-form-item label="启用">
-          <el-switch v-model="subnetDialog.form.enabled" />
-        </el-form-item>
-      </el-form>
-      <template #footer>
-        <el-button @click="subnetDialog.visible = false">取消</el-button>
-        <el-button type="primary" :loading="subnetDialog.saving" @click="saveSubnet">保存</el-button>
-      </template>
-    </el-dialog>
+    <subnet-dialog v-model="subnetDialog.visible" :networks="networks" :row="subnetDialog.row"
+                   :default-network="filter.network" @saved="reloadAll" />
 
     <!-- 分配 / 登记 -->
-    <el-dialog v-model="allocDialog.visible" :title="allocDialog.title" width="560px">
-      <el-form label-width="96px">
-        <el-form-item label="网络">
-          <el-select v-model="allocDialog.form.network_name" placeholder="选择网络" filterable style="width: 100%" :disabled="allocDialog.locked">
-            <el-option v-for="n in networks" :key="n" :label="n" :value="n" />
-          </el-select>
-        </el-form-item>
-        <el-form-item label="IP 地址">
-          <el-input v-model="allocDialog.form.ip_address" class="mono" placeholder="例如 192.168.1.100" :disabled="allocDialog.locked" />
-        </el-form-item>
-        <el-form-item label="MAC 地址">
-          <el-input v-model="allocDialog.form.mac_address" class="mono" placeholder="例如 00e0-fc09-bcf9（可空）" />
-        </el-form-item>
-        <el-form-item label="主机名">
-          <el-input v-model="allocDialog.form.hostname" placeholder="主机名 / 设备名（可空）" />
-        </el-form-item>
-        <el-form-item label="使用人">
-          <el-input v-model="allocDialog.form.owner" placeholder="使用人姓名" />
-        </el-form-item>
-        <el-form-item label="单位/部门">
-          <el-input v-model="allocDialog.form.org" placeholder="单位或部门" />
-        </el-form-item>
-        <el-form-item label="联系电话">
-          <el-input v-model="allocDialog.form.phone" placeholder="联系电话（可空）" />
-        </el-form-item>
-        <el-form-item label="用途">
-          <el-input v-model="allocDialog.form.purpose" placeholder="用途说明" />
-        </el-form-item>
-        <el-form-item label="备注">
-          <el-input v-model="allocDialog.form.note" type="textarea" :rows="2" />
-        </el-form-item>
-      </el-form>
-      <template #footer>
-        <el-button @click="allocDialog.visible = false">取消</el-button>
-        <el-button type="primary" :loading="allocDialog.saving" @click="saveAllocate">确认分配</el-button>
-      </template>
-    </el-dialog>
+    <allocate-dialog v-model="allocDialog.visible" :networks="networks" :title="allocDialog.title"
+                     :locked="allocDialog.locked" :initial="allocDialog.initial" @saved="reloadAll" />
 
     <!-- 保留 -->
-    <el-dialog v-model="reserveDialog.visible" title="保留 IP" width="500px">
-      <el-form label-width="90px">
-        <el-form-item label="IP 地址"><el-input :model-value="reserveDialog.form.ip_address" disabled class="mono" /></el-form-item>
-        <el-form-item label="保留给"><el-input v-model="reserveDialog.form.owner" placeholder="使用人 / 保留对象（可空）" /></el-form-item>
-        <el-form-item label="单位"><el-input v-model="reserveDialog.form.org" /></el-form-item>
-        <el-form-item label="用途"><el-input v-model="reserveDialog.form.purpose" placeholder="例如 扩容预留 / 打印机固定地址" /></el-form-item>
-        <el-form-item label="备注"><el-input v-model="reserveDialog.form.note" type="textarea" :rows="2" /></el-form-item>
-      </el-form>
-      <template #footer>
-        <el-button @click="reserveDialog.visible = false">取消</el-button>
-        <el-button type="primary" :loading="reserveDialog.saving" @click="saveReserve">确认保留</el-button>
-      </template>
-    </el-dialog>
+    <reserve-dialog v-model="reserveDialog.visible" :initial="reserveDialog.initial" @saved="reloadAll" />
 
     <!-- 编辑台账 -->
-    <el-dialog v-model="editDialog.visible" title="编辑 IP 台账" width="560px">
-      <el-form label-width="96px">
-        <el-form-item label="IP 地址"><el-input :model-value="editDialog.form.ip_address" disabled class="mono" /></el-form-item>
-        <el-form-item label="登记 MAC">
-          <div class="toolbar-row" style="width: 100%">
-            <el-input v-model="editDialog.form.mac_address" class="mono" placeholder="00e0-fc09-bcf9" style="flex: 1" />
-            <el-button v-if="editDialog.original_mac" type="danger" plain @click="unbindInEdit">解绑 MAC</el-button>
-          </div>
-        </el-form-item>
-        <el-form-item label="主机名"><el-input v-model="editDialog.form.hostname" /></el-form-item>
-        <el-form-item label="使用人"><el-input v-model="editDialog.form.owner" /></el-form-item>
-        <el-form-item label="单位/部门"><el-input v-model="editDialog.form.org" /></el-form-item>
-        <el-form-item label="联系电话"><el-input v-model="editDialog.form.phone" /></el-form-item>
-        <el-form-item label="用途"><el-input v-model="editDialog.form.purpose" /></el-form-item>
-        <el-form-item label="备注"><el-input v-model="editDialog.form.note" type="textarea" :rows="2" /></el-form-item>
-      </el-form>
-      <template #footer>
-        <el-button @click="editDialog.visible = false">取消</el-button>
-        <el-button type="primary" :loading="editDialog.saving" @click="saveEdit">保存</el-button>
-      </template>
-    </el-dialog>
+    <edit-ip-dialog v-model="editDialog.visible" :row="editDialog.row" @saved="onIpEdited" @changed="reloadAll" />
 
     <!-- 导入 CSV -->
-    <el-dialog v-model="importDialog.visible" title="导入 IP 台账（CSV）" width="620px">
-      <el-form label-width="90px">
-        <el-form-item label="目标网段">
-          <el-select v-model="importDialog.subnet_id" placeholder="选择网段" style="width: 100%">
-            <el-option v-for="s in subnets" :key="s.id" :label="`${s.network_name} / ${s.name || s.cidr}（${s.cidr}）`" :value="s.id" />
-          </el-select>
-        </el-form-item>
-        <el-form-item label="选择文件">
-          <input type="file" accept=".csv,.tsv,.txt,text/csv,text/tab-separated-values" @change="onImportFile" />
-        </el-form-item>
-        <el-form-item label="CSV 内容">
-          <el-input v-model="importDialog.csv" type="textarea" :rows="9" class="mono"
-                    placeholder="IP地址,MAC地址,设备名称,使用人,所属部门,联系电话&#10;10.0.0.10,00-e0-fc-00-00-10,host-a,张三,信息部,13800000000" />
-          <div class="hint">
-            自动识别表头（支持中英文列名与任意列顺序，如 IP地址 / MAC地址 / 设备名称 / 使用人 / 所属部门 / 联系电话，多余列自动忽略）与分隔符（逗号或 Excel 制表符），无需表头时按固定顺序 ip,mac,hostname,owner,org,purpose,note。导入数据作为「参考登记」，不会直接视为已分配/占用（是否占用以设备快照观测为准）；重复导入不会重复新增，已存在的 IP 会更新非空字段并计入「更新」；不在已配置网段内的 IP 仍会导入并作为提醒（不归属网段）；MAC 地址格式不正确会自动置空并继续导入；已被保留的 IP 会跳过并提醒。导入的使用人信息会同步到「IP-使用者对应」表。
-          </div>
-          <div class="hint">
-            仅需导入 IP-使用者对应关系（无需选择网段、不影响 IP 分配状态）？
-            <el-button link type="primary" size="small" @click="switchToMappingImport">前往「IP-使用者对应」导入</el-button>
-          </div>
-        </el-form-item>
-      </el-form>
-      <el-alert v-if="importDialog.result" :type="importDialog.result.failed ? 'warning' : 'success'" :closable="false" show-icon
-        :title="importSummaryText(importDialog.result)"
-        :description="(importDialog.result.errors || []).slice(0, 5).join('；')" style="margin-bottom: 8px" />
-      <el-alert v-if="importDialog.result?.warnings?.length" type="info" :closable="false" show-icon
-        :title="`提醒 ${importDialog.result.warning_count} 条（不影响导入）`"
-        :description="importDialog.result.warnings.slice(0, 5).join('；')" style="margin-bottom: 8px" />
-      <template #footer>
-        <el-button @click="importDialog.visible = false">关闭</el-button>
-        <el-button type="primary" :loading="importDialog.saving" @click="doImport">开始导入</el-button>
-      </template>
-    </el-dialog>
+    <import-dialog v-model="importDialog.visible" :subnets="subnets" :default-subnet-id="importDialog.defaultSubnetId"
+                   @saved="reloadAll" @switch-mapping="switchToMappingImport" />
 
     <!-- 导入 IP-使用者对应关系 -->
-    <el-dialog v-model="mappingImportDialog.visible" title="导入 IP-使用者对应关系（CSV）" width="680px">
-      <div class="muted" style="margin-bottom: 8px">
-        自动识别表头与分隔符（逗号 / Excel 制表符）：表头支持中英文 <span class="mono">IP、MAC、使用人、所属部门/单位、联系电话、网络、备注</span>（如 IP地址 / MAC地址 / 设备名称 / 使用人 / 所属部门 等任意列顺序均可识别，未知列如「是否开机」自动忽略；也支持无表头固定列顺序 <span class="mono">ip,mac,owner,org,phone,network,note</span>）。重复导入同一文件不会重复新增：同一网络下同一 IP 再次导入会更新非空字段（计入「更新」），并同步到 IP 台账中的使用人信息。选择文件时自动识别 UTF-8 / GBK（Excel 默认 ANSI 编码）避免乱码。
-      </div>
-      <el-form label-width="90px">
-        <el-form-item label="默认网络">
-          <el-select v-model="mappingImportDialog.network" placeholder="留空表示不限网络（全局对应）" clearable filterable allow-create style="width: 100%">
-            <el-option v-for="n in networks" :key="n" :label="n" :value="n" />
-          </el-select>
-          <div class="hint">CSV 中「网络」列优先；未填写时使用此处所选网络，留空则为全局对应关系（适用于任意网络）。</div>
-        </el-form-item>
-        <el-form-item label="选择文件">
-          <input type="file" accept=".csv,.tsv,.txt,text/csv,text/tab-separated-values" @change="onMappingImportFile" />
-        </el-form-item>
-        <el-form-item label="CSV 内容">
-          <el-input v-model="mappingImportDialog.csv" type="textarea" :rows="9" class="mono"
-                    placeholder="是否开机&#9;IP地址&#9;MAC地址&#9;设备名称&#9;使用人&#9;所属部门&#9;联系电话&#10;开机&#9;192.168.1.10&#9;00e0-fc09-bcf9&#9;PC-A&#9;张三&#9;信息部&#9;13800000000" />
-          <div class="hint">支持直接粘贴 Excel 表格（制表符分隔）或 CSV（逗号分隔）；「是否开机」「设备名称」等无关列会自动忽略。</div>
-        </el-form-item>
-      </el-form>
-      <el-alert v-if="mappingImportDialog.result" :type="mappingImportDialog.result.failed ? 'warning' : 'success'" :closable="false" show-icon
-        :title="`导入完成：共 ${mappingImportDialog.result.total} 行，新增 ${mappingImportDialog.result.created}，更新 ${mappingImportDialog.result.updated}，失败 ${mappingImportDialog.result.failed}${mappingImportDialog.result.warning_count ? `，提醒 ${mappingImportDialog.result.warning_count} 条` : ''}`"
-        :description="(mappingImportDialog.result.errors || []).slice(0, 5).join('；')" style="margin-bottom: 8px" />
-      <el-alert v-if="mappingImportDialog.result?.warnings?.length" type="info" :closable="false" show-icon
-        :title="`提醒 ${mappingImportDialog.result.warning_count} 条（不影响导入）`"
-        :description="mappingImportDialog.result.warnings.slice(0, 5).join('；')" style="margin-bottom: 8px" />
-      <template #footer>
-        <el-button @click="mappingImportDialog.visible = false">关闭</el-button>
-        <el-button type="primary" :loading="mappingImportDialog.saving" @click="doMappingImport">开始导入</el-button>
-      </template>
-    </el-dialog>
+    <mapping-import-dialog v-model="mappingImportDialog.visible" :networks="networks"
+                           :initial-network="mappingImportDialog.initialNetwork" :initial-csv="mappingImportDialog.initialCsv"
+                           @saved="onMappingImported" />
 
     <!-- 编辑 IP-使用者对应 -->
-    <el-dialog v-model="mappingDialog.visible" :title="mappingDialog.form.id ? '编辑 IP-使用者对应' : '新增 IP-使用者对应'" width="520px">
-      <el-form label-width="90px">
-        <el-form-item label="网络">
-          <el-select v-model="mappingDialog.form.network_name" placeholder="留空表示不限网络（全局）" clearable filterable allow-create style="width: 100%">
-            <el-option v-for="n in networks" :key="n" :label="n" :value="n" />
-          </el-select>
-        </el-form-item>
-        <el-form-item label="IP 地址"><el-input v-model="mappingDialog.form.ip_address" class="mono" placeholder="例如 192.168.1.10" /></el-form-item>
-        <el-form-item label="MAC 地址"><el-input v-model="mappingDialog.form.mac_address" class="mono" placeholder="例如 00e0-fc09-bcf9（可空）" /></el-form-item>
-        <el-form-item label="使用人"><el-input v-model="mappingDialog.form.owner" placeholder="使用人姓名" /></el-form-item>
-        <el-form-item label="单位"><el-input v-model="mappingDialog.form.org" placeholder="使用人单位 / 部门" /></el-form-item>
-        <el-form-item label="联系电话"><el-input v-model="mappingDialog.form.phone" /></el-form-item>
-        <el-form-item label="备注"><el-input v-model="mappingDialog.form.note" type="textarea" :rows="2" /></el-form-item>
-      </el-form>
-      <template #footer>
-        <el-button @click="mappingDialog.visible = false">取消</el-button>
-        <el-button type="primary" :loading="mappingDialog.saving" @click="saveMapping">保存</el-button>
-      </template>
-    </el-dialog>
+    <mapping-dialog v-model="mappingDialog.visible" :networks="networks" :initial="mappingDialog.initial" @saved="reloadAll" />
 
     <!-- 批量修改对应关系所属单位 -->
-    <el-dialog v-model="mappingBatchDialog.visible" title="批量修改所属单位" width="460px">
-      <div class="muted" style="margin-bottom: 10px">
-        已选择 {{ mappingSelectedCount }} 条对应关系，将统一修改其「所属单位 / 部门」，并同步更新 IP 台账中的单位信息。
+    <mapping-batch-dialog v-model="mappingBatchDialog.visible" :count="mappingBatchDialog.count"
+                          :payload="mappingBatchDialog.payload" @saved="reloadAll" />
+
+    <!-- 动态 ARP 绑定确认 -->
+    <el-dialog v-model="expiringDialog.visible" title="临期与过期 IP 地址" width="880px" top="7vh">
+      <div class="toolbar-row" style="margin-bottom: 8px">
+        <span class="muted">查看未来</span>
+        <el-select v-model="expiringDialog.days" size="small" style="width: 110px" @change="loadExpiring">
+          <el-option :label="'7 天'" :value="7" />
+          <el-option :label="'30 天'" :value="30" />
+          <el-option :label="'90 天'" :value="90" />
+        </el-select>
+        <span class="muted">内到期的分配/保留地址；过期后建议及时确认回收</span>
+        <div class="flex1"></div>
+        <el-tag v-if="expiringDialog.expired" size="small" type="danger" effect="plain">已过期 {{ expiringDialog.expired }}</el-tag>
+        <el-tag v-if="expiringDialog.expiring" size="small" type="warning" effect="plain">临期 {{ expiringDialog.expiring }}</el-tag>
       </div>
-      <el-form label-width="90px">
-        <el-form-item label="所属单位">
-          <el-input v-model="mappingBatchDialog.org" placeholder="请输入单位 / 部门名称" maxlength="200" />
-        </el-form-item>
-      </el-form>
+      <el-table :data="expiringDialog.items" size="small" v-loading="expiringDialog.loading" empty-text="没有临期或过期的地址">
+        <el-table-column label="网络" width="110" prop="network_name" />
+        <el-table-column label="IP" width="130"><template #default="{ row }"><span class="mono">{{ row.ip_address }}</span></template></el-table-column>
+        <el-table-column label="状态" width="100" prop="status_label" />
+        <el-table-column label="使用人" width="110" prop="owner" show-overflow-tooltip />
+        <el-table-column label="单位" min-width="130" prop="org" show-overflow-tooltip />
+        <el-table-column label="到期时间" width="160" prop="expires_at" />
+        <el-table-column label="建议" min-width="150">
+          <template #default="{ row }">
+            <el-tag size="small" :type="row.expired ? 'danger' : 'warning'" effect="plain">{{ row.suggestion }}</el-tag>
+          </template>
+        </el-table-column>
+      </el-table>
+    </el-dialog>
+
+    <el-dialog v-model="arpBindDialog.visible" title="绑定动态 ARP 为静态绑定" width="680px">
+      <div class="muted" style="margin-bottom: 8px">
+        将在对应设备上执行以下配置命令（管理员操作，会写入设备配置；华为 CE 会自动 commit）。
+      </div>
+      <div v-for="g in arpBindGroups" :key="g.network_name + g.device_ip" class="arp-bind-group">
+        <div class="arp-bind-head">
+          <b>{{ g.device_name }}</b><span class="muted mono" style="margin-left: 6px">{{ g.device_ip }}</span>
+          <el-tag size="small" type="info" style="margin-left: 6px">{{ g.network_name }}</el-tag>
+        </div>
+        <pre class="arp-bind-cmd">{{ g.commands.join('\n') }}</pre>
+      </div>
+      <div v-if="arpBindDialog.result" class="arp-bind-result" :class="{ bad: !arpBindDialog.result.ok }">
+        <div>{{ arpBindDialog.result.message }}</div>
+        <div v-for="r in (arpBindDialog.result.results || [])" :key="r.network_name + r.device_ip" class="muted" style="margin-top: 4px">
+          {{ r.device_name }}（{{ r.device_ip }}）：{{ r.ok ? `已绑定 ${r.applied} 条` : r.error }}
+        </div>
+      </div>
       <template #footer>
-        <el-button @click="mappingBatchDialog.visible = false">取消</el-button>
-        <el-button type="primary" :loading="mappingBatchDialog.saving" @click="submitBatchMappingOrg">应用</el-button>
+        <el-button @click="arpBindDialog.visible = false">关闭</el-button>
+        <el-button type="primary" :loading="arpDyBinding" @click="doBindDynamic">确认绑定</el-button>
       </template>
     </el-dialog>
 
     <!-- 详情抽屉 -->
-    <el-drawer v-model="detail.visible" title="IP 详情" size="520px" destroy-on-close>
-      <div v-if="detail.data" class="detail-body">
-        <div class="detail-ip">
-          <span class="mono">{{ detail.data.ip.ip_address }}</span>
-          <el-tag size="small" :type="statusType(detail.data.ip.status)">{{ detail.data.ip.status_label }}</el-tag>
-          <el-tag v-for="c in detail.data.ip.conflict_messages" :key="c" size="small" type="danger" effect="plain">{{ c }}</el-tag>
-        </div>
-        <el-descriptions :column="1" border size="small">
-          <el-descriptions-item label="网络 / 网段">{{ detail.data.ip.network_name }} · {{ detail.data.ip.subnet_name || detail.data.ip.subnet_cidr || '未归属网段' }}</el-descriptions-item>
-          <el-descriptions-item label="登记 MAC">{{ detail.data.ip.mac_display || '-' }}</el-descriptions-item>
-          <el-descriptions-item label="主机名">{{ detail.data.ip.hostname || '-' }}</el-descriptions-item>
-          <el-descriptions-item label="使用人 / 单位">{{ [detail.data.ip.owner, detail.data.ip.org].filter(Boolean).join(' / ') || '-' }}</el-descriptions-item>
-          <el-descriptions-item label="联系电话">{{ detail.data.ip.phone || '-' }}</el-descriptions-item>
-          <el-descriptions-item label="用途 / 备注">{{ [detail.data.ip.purpose, detail.data.ip.note].filter(Boolean).join(' · ') || '-' }}</el-descriptions-item>
-          <el-descriptions-item label="来源 / 关联申请">{{ detail.data.ip.source_label || '-' }}<span v-if="detail.data.ip.request_id"> · 申请 #{{ detail.data.ip.request_id }}</span></el-descriptions-item>
-          <el-descriptions-item label="快照观测">
-            {{ detail.data.ip.observed_mac_display || '无观测 MAC' }}
-            <span v-if="detail.data.ip.observed_hostname"> / {{ detail.data.ip.observed_hostname }}</span>
-            <span v-if="detail.data.ip.observed_at" class="muted">（{{ detail.data.ip.observed_at }}）</span>
-          </el-descriptions-item>
-          <el-descriptions-item label="分配 / 更新时间">{{ detail.data.ip.assigned_at || '-' }} / {{ detail.data.ip.updated_at || '-' }}（{{ detail.data.ip.updated_by || '-' }}）</el-descriptions-item>
-        </el-descriptions>
-
-        <div class="detail-sub">接入定位与快捷操作</div>
-        <div v-if="detail.terminal" class="detail-terminal">
-          <div class="dt-line">
-            <el-tag size="small" :type="detail.terminal.edge_kind === 'access' ? 'success' : 'warning'">
-              {{ detail.terminal.edge_kind === 'unmanaged' ? '对端未纳管设备' : detail.terminal.is_edge ? '末端接入端口' : detail.terminal.type === 'L3_Gateway' ? '三层网关' : '上联/互联端口' }}
-            </el-tag>
-            <span><b>{{ detail.terminal.switch_name }}</b>（<span class="mono">{{ detail.terminal.switch_ip }}</span>）</span>
-            <span class="mono">{{ detail.terminal.interface || '-' }}</span>
-            <span class="muted">VLAN {{ detail.terminal.vlan || '-' }}</span>
-          </div>
-          <div v-if="detail.terminal.port_desc" class="muted">端口描述：{{ detail.terminal.port_desc }}</div>
-        </div>
-        <div v-else class="muted" style="margin-bottom: 8px">未从快照定位到接入端口（可能未对账或该 IP 未接入纳管设备）</div>
-        <div class="toolbar-row" style="margin-bottom: 6px">
-          <el-button size="small" plain type="primary" @click="goTerminalFromDetail">终端接入拓扑</el-button>
-          <el-button size="small" plain @click="goDiagnoseFromDetail">一键排障</el-button>
-          <el-button v-if="detail.terminal?.switch_ip" size="small" plain @click="goPortsFromDetail">设备端口面板</el-button>
-          <el-button size="small" plain @click="goTopologyFromDetail">打开网络拓扑</el-button>
-        </div>
-
-        <template v-if="detail.data.request">
-          <div class="detail-sub">关联网络申请</div>
-          <el-descriptions :column="1" border size="small">
-            <el-descriptions-item label="申请编号">#{{ detail.data.request.id }}（{{ detail.data.request.status }}）</el-descriptions-item>
-            <el-descriptions-item label="申请人">{{ detail.data.request.requester_name }}（{{ detail.data.request.requester_username }}）</el-descriptions-item>
-            <el-descriptions-item label="类型">{{ detail.data.request.request_type }} · {{ detail.data.request.network_name }}</el-descriptions-item>
-            <el-descriptions-item label="用途">{{ detail.data.request.purpose || '-' }}</el-descriptions-item>
-            <el-descriptions-item label="审批意见">{{ detail.data.request.review_note || '-' }}</el-descriptions-item>
-          </el-descriptions>
-        </template>
-
-        <div class="detail-sub">操作历史</div>
-        <div v-if="detail.data.history.length" class="history-list">
-          <div v-for="h in detail.data.history" :key="h.id" class="history-item">
-            <div class="history-head">
-              <el-tag size="small" effect="plain">{{ historyActionLabel(h.action) }}</el-tag>
-              <span class="muted">{{ h.created_at }} · {{ h.operator || 'system' }}</span>
-            </div>
-            <div class="history-detail">{{ h.detail }}</div>
-          </div>
-        </div>
-        <div v-else class="muted">暂无操作历史</div>
-      </div>
-      <el-empty v-else description="加载中..." />
-    </el-drawer>
+    <ip-detail-drawer ref="detailRef" v-model="detailDrawer.visible" :ip-id="detailDrawer.id" />
   </div>
 </template>
 
 <script setup>
-import { computed, nextTick, onMounted, reactive, ref, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { ElMessage, ElMessageBox } from 'element-plus'
-import { Refresh, Plus, Download, Upload, Search, Aim, CopyDocument, View, Edit, Delete } from '@element-plus/icons-vue'
-import { get, post, put, del, qs, readTextFileAuto } from '../api'
+import { Refresh, Plus, Download, Upload, Search, Aim, CopyDocument, View, Edit, Delete, Timer } from '@element-plus/icons-vue'
+import { get, post, del, qs } from '../api'
 import { appState, refreshOverview } from '../store'
+import SubnetDialog from '../components/ipam/SubnetDialog.vue'
+import AllocateDialog from '../components/ipam/AllocateDialog.vue'
+import ReserveDialog from '../components/ipam/ReserveDialog.vue'
+import EditIpDialog from '../components/ipam/EditIpDialog.vue'
+import ImportDialog from '../components/ipam/ImportDialog.vue'
+import MappingImportDialog from '../components/ipam/MappingImportDialog.vue'
+import MappingDialog from '../components/ipam/MappingDialog.vue'
+import MappingBatchDialog from '../components/ipam/MappingBatchDialog.vue'
+import IpDetailDrawer from '../components/ipam/IpDetailDrawer.vue'
 
 const route = useRoute()
 const router = useRouter()
@@ -668,26 +536,61 @@ const gridLoading = ref(false)
 const keyword = ref('')
 const selectedTile = ref(null)
 const filter = reactive({ network: '', subnetId: '' })
+const arpDynamic = ref({ items: [], total: 0, devices: [] })
+const arpDyLoading = ref(false)
+const arpDySelection = ref([])
+const arpDyBinding = ref(false)
+const expiringDialog = reactive({ visible: false, loading: false, days: 30, items: [], expired: 0, expiring: 0 })
+
+async function openExpiring() {
+  expiringDialog.visible = true
+  await loadExpiring()
+}
+async function loadExpiring() {
+  expiringDialog.loading = true
+  try {
+    const res = await get(`/api/ipam/ips/expiring${qs({ days: expiringDialog.days, network: filter.network || '' })}`)
+    expiringDialog.items = res.items || []
+    expiringDialog.expired = res.expired || 0
+    expiringDialog.expiring = res.expiring || 0
+  } catch (e) {
+    ElMessage.error(e.message)
+  } finally {
+    expiringDialog.loading = false
+  }
+}
+
+const arpBindDialog = reactive({ visible: false, rows: [], result: null })
+const arpBindGroups = computed(() => {
+  const map = new Map()
+  for (const r of arpBindDialog.rows) {
+    const key = `${r.network_name}|${r.device_ip}`
+    if (!map.has(key)) map.set(key, { network_name: r.network_name, device_ip: r.device_ip, device_name: r.device_name, commands: [] })
+    if (r.command) map.get(key).commands.push(r.command)
+  }
+  return [...map.values()]
+})
 const conflicts = ref([])
 const conflictFilter = ref('')
 const conflictLoading = ref(false)
 const conflictPage = ref(1)
 const conflictPageSize = 50
 
-const subnetDialog = reactive({ visible: false, saving: false, form: {} })
-const allocDialog = reactive({ visible: false, saving: false, locked: false, title: '分配 IP', form: {} })
-const reserveDialog = reactive({ visible: false, saving: false, form: {} })
-const editDialog = reactive({ visible: false, saving: false, original_mac: '', form: {} })
-const importDialog = reactive({ visible: false, saving: false, subnet_id: null, csv: '', result: null })
-const detail = reactive({ visible: false, data: null, terminal: null })
+const subnetDialog = reactive({ visible: false, row: null })
+const allocDialog = reactive({ visible: false, locked: false, title: '分配 IP', initial: {} })
+const reserveDialog = reactive({ visible: false, initial: {} })
+const editDialog = reactive({ visible: false, row: null })
+const importDialog = reactive({ visible: false, defaultSubnetId: null })
+const detailDrawer = reactive({ visible: false, id: null })
+const detailRef = ref(null)
 const mappings = ref([])
 const mappingLoading = ref(false)
 const mappingTotal = ref(0)
 const mappingPage = ref(1)
 const mappingPageSize = 20
 const mappingFilter = reactive({ network: '', q: '' })
-const mappingImportDialog = reactive({ visible: false, saving: false, network: '', csv: '', result: null })
-const mappingDialog = reactive({ visible: false, saving: false, form: {} })
+const mappingImportDialog = reactive({ visible: false, initialNetwork: '', initialCsv: '' })
+const mappingDialog = reactive({ visible: false, initial: {} })
 const mappingSelected = ref([])
 const allMatchingSelected = ref(false)
 const tileMenu = reactive({ visible: false, x: 0, y: 0, row: null })
@@ -700,17 +603,18 @@ const tileMenuItems = computed(() => {
   ]
   if (row.id) items.push({ key: 'detail', label: '详情', icon: View, run: () => openDetail(row.id) })
   if (isAdmin.value) {
-    if (row.status === 'free') {
+    const st = row.ledger_status || row.status
+    if (st === 'free') {
       items.push({ key: 'allocate', label: '分配', icon: Edit, run: () => openAllocate(row) })
-    } else if (row.status === 'observed') {
+    } else if (st === 'observed') {
       items.push({ key: 'register', label: '登记归属', icon: Edit, run: () => openAllocate(row) })
-    } else if (['allocated', 'registered'].includes(row.status)
-      || (row.status === 'reserved' && row.source !== 'auto')) {
+    } else if (['allocated', 'registered'].includes(st)
+      || (st === 'reserved' && row.source !== 'auto')) {
       items.push({ key: 'edit', label: '编辑', icon: Edit, run: () => openEdit(row) })
     }
-    if (row.id && row.status !== 'free' && row.status !== 'observed' && row.source !== 'auto') {
+    if (row.id && st !== 'free' && st !== 'observed' && row.source !== 'auto') {
       items.push({
-        key: 'release', label: row.status === 'registered' ? '删登记' : '释放', icon: Delete, danger: true,
+        key: 'release', label: st === 'registered' ? '删登记' : '释放', icon: Delete, danger: true,
         run: () => releaseIp(row),
       })
     }
@@ -720,16 +624,7 @@ const tileMenuItems = computed(() => {
 const mappingTableRef = ref(null)
 let syncingMappingSelection = false
 const mappingSelectedCount = computed(() => (allMatchingSelected.value ? mappingTotal.value : mappingSelected.value.length))
-const mappingBatchDialog = reactive({ visible: false, saving: false, org: '' })
-
-function importSummaryText(r) {
-  if (!r) return ''
-  const parts = [`新增 ${r.imported ?? 0} 条`, `更新 ${r.updated ?? 0} 条`]
-  if (r.skipped) parts.push(`跳过 ${r.skipped} 条`)
-  parts.push(`失败 ${r.failed ?? 0} 条`)
-  if (r.warning_count) parts.push(`提醒 ${r.warning_count} 条`)
-  return `导入完成：${parts.join('，')}`
-}
+const mappingBatchDialog = reactive({ visible: false, count: 0, payload: {} })
 
 const filteredSubnetOptions = computed(() => subnets.value.filter((s) => !filter.network || s.network_name === filter.network))
 const filteredConflicts = computed(() => {
@@ -745,10 +640,11 @@ const pagedConflicts = computed(() => {
 
 const TILE_STATE_LABELS = {
   free: '空闲', allocated: '已分配 / 快照观测在用', observed: '已观测未登记（占用）',
-  registered: '仅登记（参考，未观测）', reserved: '保留地址', gateway: '网关（自动保留）', conflict: '冲突 / 异常',
+  disabled: '已禁用（绑定占位 MAC）', registered: '仅登记（参考，未观测）', reserved: '保留地址',
+  gateway: '网关（自动保留）', conflict: '冲突 / 异常',
 }
 const TILE_STATE_TYPES = {
-  free: 'info', allocated: 'success', observed: 'warning', registered: 'info',
+  free: 'info', allocated: 'success', observed: 'warning', disabled: 'info', registered: 'info',
   reserved: 'warning', gateway: 'primary', conflict: 'danger',
 }
 
@@ -757,9 +653,6 @@ function tileStateLabel(s) {
 }
 function tileTagType(s) {
   return TILE_STATE_TYPES[s] || 'info'
-}
-function statusType(s) {
-  return { free: 'info', allocated: 'primary', reserved: 'warning', observed: 'warning', registered: 'info' }[s] || 'info'
 }
 const IPV4_EXACT_RE = /^\d{1,3}(?:\.\d{1,3}){3}$/
 function isMatch(ip) {
@@ -817,14 +710,23 @@ function tileTooltip(ip) {
     `${ip.ip_address}（${tileStateLabel(ip.tile_state)}）`,
     `${ip.network_name} · ${ip.subnet_name || ip.subnet_cidr || '未归属网段'}`,
   ]
+  if (ip.vlan_cidr) {
+    lines.push(`所属子网：${ip.vlan_cidr}（${ip.vlan_interface || '-'}${ip.vlan_id ? ' / VLAN ' + ip.vlan_id : ''} · VRF ${ip.vlan_vrf || '默认'}）`)
+    lines.push(`子网网关：${ip.vlan_gateway || '-'}`)
+  } else if (ip.subnet_cidr) {
+    lines.push(`所属网段：${ip.subnet_cidr}${ip.subnet_gateway ? '（网关 ' + ip.subnet_gateway + '）' : ''}`)
+  }
   if (ip.is_gateway) lines.push('网关地址（自动保留）')
   if (ip.owner || ip.org) lines.push(`使用人：${[ip.owner, ip.org].filter(Boolean).join(' / ')}`)
   if (ip.mac_display) lines.push(`登记 MAC：${ip.mac_display}`)
   if (ip.hostname) lines.push(`主机名：${ip.hostname}`)
   if (ip.purpose) lines.push(`用途：${ip.purpose}`)
-  if (ip.observed_mac_display || ip.observed_hostname) {
+  if (ip.observed_macs?.length > 1) {
+    lines.push(`快照观测 MAC：${ip.observed_macs.join(' / ')}`)
+  } else if (ip.observed_mac_display || ip.observed_hostname) {
     lines.push(`快照观测：${[ip.observed_mac_display, ip.observed_hostname].filter(Boolean).join(' / ')}`)
   }
+  if (ip.status === 'disabled') lines.push(`已禁用：绑定到占位 MAC ${ip.observed_macs?.[0] || ip.mac_display || '1111-1111-1111'}`)
   if (ip.conflict_messages?.length) lines.push(`异常：${ip.conflict_messages.join('；')}`)
   lines.push('点击查看详情或执行操作')
   return lines.join('\n')
@@ -841,11 +743,96 @@ const matchedTileCount = computed(() => {
   for (const g of groups.value) for (const ip of g.ips) if (isMatch(ip)) n += 1
   return n
 })
-function historyActionLabel(a) {
-  return {
-    allocate: '分配', reserve: '保留', release: '释放', bind: '绑定 MAC', unbind: '解绑 MAC', update: '修改台账',
-    register: '登记参考',
-  }[a] || a
+// ---- 选中 IP 时用虚线框标出其所属子网范围 ----
+const tileGridEls = new Map()
+const subnetBoxes = ref({})
+function registerTileGrid(g, el) {
+  const key = `${g.network_name}|${g.c_segment}`
+  if (el) tileGridEls.set(key, el)
+  else tileGridEls.delete(key)
+}
+function ipToInt(ip) {
+  const parts = String(ip || '').split('.')
+  if (parts.length !== 4) return null
+  const nums = parts.map((p) => Number(p))
+  if (nums.some((n) => !Number.isInteger(n) || n < 0 || n > 255)) return null
+  return ((nums[0] << 24) | (nums[1] << 16) | (nums[2] << 8) | nums[3]) >>> 0
+}
+function cidrRange(cidr) {
+  const m = /^(\d{1,3}(?:\.\d{1,3}){3})\/(\d{1,2})$/.exec(String(cidr || '').trim())
+  if (!m) return null
+  const ipInt = ipToInt(m[1])
+  const prefix = Number(m[2])
+  if (ipInt === null || !Number.isInteger(prefix) || prefix < 0 || prefix > 32) return null
+  const mask = prefix === 0 ? 0 : (0xFFFFFFFF << (32 - prefix)) >>> 0
+  const start = (ipInt & mask) >>> 0
+  const end = (start | (~mask >>> 0)) >>> 0
+  return { start, end }
+}
+const selectedSubnet = computed(() => {
+  const t = selectedTile.value
+  if (!t) return null
+  const cidr = t.vlan_cidr || t.subnet_cidr || ''
+  const range = cidrRange(cidr)
+  if (!range) return null
+  const iface = t.vlan_interface || ''
+  const vrf = t.vlan_vrf || ''
+  const label = `${iface ? iface + ' ' : ''}${cidr}${vrf ? ' · ' + vrf : ''}`
+  return { network: t.network_name, cidr, ...range, label }
+})
+async function updateSubnetBoxes() {
+  await nextTick()
+  const boxes = {}
+  const sel = selectedSubnet.value
+  if (!sel) {
+    subnetBoxes.value = boxes
+    return
+  }
+  for (const g of displayGroups.value) {
+    if (g.network_name !== sel.network) continue
+    const key = `${g.network_name}|${g.c_segment}`
+    const gridEl = tileGridEls.get(key)
+    if (!gridEl) continue
+    const gridRect = gridEl.getBoundingClientRect()
+    let minL = Infinity
+    let minT = Infinity
+    let maxR = -Infinity
+    let maxB = -Infinity
+    let hits = 0
+    for (const ip of g.ips) {
+      const v = ipToInt(ip.ip_address)
+      if (v === null || v < sel.start || v > sel.end) continue
+      const tileEl = gridEl.querySelector(`[data-ip="${ip.ip_address}"]`)
+      if (!tileEl) continue
+      const r = tileEl.getBoundingClientRect()
+      minL = Math.min(minL, r.left)
+      minT = Math.min(minT, r.top)
+      maxR = Math.max(maxR, r.right)
+      maxB = Math.max(maxB, r.bottom)
+      hits += 1
+    }
+    if (!hits) continue
+    boxes[key] = {
+      label: sel.label,
+      style: {
+        left: `${minL - gridRect.left - 4}px`,
+        top: `${minT - gridRect.top - 4}px`,
+        width: `${maxR - minL + 8}px`,
+        height: `${maxB - minT + 8}px`,
+      },
+    }
+  }
+  subnetBoxes.value = boxes
+}
+watch(
+  () => (selectedTile.value
+    ? `${selectedTile.value.network_name}|${selectedTile.value.ip_address}|${selectedTile.value.vlan_cidr || selectedTile.value.subnet_cidr || ''}`
+    : ''),
+  () => { updateSubnetBoxes() },
+)
+watch(displayGroups, () => { updateSubnetBoxes() }, { flush: 'post' })
+function onWindowResize() {
+  updateSubnetBoxes()
 }
 function onNetworkFilter() {
   if (filter.subnetId) {
@@ -861,6 +848,45 @@ function onFilterChange() {
 function onTabChange(name) {
   if (name === 'conflicts') loadConflicts()
   if (name === 'users') loadMappings(1)
+  if (name === 'arp-dynamic') loadArpDynamic()
+}
+async function loadArpDynamic() {
+  arpDyLoading.value = true
+  try {
+    arpDynamic.value = await get(`/api/ipam/arp-dynamic${qs({ network: filter.network || undefined })}`)
+    arpDySelection.value = []
+  } catch (e) {
+    ElMessage.error(e.message)
+  } finally {
+    arpDyLoading.value = false
+  }
+}
+function openBindDialog(rows) {
+  arpBindDialog.rows = rows.filter((r) => r.command)
+  if (!arpBindDialog.rows.length) {
+    ElMessage.warning('所选动态 ARP 项暂不支持自动生成绑定命令')
+    return
+  }
+  arpBindDialog.result = null
+  arpBindDialog.visible = true
+}
+async function doBindDynamic() {
+  arpDyBinding.value = true
+  arpBindDialog.result = null
+  try {
+    const res = await post('/api/ipam/arp-dynamic/bind', { ids: arpBindDialog.rows.map((r) => r.id) })
+    arpBindDialog.result = res
+    if (res.ok) ElMessage.success(res.message || '绑定成功')
+    else ElMessage.warning(res.message || '绑定失败')
+    await loadArpDynamic()
+    loadSummary()
+    refreshOverview().catch(() => {})
+  } catch (e) {
+    arpBindDialog.result = { ok: false, message: e.message, results: [] }
+    ElMessage.error(e.message)
+  } finally {
+    arpDyBinding.value = false
+  }
 }
 function viewSubnet(s) {
   filter.network = s.network_name
@@ -952,22 +978,6 @@ function fmtMac(mac) {
   if (s.length !== 12) return mac || '-'
   return `${s.slice(0, 4)}-${s.slice(4, 8)}-${s.slice(8, 12)}`
 }
-async function resolveConflict(row, action, confirmText) {
-  if (confirmText) {
-    try {
-      await ElMessageBox.confirm(confirmText, '冲突处理', { type: 'warning' })
-    } catch {
-      return
-    }
-  }
-  try {
-    const res = await post('/api/ipam/conflicts/resolve', { ip_id: row.row_id, action })
-    ElMessage.success(res.message || '已处理')
-    await reloadAll()
-  } catch (e) {
-    ElMessage.error(e.message)
-  }
-}
 async function reloadAll() {
   loading.value = true
   try {
@@ -975,6 +985,7 @@ async function reloadAll() {
     await Promise.all([loadSummary(), loadSubnets(), loadGrid()])
     if (tab.value === 'conflicts') await loadConflicts()
     if (tab.value === 'users') await loadMappings()
+    if (tab.value === 'arp-dynamic') await loadArpDynamic()
     refreshOverview().catch(() => {})
   } finally {
     loading.value = false
@@ -996,34 +1007,8 @@ async function doReconcile() {
 }
 
 function openSubnetDialog(row) {
-  if (row) {
-    subnetDialog.form = { ...row }
-  } else {
-    subnetDialog.form = {
-      network_name: filter.network || networks.value[0] || '', name: '', cidr: '', vlan: '', gateway: '',
-      reserved_ranges: '', purpose: '', description: '', enabled: true,
-    }
-  }
+  subnetDialog.row = row || null
   subnetDialog.visible = true
-}
-async function saveSubnet() {
-  const f = subnetDialog.form
-  if (!f.network_name || !String(f.cidr || '').trim()) {
-    ElMessage.warning('请填写网络与 CIDR')
-    return
-  }
-  subnetDialog.saving = true
-  try {
-    if (f.id) await put(`/api/ipam/subnets/${f.id}`, f)
-    else await post('/api/ipam/subnets', f)
-    ElMessage.success('网段已保存')
-    subnetDialog.visible = false
-    await reloadAll()
-  } catch (e) {
-    ElMessage.error(e.message)
-  } finally {
-    subnetDialog.saving = false
-  }
 }
 async function removeSubnet(s) {
   try {
@@ -1037,14 +1022,15 @@ async function removeSubnet(s) {
   }
 }
 
-function openAllocate(row, preset) {
-  const base = preset || row || {}
-  const isEmpty = !row || row.status === 'free'
-  allocDialog.title = row && row.status === 'observed' ? `登记占用 ${row.ip_address}` : '分配 IP'
-  allocDialog.locked = !!(row && row.status === 'observed')
+function openAllocate(row) {
+  const base = row || {}
+  const st = row ? (row.ledger_status || row.status) : 'free'
+  const isEmpty = !row || st === 'free'
+  allocDialog.title = row && st === 'observed' ? `登记占用 ${row.ip_address}` : '分配 IP'
+  allocDialog.locked = !!(row && st === 'observed')
   const obsMac = row?.observed_mac || ''
   const obsHost = row?.observed_hostname || ''
-  allocDialog.form = {
+  allocDialog.initial = {
     network_name: base.network_name || filter.network || '',
     ip_address: base.ip_address || '',
     mac_address: isEmpty ? (base.mac_address || '') : (obsMac || base.mac_address || ''),
@@ -1056,91 +1042,30 @@ function openAllocate(row, preset) {
 function openAllocateByConflict(c) {
   allocDialog.title = `登记占用 ${c.ip_address}`
   allocDialog.locked = true
-  allocDialog.form = {
+  allocDialog.initial = {
     network_name: c.network_name, ip_address: c.ip_address,
     mac_address: c.observed_mac || '', hostname: c.observed_hostname || '',
     owner: '', org: '', phone: '', purpose: '', note: '',
   }
   allocDialog.visible = true
 }
-async function saveAllocate() {
-  const f = allocDialog.form
-  if (!f.network_name || !f.ip_address) {
-    ElMessage.warning('请填写网络与 IP 地址')
-    return
-  }
-  allocDialog.saving = true
-  try {
-    await post('/api/ipam/ips/allocate', f)
-    ElMessage.success('已写入 IP 台账')
-    allocDialog.visible = false
-    await reloadAll()
-  } catch (e) {
-    ElMessage.error(e.message)
-  } finally {
-    allocDialog.saving = false
-  }
-}
 
 function openReserve(row) {
-  reserveDialog.form = { network_name: row.network_name, ip_address: row.ip_address, owner: '', org: '', purpose: '', note: '' }
+  reserveDialog.initial = { network_name: row.network_name, ip_address: row.ip_address, owner: '', org: '', purpose: '', note: '' }
   reserveDialog.visible = true
-}
-async function saveReserve() {
-  reserveDialog.saving = true
-  try {
-    await post('/api/ipam/ips/reserve', reserveDialog.form)
-    ElMessage.success('已保留')
-    reserveDialog.visible = false
-    await reloadAll()
-  } catch (e) {
-    ElMessage.error(e.message)
-  } finally {
-    reserveDialog.saving = false
-  }
 }
 
 function openEdit(row) {
-  editDialog.form = {
-    id: row.id, ip_address: row.ip_address, mac_address: row.mac_display || '',
-    hostname: row.hostname, owner: row.owner, org: row.org, phone: row.phone, purpose: row.purpose, note: row.note,
-  }
-  editDialog.original_mac = row.mac_display || ''
+  editDialog.row = row
   editDialog.visible = true
 }
-async function saveEdit() {
-  if (!editDialog.form.id) return
-  editDialog.saving = true
-  try {
-    await put(`/api/ipam/ips/${editDialog.form.id}`, {
-      mac_address: editDialog.form.mac_address, hostname: editDialog.form.hostname, owner: editDialog.form.owner,
-      org: editDialog.form.org, phone: editDialog.form.phone, purpose: editDialog.form.purpose, note: editDialog.form.note,
-    })
-    ElMessage.success('已保存')
-    editDialog.visible = false
-    await reloadAll()
-    if (detail.visible && detail.data?.ip.id === editDialog.form.id) await loadDetail(editDialog.form.id)
-  } catch (e) {
-    ElMessage.error(e.message)
-  } finally {
-    editDialog.saving = false
-  }
-}
-async function unbindInEdit() {
-  if (!editDialog.form.id) return
-  try {
-    await post(`/api/ipam/ips/${editDialog.form.id}/unbind`, {})
-    ElMessage.success('已解绑 MAC')
-    editDialog.form.mac_address = ''
-    editDialog.original_mac = ''
-    await reloadAll()
-  } catch (e) {
-    ElMessage.error(e.message)
-  }
+async function onIpEdited(id) {
+  await reloadAll()
+  await detailRef.value?.reloadIfShowing(id)
 }
 async function releaseIp(row) {
   try {
-    const isRegistered = row.status === 'registered'
+    const isRegistered = (row.ledger_status || row.status) === 'registered'
     await ElMessageBox.confirm(
       isRegistered
         ? `确定删除 IP ${row.ip_address} 的参考登记信息吗？删除后该 IP 的占用状态将以设备快照观测为准（不修改快照数据）。`
@@ -1155,83 +1080,14 @@ async function releaseIp(row) {
   }
 }
 
-async function loadDetail(id) {
-  detail.visible = true
-  detail.data = null
-  detail.terminal = null
-  try {
-    detail.data = await get(`/api/ipam/ips/${id}`)
-    try {
-      const ip = detail.data.ip.ip_address
-      const net = detail.data.ip.network_name
-      const q = ip || detail.data.ip.observed_mac_display || ''
-      if (q) {
-        const res = await get(`/api/analysis/terminal${qs({ q, network: net })}`)
-        const rows = res.results || []
-        detail.terminal = rows.find((r) => r.is_edge) || rows[0] || null
-      }
-    } catch {
-      detail.terminal = null
-    }
-  } catch (e) {
-    ElMessage.error(e.message)
-  }
-}
-
-function goTerminalFromDetail() {
-  if (!detail.data?.ip) return
-  router.push({ path: '/terminal', query: { q: detail.data.ip.ip_address, network: detail.data.ip.network_name } })
-}
-function goDiagnoseFromDetail() {
-  if (!detail.data?.ip) return
-  router.push({ path: '/diagnose', query: { q: detail.data.ip.ip_address, network: detail.data.ip.network_name } })
-}
-function goPortsFromDetail() {
-  if (!detail.terminal?.switch_ip) return
-  router.push({ path: '/ports', query: { network: detail.data.ip.network_name, device: detail.terminal.switch_ip, ...(detail.terminal.interface ? { port: detail.terminal.interface } : {}) } })
-}
-function goTopologyFromDetail() {
-  if (!detail.data?.ip) return
-  router.push({ path: '/topology', query: { network: detail.data.ip.network_name, focus: detail.data.ip.ip_address } })
-}
-async function openDetail(id) {
-  await loadDetail(id)
+function openDetail(id) {
+  detailDrawer.id = id
+  detailDrawer.visible = true
 }
 
 function openImport() {
-  importDialog.subnet_id = filter.subnetId || subnets.value[0]?.id || null
-  importDialog.csv = ''
-  importDialog.result = null
+  importDialog.defaultSubnetId = filter.subnetId || subnets.value[0]?.id || null
   importDialog.visible = true
-}
-async function onImportFile(ev) {
-  const file = ev.target.files?.[0]
-  if (!file) return
-  try {
-    importDialog.csv = await readTextFileAuto(file)
-  } catch (e) {
-    ElMessage.error(`读取文件失败：${e.message || e}`)
-  }
-  ev.target.value = ''
-}
-async function doImport() {
-  if (!importDialog.subnet_id) {
-    ElMessage.warning('请选择目标网段')
-    return
-  }
-  if (!importDialog.csv.trim()) {
-    ElMessage.warning('请粘贴 CSV 内容或选择文件')
-    return
-  }
-  importDialog.saving = true
-  try {
-    importDialog.result = await post('/api/ipam/ips/import', { subnet_id: importDialog.subnet_id, csv: importDialog.csv })
-    await reloadAll()
-  } catch (e) {
-    ElMessage.error(e.message)
-  } finally {
-    importDialog.saving = false
-  }
 }
 
 async function exportCsv() {
@@ -1294,54 +1150,25 @@ function applyCurrentPageSelection(selected) {
   }
 }
 function openMappingImport() {
-  mappingImportDialog.network = mappingFilter.network || ''
-  mappingImportDialog.csv = ''
-  mappingImportDialog.result = null
+  mappingImportDialog.initialNetwork = mappingFilter.network || ''
+  mappingImportDialog.initialCsv = ''
   mappingImportDialog.visible = true
 }
-function switchToMappingImport() {
-  const csv = importDialog.csv
+function switchToMappingImport(csv) {
   importDialog.visible = false
   tab.value = 'users'
   mappingFilter.network = filter.network || ''
-  mappingImportDialog.network = filter.network || ''
-  mappingImportDialog.csv = csv || ''
-  mappingImportDialog.result = null
+  mappingImportDialog.initialNetwork = filter.network || ''
+  mappingImportDialog.initialCsv = csv || ''
   mappingImportDialog.visible = true
   loadMappings(1)
 }
-async function onMappingImportFile(ev) {
-  const file = ev.target.files?.[0]
-  if (!file) return
-  try {
-    mappingImportDialog.csv = await readTextFileAuto(file)
-  } catch (e) {
-    ElMessage.error(`读取文件失败：${e.message || e}`)
-  }
-  ev.target.value = ''
-}
-async function doMappingImport() {
-  if (!mappingImportDialog.csv.trim()) {
-    ElMessage.warning('请粘贴 CSV 内容或选择文件')
-    return
-  }
-  mappingImportDialog.saving = true
-  try {
-    mappingImportDialog.result = await post('/api/ipam/user-mappings/import', {
-      csv: mappingImportDialog.csv, network: mappingImportDialog.network || undefined,
-    })
-    const r = mappingImportDialog.result
-    ElMessage.success(`导入完成：新增 ${r.created}，更新 ${r.updated}，失败 ${r.failed}`)
-    mappingPage.value = 1
-    await reloadAll()
-  } catch (e) {
-    ElMessage.error(e.message)
-  } finally {
-    mappingImportDialog.saving = false
-  }
+async function onMappingImported() {
+  mappingPage.value = 1
+  await reloadAll()
 }
 function openMappingDialog(row) {
-  mappingDialog.form = row
+  mappingDialog.initial = row
     ? {
       id: row.id, network_name: row.network_name || '', ip_address: row.ip_address,
       mac_address: row.mac_display || '', owner: row.owner || '', org: row.org || '',
@@ -1349,25 +1176,6 @@ function openMappingDialog(row) {
     }
     : { network_name: mappingFilter.network || '', ip_address: '', mac_address: '', owner: '', org: '', phone: '', note: '' }
   mappingDialog.visible = true
-}
-async function saveMapping() {
-  const f = mappingDialog.form
-  if (!String(f.ip_address || '').trim()) {
-    ElMessage.warning('请填写 IP 地址')
-    return
-  }
-  mappingDialog.saving = true
-  try {
-    if (f.id) await put(`/api/ipam/user-mappings/${f.id}`, f)
-    else await post('/api/ipam/user-mappings', f)
-    ElMessage.success('已保存')
-    mappingDialog.visible = false
-    await reloadAll()
-  } catch (e) {
-    ElMessage.error(e.message)
-  } finally {
-    mappingDialog.saving = false
-  }
 }
 async function removeMapping(row) {
   try {
@@ -1430,29 +1238,9 @@ function openBatchMappingOrg() {
     ElMessage.warning('请先勾选需要修改的对应关系，或点击「全选全部匹配」')
     return
   }
-  mappingBatchDialog.org = ''
+  mappingBatchDialog.count = mappingSelectedCount.value
+  mappingBatchDialog.payload = batchSelectionPayload()
   mappingBatchDialog.visible = true
-}
-async function submitBatchMappingOrg() {
-  if (!mappingBatchDialog.org.trim()) {
-    ElMessage.warning('请输入所属单位 / 部门名称')
-    return
-  }
-  mappingBatchDialog.saving = true
-  try {
-    const res = await post('/api/ipam/user-mappings/batch', {
-      action: 'update',
-      ...batchSelectionPayload(),
-      fields: { org: mappingBatchDialog.org.trim() },
-    })
-    ElMessage.success(`已修改 ${res.affected ?? 0} 条对应关系的所属单位`)
-    mappingBatchDialog.visible = false
-    await reloadAll()
-  } catch (e) {
-    ElMessage.error(e.message)
-  } finally {
-    mappingBatchDialog.saving = false
-  }
 }
 async function batchRemoveMappings() {
   if (!mappingSelectedCount.value) {
@@ -1506,7 +1294,15 @@ function applyRouteQuery() {
   const net = typeof route.query.network === 'string' ? route.query.network.trim() : ''
   if (net) filter.network = net
   if (q) keyword.value = q
+  if (route.query.tab === 'arp-dynamic') tab.value = 'arp-dynamic'
 }
+watch(() => route.query.tab, (v) => {
+  if (v === 'arp-dynamic') {
+    applyRouteQuery()
+    tab.value = 'arp-dynamic'
+    loadArpDynamic()
+  }
+})
 
 watch(() => filter.network, () => {
   if (!filter.subnetId) {
@@ -1525,7 +1321,13 @@ watch(() => appState.currentNetwork, (val) => {
 
 onMounted(async () => {
   applyRouteQuery()
+  window.addEventListener('resize', onWindowResize)
   await reloadAll()
+  updateSubnetBoxes()
+})
+onBeforeUnmount(() => {
+  window.removeEventListener('resize', onWindowResize)
+  tileGridEls.clear()
 })
 </script>
 
@@ -1632,65 +1434,6 @@ onMounted(async () => {
 .empty-guide {
   padding: 10px 0 4px;
 }
-.detail-terminal {
-  border: 1px solid #e5e7eb;
-  border-radius: 8px;
-  background: #fbfcfe;
-  padding: 8px 10px;
-  margin-bottom: 8px;
-  font-size: 12px;
-}
-.dt-line {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  flex-wrap: wrap;
-  margin-bottom: 3px;
-}
-.detail-body {
-  display: flex;
-  flex-direction: column;
-  gap: 12px;
-}
-.detail-ip {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  flex-wrap: wrap;
-  font-size: 17px;
-  font-weight: 600;
-  color: #111827;
-}
-.detail-sub {
-  font-size: 13px;
-  font-weight: 600;
-  color: #374151;
-  margin-top: 4px;
-}
-.history-list {
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-}
-.history-item {
-  border: 1px solid #eef1f5;
-  border-radius: 8px;
-  padding: 8px 10px;
-  background: #fbfcfe;
-}
-.history-head {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  margin-bottom: 4px;
-  flex-wrap: wrap;
-}
-.history-detail {
-  font-size: 12.5px;
-  color: #374151;
-  line-height: 1.6;
-  word-break: break-all;
-}
 .legend-row {
   display: flex;
   align-items: center;
@@ -1727,6 +1470,10 @@ onMounted(async () => {
 .sq.state-observed {
   background: #f59e0b;
   border-color: #d97706;
+}
+.sq.state-disabled {
+  background: #334155;
+  border-color: #1e293b;
 }
 .sq.state-registered {
   background: #94a3b8;
@@ -1841,9 +1588,34 @@ onMounted(async () => {
   border-radius: 8px;
 }
 .tile-grid {
+  position: relative;
   display: grid;
   grid-template-columns: repeat(16, minmax(0, 1fr));
   gap: 4px;
+}
+.subnet-box {
+  position: absolute;
+  z-index: 3;
+  border: 2px dashed #2563eb;
+  border-radius: 6px;
+  background: rgba(37, 99, 235, 0.05);
+  box-sizing: border-box;
+  pointer-events: none;
+  transition: all 0.15s ease;
+}
+.subnet-box-label {
+  position: absolute;
+  left: 2px;
+  top: -16px;
+  height: 15px;
+  line-height: 15px;
+  padding: 0 5px;
+  border-radius: 3px;
+  background: #2563eb;
+  color: #fff;
+  font-size: 10px;
+  font-family: Consolas, monospace;
+  white-space: nowrap;
 }
 .ip-tile {
   position: relative;
@@ -1864,6 +1636,17 @@ onMounted(async () => {
   z-index: 2;
   box-shadow: 0 2px 8px rgba(15, 23, 42, 0.25);
 }
+/* 临期/过期地址：黄色内描边提醒回收 */
+.ip-tile.is-expiring {
+  box-shadow: inset 0 0 0 2px #f59e0b;
+}
+.expiry-soon {
+  color: #b45309;
+}
+.expiry-expired {
+  color: #b91c1c;
+  font-weight: 600;
+}
 .ip-tile.state-free {
   background: #f1f5f9;
   border-color: #e2e8f0;
@@ -1877,6 +1660,11 @@ onMounted(async () => {
 .ip-tile.state-observed {
   background: #f59e0b;
   border-color: #d97706;
+  color: #ffffff;
+}
+.ip-tile.state-disabled {
+  background: #334155;
+  border-color: #1e293b;
   color: #ffffff;
 }
 .ip-tile.state-registered {
@@ -2006,5 +1794,45 @@ onMounted(async () => {
 }
 .ip-tile.dim {
   opacity: 0.16;
+}
+.arp-bind-group {
+  border: 1px solid #e5e7eb;
+  border-radius: 8px;
+  padding: 8px 10px;
+  margin-bottom: 8px;
+  background: #f8fafc;
+}
+.arp-bind-head {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  margin-bottom: 6px;
+  font-size: 13px;
+}
+.arp-bind-cmd {
+  margin: 0;
+  padding: 8px 10px;
+  border-radius: 6px;
+  background: #0f172a;
+  color: #e2e8f0;
+  font-family: Consolas, monospace;
+  font-size: 12px;
+  line-height: 1.6;
+  max-height: 220px;
+  overflow: auto;
+  white-space: pre-wrap;
+  word-break: break-all;
+}
+.arp-bind-result {
+  margin-top: 8px;
+  padding: 8px 10px;
+  border-radius: 6px;
+  background: #ecfdf5;
+  color: #166534;
+  font-size: 12.5px;
+}
+.arp-bind-result.bad {
+  background: #fef2f2;
+  color: #b91c1c;
 }
 </style>

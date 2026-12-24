@@ -46,7 +46,25 @@ def create_ticket(title: str, content: str = "", *, ticket_type: str = "manual",
         (title, (content or "")[:4000], (ticket_type or "manual")[:40], pr, network_name or "",
          source_type or "", str(source_id or ""), (assignee or "")[:64], created_by or ""),
     )
-    return get_ticket(tid)  # type: ignore[return-value]
+    row = get_ticket(tid)
+    _emit("created", row)
+    return row  # type: ignore[return-value]
+
+
+def _emit(action: str, row: dict[str, Any] | None) -> None:
+    if not row:
+        return
+    try:
+        from . import webhook
+
+        webhook.send_event("ticket", {
+            "action": action, "id": row.get("id"), "title": row.get("title"),
+            "status": row.get("status"), "priority": row.get("priority"),
+            "network": row.get("network_name"), "assignee": row.get("assignee"),
+            "created_by": row.get("created_by"),
+        })
+    except Exception:  # noqa: BLE001
+        pass
 
 
 def from_alert(alert_id: int, user: dict[str, Any]) -> dict[str, Any]:
@@ -145,4 +163,6 @@ def update_ticket(ticket_id: int, payload: dict[str, Any], user: dict[str, Any])
     fields["updated_at"] = _now()
     cols = ", ".join(f"{k} = ?" for k in fields)
     db.execute(f"UPDATE tickets SET {cols} WHERE id = ?", list(fields.values()) + [int(ticket_id)])
-    return get_ticket(ticket_id)  # type: ignore[return-value]
+    row = get_ticket(ticket_id)
+    _emit("updated", row)
+    return row  # type: ignore[return-value]

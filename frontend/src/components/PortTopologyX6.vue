@@ -63,12 +63,14 @@ import '@antv/x6-plugin-minimap/lib/index.css'
 import '@antv/x6-plugin-snapline/lib/index.css'
 import '../x6-topology.css'
 import { shortPort } from '../api'
+import { EDGE_STUB, planPortRoutes, type Pt } from '../x6/portRouting'
+import { buildDeviceDom, buildEdgeAttrs, buildPorts } from '../x6/portVisuals'
 import {
   DEV_HEADER_H,
   DEV_HEADER_Y,
   buildTopologyModel,
   dagreLayout,
-  layoutPositions,
+  layoutTopology,
   type DevicePortSpec,
   type DeviceSpec,
   type LinkSpec,
@@ -84,13 +86,32 @@ const props = withDefaults(
     wall?: WallData | null
     positions?: PositionMap | null
     direction?: 'TB' | 'LR'
+    edgeStyle?: 'orth' | 'curve'
     search?: string
     connectMode?: boolean
+    spacing?: number
     pathNodeIds?: string[]
     pathEdgeIds?: string[]
   }>(),
-  { wall: null, positions: null, direction: 'TB', search: '', connectMode: false, pathNodeIds: () => [], pathEdgeIds: () => [] },
+  { wall: null, positions: null, direction: 'TB', edgeStyle: 'curve', search: '', connectMode: false, spacing: 1, pathNodeIds: () => [], pathEdgeIds: () => [] },
 )
+
+// 视图密度预设：以布局中心为基准缩放节点坐标，快速切换紧凑/标准/舒展
+function scaledPositions(pos: PositionMap, factor: number): PositionMap {
+  const ratio = Number(factor) || 1
+  if (Math.abs(ratio - 1) < 0.01) return pos
+  const items = Object.values(pos).filter((p) => p && typeof p.x === 'number' && typeof p.y === 'number')
+  if (!items.length) return pos
+  const xs = items.map((p) => p.x)
+  const ys = items.map((p) => p.y)
+  const cx = (Math.min(...xs) + Math.max(...xs)) / 2
+  const cy = (Math.min(...ys) + Math.max(...ys)) / 2
+  const out: PositionMap = {}
+  for (const [id, p] of Object.entries(pos)) {
+    out[id] = { x: Math.round(cx + (p.x - cx) * ratio), y: Math.round(cy + (p.y - cy) * ratio) }
+  }
+  return out
+}
 
 const emit = defineEmits<{
   (e: 'select-node', device: DeviceSpec | null): void
@@ -215,46 +236,10 @@ function onDocumentPointerDown(ev: Event) {
   hideRadial()
 }
 
-const ROLE_TEXT: Record<string, string> = {
-  core: '核心',
-  router: '路由',
-  firewall: '防火墙',
-  aggregation: '汇聚',
-  server: '服务器',
-  access: '接入',
-  terminal: '终端',
-  unknown: '未知',
+function edgeAnchor(cellId: string, portId: string | null) {
+  return portId ? { cell: cellId, port: portId } : { cell: cellId }
 }
 
-const STATE_TEXT: Record<PortState, string> = {
-  up: 'UP',
-  down: 'DOWN',
-  unknown: '未知',
-  blocking: 'STP 阻塞',
-  warn: '高负载/错包',
-}
-
-const PORT_STATE_COLOR: Record<PortState, string> = {
-  up: '#22c55e',
-  down: '#94a3b8',
-  unknown: '#f59e0b',
-  blocking: '#f97316',
-  warn: '#ef4444',
-}
-
-const PORT_GROUP = {
-  position: { name: 'absolute', args: {} },
-  markup: [{ tagName: 'circle', selector: 'portBody' }],
-  attrs: {
-    portBody: {
-      r: 4.5,
-      magnet: false,
-      stroke: '#ffffff',
-      strokeWidth: 1.4,
-    },
-  },
-  zIndex: 30,
-}
 
 let shapeRegistered = false
 let graph: Graph | null = null
@@ -265,6 +250,13 @@ let links: LinkSpec[] = []
 let selectedNodeId = ''
 let selectedEdgeId = ''
 let hoveredEdgeId = ''
+let routerRegistered = false
+/** 全局走线规划：按已选链路逐条避让，避免不同端口的链路段重叠成一条线 */
+let routePlan: Record<string, Pt[]> = {}
+let routeRev = 0
+let initToken = 0
+let suppressReplan = false
+let replanScheduled = false
 
 function ensureDeviceShape() {
   if (shapeRegistered) return
@@ -275,171 +267,6 @@ function ensureDeviceShape() {
   })
   shapeRegistered = true
 }
-
-function portTooltip(spec: DeviceSpec, p: DevicePortSpec): string {
-  const parts: string[] = [`${spec.label} ${p.name} · ${STATE_TEXT[p.state]}`]
-  if (p.speed) parts.push(p.speed)
-  if (p.description) parts.push(p.description)
-  if (p.neighbor?.device) {
-    const remote = p.neighbor.interface ? ` ${shortPort(p.neighbor.interface)}` : ''
-    parts.push(`对端 ${p.neighbor.device}${remote}`)
-  } else if (p.synthetic) {
-    parts.push('端口快照未采集')
-  }
-  if (p.terminalCount > 0) parts.push(`终端 ${p.terminalCount}`)
-  if (p.inErrors || p.outErrors) parts.push(`错包 ${p.inErrors}/${p.outErrors}`)
-  if (Math.max(p.inUtil, p.outUtil) >= 80) parts.push(`利用率 ${Math.max(p.inUtil, p.outUtil).toFixed(0)}%`)
-  return parts.join(' · ')
-}
-
-function splitPortLabel(shortName: string): { prefix: string; num: string } {
-  const s = (shortName || '').trim()
-  const m = s.match(/^([A-Za-z][A-Za-z\-]*)\s*(.*)$/)
-  if (m && m[2]) return { prefix: m[1], num: m[2] }
-  return { prefix: '', num: s }
-}
-
-function buildDeviceDom(spec: DeviceSpec): HTMLElement {
-  const hasPorts = spec.ports.length > 0
-  const root = document.createElement('div')
-  root.className = [
-    'np-device',
-    `role-${spec.role || 'unknown'}`,
-    spec.managed ? 'is-managed' : 'is-unmanaged',
-    hasPorts ? '' : 'is-compact',
-  ].filter(Boolean).join(' ')
-  root.dataset.nodeId = spec.id
-
-  const head = document.createElement('div')
-  head.className = 'np-dev-head'
-  if (hasPorts) {
-    head.style.top = `${DEV_HEADER_Y}px`
-    head.style.height = `${DEV_HEADER_H}px`
-  }
-
-  const row1 = document.createElement('div')
-  row1.className = 'np-dev-title-row'
-  const dot = document.createElement('span')
-  dot.className = 'np-dev-dot'
-  const name = document.createElement('span')
-  name.className = 'np-dev-name'
-  name.textContent = spec.label
-  name.title = [spec.label, spec.ip].filter(Boolean).join(' · ')
-  row1.append(dot, name)
-
-  const row2 = document.createElement('div')
-  row2.className = 'np-dev-sub'
-  const ip = document.createElement('span')
-  ip.className = 'np-dev-ip'
-  ip.textContent = spec.ip || '-'
-  const role = document.createElement('span')
-  role.className = 'np-dev-role'
-  role.textContent = ROLE_TEXT[spec.role] || spec.role || '未知'
-  row2.append(ip, role)
-  if (!spec.managed) {
-    const tag = document.createElement('span')
-    tag.className = 'np-dev-tag'
-    tag.textContent = '未纳管'
-    row2.append(tag)
-  }
-  if (hasPorts && spec.counts.hidden > 0) {
-    const hidden = document.createElement('span')
-    hidden.className = 'np-dev-hidden'
-    hidden.textContent = `+${spec.counts.hidden}口`
-    hidden.title = `另有 ${spec.counts.hidden} 个端口未显示，可在右侧详情查看`
-    row2.append(hidden)
-  }
-  head.append(row1, row2)
-  root.append(head)
-
-  for (const p of spec.ports) {
-    const { prefix, num } = splitPortLabel(p.short)
-    const slot = document.createElement('div')
-    slot.className = [
-      'np-port-slot',
-      `state-${p.state}`,
-      p.linked ? 'is-linked' : '',
-      prefix ? '' : 'no-prefix',
-      `row-${p.row}`,
-    ].filter(Boolean).join(' ')
-    slot.style.left = `${p.cellX}px`
-    slot.style.top = `${p.cellY}px`
-    slot.dataset.key = p.key
-    slot.title = portTooltip(spec, p)
-    if (prefix) {
-      const pre = document.createElement('span')
-      pre.className = 'np-port-prefix'
-      pre.textContent = prefix
-      slot.append(pre)
-    }
-    const numEl = document.createElement('span')
-    numEl.className = 'np-port-num'
-    numEl.textContent = num
-    slot.append(numEl)
-    root.append(slot)
-  }
-  return root
-}
-
-function buildPorts(spec: DeviceSpec) {
-  return {
-    groups: { port: PORT_GROUP },
-    items: spec.ports.map((p) => ({
-      id: p.portId,
-      group: 'port',
-      args: { x: p.x, y: p.y },
-      attrs: {
-        portBody: {
-          fill: PORT_STATE_COLOR[p.state],
-          r: p.linked ? 5.2 : 4.2,
-          stroke: p.linked ? '#2563eb' : '#ffffff',
-          strokeWidth: p.linked ? 1.8 : 1.3,
-          magnet: false,
-        },
-      },
-    })),
-  }
-}
-
-function buildEdgeAttrs(link: LinkSpec) {
-  const stroke = link.manual
-    ? (link.linkType === 'manual' ? '#0ea5e9' : '#8b5cf6')
-    : (link.mutual ? '#64748b' : '#d97706')
-  const line: Record<string, unknown> = {
-    fill: 'none',
-    stroke,
-    strokeWidth: 1.4,
-    strokeLinejoin: 'round',
-    strokeLinecap: 'round',
-    targetMarker: null,
-    sourceMarker: null,
-  }
-  if (!link.mutual || link.manual) line.strokeDasharray = '5 4'
-  return {
-    // X6 默认边形状通过 groupSelector=lines 的 connection 属性计算 SVG path 的 d
-    lines: { connection: true, strokeLinejoin: 'round' },
-    wrap: { stroke: 'transparent', strokeWidth: 12, fill: 'none' },
-    line,
-  }
-}
-
-function edgeAnchor(cellId: string, portId: string | null) {
-  return portId ? { cell: cellId, port: portId } : { cell: cellId }
-}
-
-/** 端口引出短桩长度：连线先从端口垂直离开设备卡片，再走正交折线 */
-const EDGE_STUB = 10
-
-interface Pt {
-  x: number
-  y: number
-}
-
-let routerRegistered = false
-/** 全局走线规划：按已选链路逐条避让，避免不同端口的链路段重叠成一条线 */
-let routePlan: Record<string, Pt[]> = {}
-let routeRev = 0
-let replanScheduled = false
 
 function scheduleReplan() {
   if (replanScheduled) return
@@ -614,6 +441,7 @@ function ensureRouter() {
 
 function planRoutes(updateExisting: boolean) {
   if (!graph) return
+  if (props.edgeStyle === 'curve') return
   const nodes = graph.getNodes()
   if (!nodes.length) return
 
@@ -621,256 +449,25 @@ function planRoutes(updateExisting: boolean) {
     const b = n.getBBox()
     return { x: b.x - 5, y: b.y - 5, w: b.width + 10, h: b.height + 10 }
   })
+  const positions: Record<string, Pt> = {}
+  for (const n of nodes) positions[n.id] = n.position()
 
-  const simplify = (pts: Pt[]): Pt[] => {
-    const out: Pt[] = []
-    for (const p of pts) {
-      const last = out[out.length - 1]
-      if (!last || Math.abs(last.x - p.x) > 0.5 || Math.abs(last.y - p.y) > 0.5) {
-        out.push({ x: Math.round(p.x * 10) / 10, y: Math.round(p.y * 10) / 10 })
-      }
-    }
-    const res: Pt[] = []
-    for (const p of out) {
-      while (res.length >= 2) {
-        const a = res[res.length - 2]
-        const b = res[res.length - 1]
-        const colX = Math.abs(a.x - b.x) < 0.5 && Math.abs(b.x - p.x) < 0.5
-        const colY = Math.abs(a.y - b.y) < 0.5 && Math.abs(b.y - p.y) < 0.5
-        if (colX || colY) res.pop()
-        else break
-      }
-      res.push(p)
-    }
-    return res
-  }
-
-  const hitsBox = (a: Pt, b: Pt, box: { x: number; y: number; w: number; h: number }) => {
-    if (Math.abs(a.x - b.x) < 0.5) {
-      const lo = Math.min(a.y, b.y)
-      const hi = Math.max(a.y, b.y)
-      return a.x > box.x && a.x < box.x + box.w && hi > box.y && lo < box.y + box.h
-    }
-    if (Math.abs(a.y - b.y) < 0.5) {
-      const lo = Math.min(a.x, b.x)
-      const hi = Math.max(a.x, b.x)
-      return a.y > box.y && a.y < box.y + box.h && hi > box.x && lo < box.x + box.w
-    }
-    return false
-  }
-
-  // 所有卡片之间的空白通道，每个通道内给出 4 条候选子通道
-  const gapTracks = (axis: 'x' | 'y'): number[] => {
-    const items = boxes
-      .map((b) => (axis === 'x' ? [b.x, b.x + b.w] : [b.y, b.y + b.h]))
-      .sort((a, b) => a[0] - b[0])
-    const merged: number[][] = []
-    for (const iv of items) {
-      const last = merged[merged.length - 1]
-      if (last && iv[0] <= last[1]) last[1] = Math.max(last[1], iv[1])
-      else merged.push([iv[0], iv[1]])
-    }
-    const tracks: number[] = []
-    if (!merged.length) return tracks
-    // 通道内可用子通道数量与链路数相关：链路越多，可错开的平行走线越多，避免被迫共用轨道产生交叉
-    const gapTrackCount = Math.max(4, Math.min(14, links.length + 2))
-    const pushGap = (lo: number, hi: number) => {
-      // 通道上下留出比端口短桩更大的边距，保证走线始终落在两端短桩之间（单调向下，不出现回折）
-      const margin = Math.min(16, Math.max(11, (hi - lo) / 6))
-      const a = lo + margin
-      const b = hi - margin
-      if (b <= a) {
-        tracks.push((lo + hi) / 2)
-        return
-      }
-      for (let k = 0; k < gapTrackCount; k += 1) tracks.push(a + ((b - a) * k) / (gapTrackCount - 1))
-    }
-    for (let k = 0; k < 4; k += 1) tracks.push(merged[0][0] - EDGE_STUB - 10 - k * 12)
-    for (let i = 0; i < merged.length - 1; i += 1) pushGap(merged[i][1], merged[i + 1][0])
-    for (let k = 0; k < 4; k += 1) tracks.push(merged[merged.length - 1][1] + EDGE_STUB + 10 + k * 12)
-    return tracks
-  }
-
-  const xTracks = gapTracks('x')
-  const yTracks = gapTracks('y')
-  const used: Array<[number, number, number, number]> = []
-  const nextPlan: Record<string, Pt[]> = {}
-
-  const overlapPenalty = (pts: Pt[]): number => {
-    let pen = 0
-    for (let i = 0; i < pts.length - 1; i += 1) {
-      const a = pts[i]
-      const b = pts[i + 1]
-      const horiz = Math.abs(a.y - b.y) < 0.5
-      const vert = Math.abs(a.x - b.x) < 0.5
-      if (!horiz && !vert) continue
-      for (const u of used) {
-        const uh = Math.abs(u[1] - u[3]) < 0.5
-        const uv = Math.abs(u[0] - u[2]) < 0.5
-        if (horiz && uh) {
-          const d = Math.abs(a.y - u[1])
-          if (d < 12) {
-            const lo = Math.max(Math.min(a.x, b.x), Math.min(u[0], u[2]))
-            const hi = Math.min(Math.max(a.x, b.x), Math.max(u[0], u[2]))
-            if (hi > lo) pen += (hi - lo) * 80 + (12 - d) * 25
-          }
-        } else if (vert && uv) {
-          const d = Math.abs(a.x - u[0])
-          if (d < 12) {
-            const lo = Math.max(Math.min(a.y, b.y), Math.min(u[1], u[3]))
-            const hi = Math.min(Math.max(a.y, b.y), Math.max(u[1], u[3]))
-            if (hi > lo) pen += (hi - lo) * 80 + (12 - d) * 25
-          }
-        }
-      }
-    }
-    return pen
-  }
-
-  // 交叉惩罚：正交线段与已有走线相交（而非共线重叠）时扣分，引导走线绕行避免十字交叉
-  const crossingPenalty = (pts: Pt[]): number => {
-    let pen = 0
-    for (let i = 0; i < pts.length - 1; i += 1) {
-      const a = pts[i]
-      const b = pts[i + 1]
-      const horiz = Math.abs(a.y - b.y) < 0.5
-      const vert = Math.abs(a.x - b.x) < 0.5
-      if (!horiz && !vert) continue
-      for (const u of used) {
-        const uh = Math.abs(u[1] - u[3]) < 0.5
-        const uv = Math.abs(u[0] - u[2]) < 0.5
-        if (horiz && uv) {
-          const x = u[0]
-          const y = a.y
-          if (x > Math.min(a.x, b.x) + 1 && x < Math.max(a.x, b.x) - 1
-            && y > Math.min(u[1], u[3]) + 1 && y < Math.max(u[1], u[3]) - 1) {
-            pen += 5000
-          }
-        } else if (vert && uh) {
-          const x = a.x
-          const y = u[1]
-          if (x > Math.min(u[0], u[2]) + 1 && x < Math.max(u[0], u[2]) - 1
-            && y > Math.min(a.y, b.y) + 1 && y < Math.max(a.y, b.y) - 1) {
-            pen += 5000
-          }
-        }
-      }
-    }
-    return pen
-  }
-
-  interface RouteTask {
-    link: LinkSpec
-    start: Pt
-    end: Pt
-    S: Pt
-    T: Pt
-  }
-  const tasks: RouteTask[] = []
-  for (const l of links) {
-    const sSpec = deviceMap[l.source]
-    const tSpec = deviceMap[l.target]
-    const sCell = graph.getCellById(l.source) as Node | null
-    const tCell = graph.getCellById(l.target) as Node | null
-    if (!sSpec || !tSpec || !sCell || !tCell) continue
-    const sPos = sCell.position()
-    const tPos = tCell.position()
-    const sPort = l.sourcePortKey ? sSpec.portByKey[l.sourcePortKey] : null
-    const tPort = l.targetPortKey ? tSpec.portByKey[l.targetPortKey] : null
-    const start: Pt = sPort
-      ? { x: sPos.x + sPort.x, y: sPos.y + sPort.y }
-      : { x: sPos.x + sSpec.width / 2, y: sPos.y + sSpec.height / 2 }
-    const end: Pt = tPort
-      ? { x: tPos.x + tPort.x, y: tPos.y + tPort.y }
-      : { x: tPos.x + tSpec.width / 2, y: tPos.y + tSpec.height / 2 }
-    const sDir = l.sourceRow === 'top' ? -1 : l.sourceRow === 'bottom' ? 1 : 0
-    const tDir = l.targetRow === 'top' ? -1 : l.targetRow === 'bottom' ? 1 : 0
-    const sNum = parseInt(String(l.source).replace(/\D/g, ''), 10) || 0
-    const tNum = parseInt(String(l.target).replace(/\D/g, ''), 10) || 0
-    const oriented = sDir !== 0 && tDir !== 0 && sDir !== tDir
-    const sStub = oriented ? EDGE_STUB : EDGE_STUB + l.sourceCol * 6 + (sNum % 4) * 7
-    const tStub = oriented ? EDGE_STUB : EDGE_STUB + l.targetCol * 6 + (tNum % 4) * 7
-    tasks.push({
-      link: l,
-      start,
-      end,
-      S: sDir ? { x: start.x, y: start.y + sDir * sStub } : { ...start },
-      T: tDir ? { x: end.x, y: end.y + tDir * tStub } : { ...end },
-    })
-  }
-  // 先布设跨度最大（最外侧）的链路，再布设内侧链路：
-  // 外侧连线走靠近设备的浅通道，内侧连线走更深通道，形成嵌套而不交叉的扇出
-  tasks.sort((a, b) => {
-    const da = Math.abs(a.T.x - a.S.x)
-    const db = Math.abs(b.T.x - b.S.x)
-    if (Math.abs(da - db) > 1) return db - da
-    return Math.abs(b.T.y - b.S.y) - Math.abs(a.T.y - a.S.y)
-  })
-  for (const { link: l, start, end, S, T } of tasks) {
-    const cands: Pt[][] = []
-    const add = (pts: Pt[]) => {
-      const simp = simplify(pts)
-      if (simp.length < 2) return
-      for (let i = 0; i < simp.length - 1; i += 1) {
-        const a = simp[i]
-        const b = simp[i + 1]
-        if (Math.abs(a.x - b.x) > 0.5 && Math.abs(a.y - b.y) > 0.5) return
-      }
-      cands.push(simp)
-    }
-    const sDir2 = l.sourceRow === 'top' ? -1 : l.sourceRow === 'bottom' ? 1 : 0
-    const tDir2 = l.targetRow === 'top' ? -1 : l.targetRow === 'bottom' ? 1 : 0
-    const verticalFacing = sDir2 !== 0 && tDir2 !== 0 && sDir2 !== tDir2
-    add([S, T])
-    // 上下相对的树形链路不走单折 L 型（会导致扇出轨道深浅交错而交叉），统一走通道轨道形成嵌套扇出
-    if (!verticalFacing) {
-      add([S, { x: T.x, y: S.y }, T])
-      add([S, { x: S.x, y: T.y }, T])
-    }
-    // 两端点之间的局部折点候选：即使全局通道被其他行的设备占用，也可就近拐一个必要的弯
-    // （避免为找全局空轨道而绕出多余的“几”字/U 形弯）
-    for (let k = 1; k <= 5; k += 1) {
-      const yl = S.y + ((T.y - S.y) * k) / 6
-      add([S, { x: S.x, y: yl }, { x: T.x, y: yl }, T])
-      const xl = S.x + ((T.x - S.x) * k) / 6
-      add([S, { x: xl, y: S.y }, { x: xl, y: T.y }, T])
-    }
-    for (const xl of xTracks) add([S, { x: xl, y: S.y }, { x: xl, y: T.y }, T])
-    for (const yl of yTracks) add([S, { x: S.x, y: yl }, { x: T.x, y: yl }, T])
-
-    let best = cands[0] || [S, T]
-    let bestScore = Infinity
-    for (const c of cands) {
-      let hits = 0
-      let len = 0
-      for (let i = 0; i < c.length - 1; i += 1) {
-        const a = c[i]
-        const b = c[i + 1]
-        len += Math.abs(a.x - b.x) + Math.abs(a.y - b.y)
-        for (const box of boxes) {
-          if (hitsBox(a, b, box)) hits += 1
-        }
-      }
-      const bends = Math.max(0, c.length - 2)
-      const score = hits * 1_000_000 + overlapPenalty(c) + crossingPenalty(c) + bends * 20 + len * 0.02
-      if (score < bestScore - 0.001) {
-        bestScore = score
-        best = c
-      }
-    }
-    const route = simplify([start, ...best, end])
-    nextPlan[l.id] = route
-    for (let i = 0; i < route.length - 1; i += 1) {
-      used.push([route[i].x, route[i].y, route[i + 1].x, route[i + 1].y])
-    }
-  }
-
-  routePlan = nextPlan
+  routePlan = planPortRoutes({ boxes, links, deviceMap, positions })
   if (updateExisting) {
     routeRev += 1
     for (const edge of graph.getEdges()) {
       edge.setRouter({ name: 'np-orth', args: { rev: routeRev } })
     }
+  }
+}
+
+function applyEdgeStyles() {
+  if (!graph) return
+  const curve = props.edgeStyle === 'curve'
+  routeRev += 1
+  for (const edge of graph.getEdges()) {
+    edge.setRouter(curve ? { name: 'normal' } : { name: 'np-orth', args: { rev: routeRev } } as any)
+    edge.setConnector(curve ? { name: 'smooth', args: { direction: 'V' } } : { name: 'rounded', args: { radius: 6 } })
   }
 }
 
@@ -1117,7 +714,7 @@ function bindEvents() {
   graph.on('scale', () => hideRadial())
   graph.on('translate', () => hideRadial())
   graph.on('node:change:position', () => {
-    scheduleReplan()
+    if (!suppressReplan) scheduleReplan()
   })
   graph.on('edge:mouseenter', ({ edge, e }: { edge: Edge; e: MouseEvent }) => {
     if (!graph) return
@@ -1168,7 +765,31 @@ function onKeydown(e: KeyboardEvent) {
 
 function fit() {
   if (!graph) return
-  graph.zoomToFit({ padding: 8, maxScale: 1.15 })
+  const nodes = graph.getNodes()
+  if (!nodes.length) {
+    graph.zoomToFit({ padding: 8, maxScale: 1.15 })
+    return
+  }
+  // 只按设备节点范围居中，避免个别长走线把整图撑偏
+  let minX = Infinity
+  let minY = Infinity
+  let maxX = -Infinity
+  let maxY = -Infinity
+  for (const n of nodes) {
+    const b = n.getBBox()
+    minX = Math.min(minX, b.x)
+    minY = Math.min(minY, b.y)
+    maxX = Math.max(maxX, b.x + b.width)
+    maxY = Math.max(maxY, b.y + b.height)
+  }
+  if (!Number.isFinite(minX) || maxX <= minX || maxY <= minY) {
+    graph.zoomToFit({ padding: 8, maxScale: 1.15 })
+    return
+  }
+  graph.zoomToRect(
+    { x: minX, y: minY, width: maxX - minX, height: maxY - minY },
+    { padding: 24, maxScale: 1.1 },
+  )
 }
 
 function zoomIn() {
@@ -1203,13 +824,30 @@ function applyPositions(pos: PositionMap) {
   })
 }
 
-function autoLayout(direction: 'TB' | 'LR' = props.direction) {
+async function autoLayout(direction: 'TB' | 'LR' = props.direction) {
   if (!graph) return
-  const pos = layoutPositions(devices, links, direction)
-  applyPositions(pos)
-  scheduleReplan()
+  const token = initToken
+  const layout = await layoutTopology(devices, links, direction)
+  if (token !== initToken || !graph) return
+  routePlan = layout.routes || {}
+  suppressReplan = true
+  applyPositions(scaledPositions(layout.positions, props.spacing || 1))
+  if (props.edgeStyle === 'curve') {
+    applyEdgeStyles()
+  } else if (Object.keys(routePlan).length) {
+    routeRev += 1
+    for (const e of graph.getEdges()) {
+      e.setRouter({ name: 'np-orth', args: { rev: routeRev } } as any)
+    }
+  } else {
+    suppressReplan = false
+    scheduleReplan()
+  }
   history?.clean()
-  requestAnimationFrame(() => fit())
+  requestAnimationFrame(() => {
+    suppressReplan = false
+    fit()
+  })
 }
 
 function focusNode(id: string) {
@@ -1356,6 +994,7 @@ function onConnectDown(ev: Event) {
 }
 
 function disposeGraph() {
+  initToken += 1
   endConnectDrag()
   hideRadial()
   hideTip()
@@ -1369,18 +1008,22 @@ function disposeGraph() {
   history = null
 }
 
-function initGraph() {
+async function initGraph() {
   if (!containerRef.value) return
   ensureDeviceShape()
   ensureRouter()
   disposeGraph()
+  const token = initToken
 
   const model = buildTopologyModel(props.graph, props.wall)
   devices = model.devices
   deviceMap = model.deviceMap
   links = model.links
 
-  const positions = layoutPositions(devices, links, props.direction)
+  const layout = await layoutTopology(devices, links, props.direction)
+  if (token !== initToken || !containerRef.value) return
+  const positions = scaledPositions(layout.positions, props.spacing || 1)
+  routePlan = layout.routes || {}
   const saved = props.positions || {}
   for (const d of devices) {
     const p = saved[d.id]
@@ -1429,16 +1072,17 @@ function initGraph() {
       })
     }
   })
-  // 先对全部链路做一次全局走线规划，再创建边，保证不同链路的线段在通道内自动错开
-  planRoutes(false)
+  // 曲线模式直接连端口；折线模式按当前节点位置规划正交走线
+  const useCurve = props.edgeStyle === 'curve'
+  if (!useCurve && !Object.keys(routePlan).length) planRoutes(false)
   for (const l of links) {
     try {
       graph.addEdge({
         id: l.id,
         source: edgeAnchor(l.source, l.sourcePortId),
         target: edgeAnchor(l.target, l.targetPortId),
-        router: { name: 'np-orth' },
-        connector: { name: 'rounded', args: { radius: 6 } },
+        router: useCurve ? { name: 'normal' } : { name: 'np-orth' },
+        connector: useCurve ? { name: 'smooth', args: { direction: 'V' } } : { name: 'rounded', args: { radius: 6 } },
         zIndex: 1,
         attrs: buildEdgeAttrs(l),
         data: l,
@@ -1496,6 +1140,15 @@ watch(
   () => [props.pathNodeIds, props.pathEdgeIds],
   () => applyHighlights(),
   { deep: true },
+)
+
+watch(
+  () => props.edgeStyle,
+  () => {
+    if (!graph) return
+    if (props.edgeStyle === 'orth' && !Object.keys(routePlan).length) planRoutes(false)
+    applyEdgeStyles()
+  },
 )
 
 function onWrapContextMenu(e: Event) {

@@ -13,9 +13,9 @@
     <el-tabs v-model="tab" class="card card-pad">
       <!-- 主动探测 -->
       <el-tab-pane label="主动探测" name="probes">
-        <div class="toolbar-row" style="margin-bottom: 10px">
+        <div v-if="canManage" class="toolbar-row" style="margin-bottom: 10px">
           <el-input v-model="probeForm.name" placeholder="名称（可选）" style="width: 150px" />
-          <el-input v-model="probeForm.target" placeholder="目标 IP / 主机名" style="width: 200px" />
+          <recent-search-input v-model="probeForm.target" history-key="observability.probe.target" placeholder="目标 IP / 主机名" style="width: 200px" />
           <el-select v-model="probeForm.method" style="width: 100px">
             <el-option label="Ping" value="ping" /><el-option label="TCP" value="tcp" />
           </el-select>
@@ -23,9 +23,13 @@
           <el-button @click="addProbe">添加目标</el-button>
           <span class="muted">采集间隔(分钟)</span>
           <el-input-number v-model="probeInterval" :min="1" :max="1440" size="small" />
+          <el-button :type="probeEnabled ? 'warning' : 'success'" plain :loading="probeToggling" @click="toggleProbeSchedule">
+            {{ probeEnabled ? '暂停定时探测' : '恢复定时探测' }}
+          </el-button>
           <el-button type="primary" plain :loading="probeSaving" @click="saveProbes">保存配置</el-button>
           <el-button type="primary" :loading="probing" @click="runProbes">立即探测</el-button>
         </div>
+        <div v-else class="muted" style="margin-bottom: 10px">只读模式：仅管理员可修改探测目标、采集间隔与执行探测。</div>
         <el-table :data="probeData.targets || []" size="small" style="margin-bottom: 10px">
           <el-table-column label="名称" min-width="130"><template #default="{ row }">{{ row.name }}</template></el-table-column>
           <el-table-column label="目标" min-width="160"><template #default="{ row }"><span class="mono">{{ row.target }}</span></template></el-table-column>
@@ -43,7 +47,7 @@
             </template>
           </el-table-column>
           <el-table-column label="最近探测时间" width="160"><template #default="{ row }">{{ row.latest?.checked_at || '-' }}</template></el-table-column>
-          <el-table-column label="操作" width="70">
+          <el-table-column v-if="canManage" label="操作" width="70">
             <template #default="{ $index }"><el-button link type="danger" size="small" @click="removeProbe($index)">删除</el-button></template>
           </el-table-column>
         </el-table>
@@ -62,18 +66,21 @@
       <!-- Syslog -->
       <el-tab-pane label="Syslog" name="syslog">
         <div class="toolbar-row" style="margin-bottom: 10px">
-          <el-switch v-model="sysForm.enabled" active-text="启用 UDP 接收" />
-          <span class="muted">监听端口</span>
-          <el-input-number v-model="sysForm.port" :min="1" :max="65535" size="small" />
-          <span class="muted">告警关键字（逗号分隔）</span>
-          <el-input v-model="sysForm.keywordsText" style="width: 260px" />
-          <el-button type="primary" plain :loading="sysSaving" @click="saveSyslog">保存</el-button>
+          <template v-if="canManage">
+            <el-switch v-model="sysForm.enabled" active-text="启用 UDP 接收" />
+            <span class="muted">监听端口</span>
+            <el-input-number v-model="sysForm.port" :min="1" :max="65535" size="small" />
+            <span class="muted">告警关键字（逗号分隔）</span>
+            <el-input v-model="sysForm.keywordsText" style="width: 260px" />
+            <el-button type="primary" plain :loading="sysSaving" @click="saveSyslog">保存</el-button>
+          </template>
+          <span v-else class="muted">只读模式</span>
           <el-tag :type="sysStatus.running ? 'success' : 'info'" effect="plain">{{ sysStatus.running ? '监听中 :' + sysStatus.listen_port : '未监听' }}</el-tag>
           <span v-if="sysStatus.error" class="muted">（{{ sysStatus.error }}）</span>
         </div>
         <div class="toolbar-row" style="margin-bottom: 10px">
-          <el-input v-model="sysFilter.q" placeholder="搜索日志内容 / 应用" clearable style="width: 220px" @keyup.enter="loadSyslog" />
-          <el-input v-model="sysFilter.host" placeholder="主机名" clearable style="width: 160px" @keyup.enter="loadSyslog" />
+          <recent-search-input v-model="sysFilter.q" history-key="observability.syslog.q" placeholder="搜索日志内容 / 应用" clearable style="width: 220px" @keyup.enter="loadSyslog" @select="loadSyslog()" />
+          <recent-search-input v-model="sysFilter.host" history-key="observability.syslog.host" placeholder="主机名" clearable style="width: 160px" @keyup.enter="loadSyslog" @select="loadSyslog()" />
           <el-button @click="loadSyslog">查询</el-button>
           <el-button type="primary" plain @click="loadSyslog">刷新日志</el-button>
           <span class="muted">共 {{ sysTotal }} 条</span>
@@ -92,7 +99,7 @@
 
       <!-- SNMP -->
       <el-tab-pane label="SNMP" name="snmp">
-        <div class="toolbar-row" style="margin-bottom: 10px">
+        <div v-if="canManage" class="toolbar-row" style="margin-bottom: 10px">
           <el-input v-model="snmpForm.name" placeholder="名称（可选）" style="width: 140px" />
           <el-input v-model="snmpForm.host" placeholder="设备 IP" style="width: 150px" />
           <el-input v-model="snmpForm.community" placeholder="团体字" style="width: 130px" />
@@ -103,7 +110,8 @@
           <el-button type="primary" plain :loading="snmpSaving" @click="saveSnmp">保存配置</el-button>
           <el-button type="primary" :loading="snmpPolling" @click="pollSnmp">立即采集</el-button>
         </div>
-        <div class="muted" style="margin-bottom: 8px">默认采集 sysDescr / sysUpTime / sysName；自定义 OID 可通过 PUT /api/observability/snmp 配置。最近采集：{{ snmpData.last_run || '尚未执行' }}</div>
+        <div v-else class="muted" style="margin-bottom: 10px">只读模式：仅管理员可修改 SNMP 采集目标与执行采集。</div>
+        <div class="muted" style="margin-bottom: 8px">默认采集 sysDescr / sysUpTime / sysName。最近采集：{{ snmpData.last_run || '尚未执行' }}</div>
         <el-table :data="snmpData.targets || []" size="small">
           <el-table-column label="名称" width="140"><template #default="{ row }">{{ row.name }}</template></el-table-column>
           <el-table-column label="地址" width="180"><template #default="{ row }"><span class="mono">{{ row.host }}:{{ row.port }}</span></template></el-table-column>
@@ -116,7 +124,7 @@
               </div>
             </template>
           </el-table-column>
-          <el-table-column label="操作" width="70">
+          <el-table-column v-if="canManage" label="操作" width="70">
             <template #default="{ $index }"><el-button link type="danger" size="small" @click="removeSnmp($index)">删除</el-button></template>
           </el-table-column>
         </el-table>
@@ -169,28 +177,48 @@ import { get, post, put, qs } from '../api'
 import { appState } from '../store'
 
 const network = computed(() => appState.currentNetwork || '')
+const canManage = computed(() => appState.auth.user?.role === 'admin')
 const loading = ref(false)
 const tab = ref('probes')
 
 // ---------- 主动探测 ----------
-const probeData = ref({ targets: [], history: [] })
+const probeData = ref({ targets: [], history: [], enabled: true })
 const probeInterval = ref(5)
+const probeEnabled = ref(true)
 const probing = ref(false)
 const probeSaving = ref(false)
+const probeToggling = ref(false)
 const probeForm = reactive({ name: '', target: '', method: 'ping', port: 23 })
 async function loadProbes() {
   const res = await get('/api/observability/probes')
   probeData.value = res
   probeInterval.value = res.interval_minutes || 5
+  probeEnabled.value = res.enabled !== false
 }
 function addProbe() {
-  if (!probeForm.target.trim()) return ElMessage.warning('请填写探测目标')
-  const list = [...(probeData.value.targets || []).map((t) => ({ name: t.name, target: t.target, method: t.method, port: t.port }))]
-  list.push({ name: probeForm.name || probeForm.target, target: probeForm.target.trim(), method: probeForm.method, port: probeForm.method === 'tcp' ? probeForm.port : 0 })
-  probeData.value.targets = list.map((t) => ({ ...t, latest: null }))
+  const target = probeForm.target.trim()
+  if (!target) return ElMessage.warning('请填写探测目标')
+  if (probeForm.method === 'tcp' && (!probeForm.port || probeForm.port < 1 || probeForm.port > 65535)) {
+    return ElMessage.warning('请填写 1-65535 的 TCP 端口')
+  }
+  const duplicated = (probeData.value.targets || []).some((t) => (
+    t.target === target && t.method === probeForm.method &&
+    (probeForm.method !== 'tcp' || Number(t.port) === Number(probeForm.port))
+  ))
+  if (duplicated) return ElMessage.warning('该探测目标已存在')
+  probeData.value.targets = [
+    ...(probeData.value.targets || []),
+    {
+      name: probeForm.name.trim() || target,
+      target,
+      method: probeForm.method,
+      port: probeForm.method === 'tcp' ? probeForm.port : 0,
+      latest: null,
+    },
+  ]
   probeForm.name = ''
   probeForm.target = ''
-  ElMessage.info('已添加到列表，点击「保存配置」生效')
+  ElMessage.info('已添加到列表，点击「保存配置」或「立即探测」生效')
 }
 function removeProbe(idx) {
   probeData.value.targets.splice(idx, 1)
@@ -199,7 +227,7 @@ async function saveProbes() {
   probeSaving.value = true
   try {
     const targets = (probeData.value.targets || []).map((t) => ({ name: t.name, target: t.target, method: t.method, port: t.port }))
-    await put('/api/observability/probes', { targets, interval_minutes: probeInterval.value })
+    await put('/api/observability/probes', { targets, interval_minutes: probeInterval.value, enabled: probeEnabled.value })
     ElMessage.success('探测配置已保存')
     await loadProbes()
   } catch (e) {
@@ -208,9 +236,30 @@ async function saveProbes() {
     probeSaving.value = false
   }
 }
+async function toggleProbeSchedule() {
+  const next = !probeEnabled.value
+  probeToggling.value = true
+  try {
+    const targets = (probeData.value.targets || []).map((t) => ({ name: t.name, target: t.target, method: t.method, port: t.port }))
+    const res = await put('/api/observability/probes', { targets, interval_minutes: probeInterval.value, enabled: next })
+    probeEnabled.value = res.enabled !== false
+    ElMessage.success(next ? '已恢复定时探测' : '已暂停定时探测，仍可手动立即探测')
+    await loadProbes()
+  } catch (e) {
+    ElMessage.error(e.message)
+  } finally {
+    probeToggling.value = false
+  }
+}
 async function runProbes() {
+  const targets = (probeData.value.targets || []).map((t) => ({
+    name: t.name, target: t.target, method: t.method, port: t.port,
+  }))
+  if (!targets.length) return ElMessage.warning('请先添加探测目标')
   probing.value = true
   try {
+    // 先保存当前列表，确保刚添加但未单独保存的目标也能立即探测并参与定时探测
+    await put('/api/observability/probes', { targets, interval_minutes: probeInterval.value, enabled: probeEnabled.value })
     const res = await post('/api/observability/probes/run', {})
     ElMessage.success(`探测完成：可达 ${res.ok}，不可达 ${res.failed}`)
     await loadProbes()

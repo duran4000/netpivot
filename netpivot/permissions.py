@@ -128,4 +128,5 @@ def required_permission(method: str, path: str) -> str | None:
         return "data.view"
     if path == "/api/health":
         return None
-    return None
+    # 未显式匹配的新接口默认仅管理员可用，避免新增路由意外对低权限角色放行
+    return "data.manage"

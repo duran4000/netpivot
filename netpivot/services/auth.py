@@ -10,6 +10,7 @@ import time
 from typing import Any
 
 from .. import db
+from . import crypto
 from ..permissions import (
     BUILTIN_ADMIN, ROLE_ADMIN, ROLE_MAINTAINER, ROLE_REQUESTER, normalize_role,
 )
@@ -25,6 +26,14 @@ LOGIN_FAIL_WINDOW = 600
 LOGIN_FAIL_LIMIT = 5
 _login_failures: dict[str, list[float]] = {}
 _login_lock = threading.Lock()
+# TOTP 防重放：记录每个用户最近一次成功登录使用的时间步
+_totp_last_counter: dict[int, int] = {}
+_totp_counter_lock = threading.Lock()
+
+
+def _reset_totp_replay(user_id: int) -> None:
+    with _totp_counter_lock:
+        _totp_last_counter.pop(int(user_id), None)
 
 
 def public_user(row: dict[str, Any] | None) -> dict[str, Any] | None:
@@ -202,6 +211,7 @@ def delete_user(user_id: int, operator_id: int | None = None) -> None:
     with db.session() as conn:
         conn.execute("DELETE FROM user_sessions WHERE user_id = ?", (user_id,))
         conn.execute("DELETE FROM users WHERE id = ?", (user_id,))
+    _reset_totp_replay(int(user_id))
 
 
 # ================= 登录与防暴力破解 =================
@@ -242,11 +252,19 @@ def authenticate(username: str, password: str, client_key: str = "", otp_code: s
     if row.get("totp_enabled"):
         from . import totp
 
-        if not totp.verify(row.get("totp_secret") or "", otp_code):
+        counter = totp.verify_counter(crypto.decrypt(row.get("totp_secret") or ""), otp_code)
+        if counter is None:
             _record_fail(key)
             if not str(otp_code or "").strip():
                 raise ValueError("该账号已开启双因子认证，请输入 6 位动态验证码")
             raise ValueError("动态验证码不正确或已过期")
+        uid = int(row["id"])
+        with _totp_counter_lock:
+            last = _totp_last_counter.get(uid)
+            if last is not None and counter <= last:
+                _record_fail(key)
+                raise ValueError("动态验证码已被使用，请等待下一个验证码")
+            _totp_last_counter[uid] = counter
     _clear_fail(key)
     return public_user(row)  # type: ignore[return-value]
 
@@ -260,7 +278,9 @@ def totp_setup(user_id: int, username: str = "") -> dict[str, Any]:
         raise ValueError("用户不存在")
     secret = totp.generate_secret()
     with db.session() as conn:
-        conn.execute("UPDATE users SET totp_secret = ?, totp_enabled = 0 WHERE id = ?", (secret, int(user_id)))
+        conn.execute("UPDATE users SET totp_secret = ?, totp_enabled = 0 WHERE id = ?",
+                     (crypto.encrypt(secret), int(user_id)))
+    _reset_totp_replay(int(user_id))
     return {"secret": secret, "enabled": False,
             "uri": totp.otpauth_uri(secret, row["username"], "NetPivot")}
 
@@ -271,7 +291,7 @@ def totp_enable(user_id: int, code: str) -> dict[str, Any]:
     row = get_user_row(int(user_id))
     if not row:
         raise ValueError("用户不存在")
-    secret = row.get("totp_secret") or ""
+    secret = crypto.decrypt(row.get("totp_secret") or "")
     if not secret:
         raise ValueError("请先获取绑定密钥")
     if not totp.verify(secret, code):
@@ -287,6 +307,7 @@ def totp_disable(user_id: int, password: str) -> dict[str, Any]:
     if not verify_password(password or "", row["password_hash"]):
         raise ValueError("密码不正确，无法关闭双因子认证")
     db.execute("UPDATE users SET totp_secret = '', totp_enabled = 0 WHERE id = ?", (int(user_id),))
+    _reset_totp_replay(int(user_id))
     return {"enabled": False}
 
 
@@ -312,18 +333,48 @@ def token_digest(token: str) -> str:
     return hashlib.sha256((token or "").encode("utf-8")).hexdigest()
 
 
-def issue_token(user_id: int, days: int = SESSION_DAYS) -> str:
+def issue_token(user_id: int, days: int = SESSION_DAYS, ip: str = "", user_agent: str = "") -> str:
     token = secrets.token_urlsafe(32)
     expires = (datetime.datetime.now() + datetime.timedelta(days=days)).strftime("%Y-%m-%d %H:%M:%S")
     now = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     with db.session() as conn:
         conn.execute(
-            "INSERT INTO user_sessions(token, user_id, created_at, expires_at) VALUES (?, ?, ?, ?)",
-            (token_digest(token), user_id, now, expires),
+            "INSERT INTO user_sessions(token, user_id, created_at, expires_at, ip, user_agent) "
+            "VALUES (?, ?, ?, ?, ?, ?)",
+            (token_digest(token), user_id, now, expires, (ip or "")[:64], (user_agent or "")[:240]),
         )
         conn.execute("UPDATE users SET last_login = ? WHERE id = ?", (now, user_id))
         conn.execute("DELETE FROM user_sessions WHERE expires_at < ?", (now,))
     return token
+
+
+def list_sessions(user_id: int, current_token: str = "") -> list[dict[str, Any]]:
+    """当前账号的登录会话列表（不返回令牌本身，仅用于展示与远程下线）。"""
+    cur = token_digest(current_token) if current_token else ""
+    now = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    rows = db.query(
+        "SELECT rowid AS sid, token, created_at, expires_at, ip, user_agent FROM user_sessions "
+        "WHERE user_id = ? ORDER BY created_at DESC",
+        (user_id,),
+    )
+    for r in rows:
+        r["current"] = bool(cur and r.get("token") == cur)
+        r["active"] = (r.get("expires_at") or "") >= now
+        r.pop("token", None)
+    return rows
+
+
+def revoke_session(user_id: int, sid: int) -> int:
+    with db.session() as conn:
+        cur = conn.execute("DELETE FROM user_sessions WHERE rowid = ? AND user_id = ?", (int(sid), int(user_id)))
+        return cur.rowcount
+
+
+def revoke_other_sessions(user_id: int, current_token: str) -> int:
+    digest = token_digest(current_token)
+    with db.session() as conn:
+        cur = conn.execute("DELETE FROM user_sessions WHERE user_id = ? AND token <> ?", (int(user_id), digest))
+        return cur.rowcount
 
 
 def revoke_token(token: str) -> None:
@@ -356,7 +407,8 @@ def get_user_by_token(token: str) -> dict[str, Any] | None:
     return {**user, "token": token}
 
 
-def login_and_issue(username: str, password: str, client_key: str = "", otp_code: str = "") -> dict[str, Any]:
+def login_and_issue(username: str, password: str, client_key: str = "", otp_code: str = "",
+                    user_agent: str = "") -> dict[str, Any]:
     user = _apply_default_admin_flag(authenticate(username, password, client_key, otp_code))
-    token = issue_token(user["id"])
+    token = issue_token(user["id"], ip=client_key, user_agent=user_agent)
     return {"token": token, "user": user}

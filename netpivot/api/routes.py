@@ -12,10 +12,10 @@ from pathlib import Path
 from typing import Any
 
 import httpx
-from fastapi import APIRouter, Body, HTTPException, Query
+from fastapi import APIRouter, Body, HTTPException, Query, Request
 from fastapi.responses import FileResponse, PlainTextResponse
 
-from .. import config, db
+from .. import config, db, tray_auth
 from ..core import analysis, sync, topology as topo
 from ..core import vendor as V
 from ..core.normalizer import normalize_device_name, normalize_mac
@@ -401,12 +401,13 @@ def create_device(payload: dict[str, Any] = Body(...)):
             parent_ip = _validate_parent_ip(conn, payload.get("parent_ip"), child_ids=[], child_ip=ip)
             cur = conn.execute(
                 """INSERT INTO devices(name, alias, ip, device_uid, vendor, credential_id, description, is_locked,
-                                       device_type, parent_ip)
-                   VALUES (?,?,?,?,?,?,?,?,?,?)""",
+                                       device_type, parent_ip, arp_bind_enforce)
+                   VALUES (?,?,?,?,?,?,?,?,?,?,?)""",
                 (payload.get("name") or ip, str(payload.get("alias") or "").strip()[:100], ip, uid,
                  payload.get("vendor") or "huawei",
                  payload.get("credential_id") or None, payload.get("description", ""),
-                 1 if payload.get("is_locked") else 0, payload.get("device_type") or "access", parent_ip),
+                 1 if payload.get("is_locked") else 0, payload.get("device_type") or "access", parent_ip,
+                 1 if payload.get("arp_bind_enforce") else 0),
             )
             did = cur.lastrowid
     except HTTPException:
@@ -416,6 +417,16 @@ def create_device(payload: dict[str, Any] = Body(...)):
     _set_device_networks(did, payload.get("network_ids") or [])
     audit.log("新增设备", payload.get("name") or ip,
               f"IP {ip}，设备标识 {uid}，厂商 {payload.get('vendor') or 'huawei'}" + (f"，所属主设备 {parent_ip}" if parent_ip else ""))
+    if payload.get("arp_bind_enforce"):
+        try:
+            from ..services import arp_binding
+
+            for r in db.query(
+                    """SELECT n.name FROM networks n JOIN network_devices nd ON nd.network_id = n.id
+                       WHERE nd.device_id = ?""", (did,)):
+                arp_binding.evaluate_device(r["name"], ip)
+        except Exception:  # noqa: BLE001
+            pass
     return {"id": did, "device_uid": uid}
 
 
@@ -438,6 +449,9 @@ def update_device(did: int, payload: dict[str, Any] = Body(...)):
     conflict = db.query_one("SELECT id, name FROM devices WHERE ip = ? AND id <> ?", (ip, did))
     if conflict:
         raise HTTPException(400, f"IP {ip} 已被设备「{conflict.get('name') or conflict['id']}」占用")
+    old_nets = [r["name"] for r in db.query(
+        """SELECT n.name FROM networks n JOIN network_devices nd ON nd.network_id = n.id
+           WHERE nd.device_id = ?""", (did,))]
     with db.session() as conn:
         current = conn.execute("SELECT ip, parent_ip FROM devices WHERE id = ?", (did,)).fetchone()
         old_ip = (current["ip"] or "") if current else ""
@@ -448,11 +462,12 @@ def update_device(did: int, payload: dict[str, Any] = Body(...)):
         # 修改 IP / 名称不会改变设备标识（device_uid 创建后保持不可变）
         conn.execute(
             """UPDATE devices SET name=?, alias=?, ip=?, vendor=?, credential_id=?, description=?, is_locked=?,
-               device_type=?, parent_ip=? WHERE id=?""",
+               device_type=?, parent_ip=?, arp_bind_enforce=? WHERE id=?""",
             (payload.get("name") or ip, str(payload.get("alias") or "").strip()[:100], ip,
              payload.get("vendor") or "huawei",
              payload.get("credential_id") or None, payload.get("description", ""),
-             1 if payload.get("is_locked") else 0, payload.get("device_type") or "access", parent_ip, did),
+             1 if payload.get("is_locked") else 0, payload.get("device_type") or "access", parent_ip,
+             1 if payload.get("arp_bind_enforce") else 0, did),
         )
         # 主设备 IP 变更时，附属 IP 指向同步更新
         if old_ip and old_ip != ip:
@@ -470,18 +485,44 @@ def update_device(did: int, payload: dict[str, Any] = Body(...)):
             (ip, did),
         )
     audit.log("修改设备", payload.get("name") or ip,
-              f"IP {ip}" + (f"，所属主设备 {parent_ip}" if parent_ip else ""))
+              f"IP {ip}" + (f"，所属主设备 {parent_ip}" if parent_ip else "")
+              + ("，作为 IP-MAC 绑定生效设备" if payload.get("arp_bind_enforce") else ""))
+    try:
+        from ..services import arp_binding
+
+        new_nets = [r["name"] for r in db.query(
+            """SELECT n.name FROM networks n JOIN network_devices nd ON nd.network_id = n.id
+               WHERE nd.device_id = ?""", (did,))]
+        for net_name in set(old_nets) - set(new_nets):
+            arp_binding.resolve_device(net_name, old_ip or ip)
+        if old_ip and old_ip != ip:
+            for net_name in new_nets:
+                arp_binding.resolve_device(net_name, old_ip)
+        for net_name in new_nets:
+            arp_binding.evaluate_device(net_name, ip)
+    except Exception:  # noqa: BLE001
+        pass
     return {"ok": True}
 
 
 @router.delete("/devices/{did}")
 def delete_device(did: int):
     row = db.query_one("SELECT name, ip FROM devices WHERE id = ?", (did,)) or {}
+    nets = [r["name"] for r in db.query(
+        """SELECT n.name FROM networks n JOIN network_devices nd ON nd.network_id = n.id
+           WHERE nd.device_id = ?""", (did,))]
     db.execute("DELETE FROM devices WHERE id = ?", (did,))
     if row.get("ip"):
         # 主设备被删除后，其附属 IP 恢复为独立设备
         db.execute("UPDATE devices SET parent_ip = '' WHERE parent_ip = ?", (row.get("ip"),))
         db.execute("UPDATE networks SET root_ip = '' WHERE root_ip = ?", (row.get("ip"),))
+        try:
+            from ..services import arp_binding
+
+            for net_name in nets:
+                arp_binding.resolve_device(net_name, row.get("ip"))
+        except Exception:  # noqa: BLE001
+            pass
     audit.log("删除设备", row.get("name") or row.get("ip") or f"#{did}", f"IP {row.get('ip', '')}")
     return {"ok": True}
 
@@ -750,13 +791,28 @@ def read_snapshot_file(path: str = Query(...)):
     return PlainTextResponse("无法解码文件")
 
 
+def _backup_snapshot_file(p: Path) -> str:
+    """在修改/删除原始快照前保留一份副本，失败不阻塞但返回空字符串。"""
+    try:
+        target_dir = config.BACKUP_DIR / "snapshot_edits"
+        target_dir.mkdir(parents=True, exist_ok=True)
+        stamp = datetime.datetime.now().strftime("%Y%m%d_%H%M%S_%f")
+        dst = target_dir / f"{stamp}_{p.name}"
+        shutil.copy2(p, dst)
+        return dst.name
+    except OSError:
+        return ""
+
+
 @router.put("/snapshots/file")
 def save_snapshot_file(payload: dict[str, Any] = Body(...)):
     root = sync.get_snapshot_root()
     p = _safe_under(root, payload.get("path", ""))
     if not p.exists():
         raise HTTPException(404, "文件不存在")
+    backup_name = _backup_snapshot_file(p)
     p.write_text(payload.get("content", ""), encoding="utf-8")
+    audit.log("修改快照文件", p.name, f"路径={p.relative_to(root)} 备份={backup_name or '无'}")
     return {"ok": True}
 
 
@@ -764,8 +820,11 @@ def save_snapshot_file(payload: dict[str, Any] = Body(...)):
 def delete_snapshot_file(path: str = Query(...)):
     root = sync.get_snapshot_root()
     p = _safe_under(root, path)
+    backup_name = ""
     if p.exists() and p.is_file():
+        backup_name = _backup_snapshot_file(p)
         p.unlink()
+    audit.log("删除快照文件", p.name, f"路径={p.relative_to(root)} 备份={backup_name or '无'}")
     return {"ok": True}
 
 
@@ -1083,6 +1142,47 @@ def run_backup_now(payload: dict[str, Any] = Body(...)):
     return _start_collect(network, payload.get("profile") or "full_snapshot", ips or None)
 
 
+# ================= 本机托盘内部接口 =================
+def _require_tray(request: Request) -> None:
+    host = request.client.host if request.client else ""
+    if host not in ("127.0.0.1", "::1", "localhost"):
+        raise HTTPException(403, "仅允许本机托盘调用")
+    token = request.headers.get("x-netpivot-tray", "")
+    if not token or token != tray_auth.read_token():
+        raise HTTPException(403, "托盘令牌校验失败")
+
+
+@router.get("/tray/networks")
+def tray_networks(request: Request):
+    _require_tray(request)
+    rows = db.query("SELECT name FROM networks ORDER BY name")
+    return {"networks": [r["name"] for r in rows if r.get("name")]}
+
+
+@router.post("/tray/collect")
+def tray_collect(request: Request, payload: dict[str, Any] = Body(default={})):
+    """托盘菜单触发的采集：不指定 network 时采集全部网络。"""
+    _require_tray(request)
+    profile = payload.get("profile") or "full_snapshot"
+    if profile not in V.COMMAND_PROFILES:
+        raise HTTPException(400, f"未知命令模板: {profile}")
+    network = (payload.get("network") or "").strip()
+    if network:
+        if not db.query_one("SELECT id FROM networks WHERE name = ?", (network,)):
+            raise HTTPException(404, "网络不存在")
+        networks = [network]
+    else:
+        networks = [r["name"] for r in db.query("SELECT name FROM networks ORDER BY name") if r.get("name")]
+    started: list[dict[str, Any]] = []
+    for net in networks:
+        try:
+            ips = collector.normalize_device_ips(net, payload.get("ips")) if payload.get("ips") else None
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
+        started.append({"network": net, "task": _start_collect(net, profile, ips or None)})
+    return {"count": len(started), "started": started}
+
+
 def _start_collect(network: str, profile: str, ips: list[str] | None = None, task_id_db: int = 0) -> dict:
     if profile not in V.COMMAND_PROFILES:
         raise HTTPException(400, f"未知命令模板: {profile}")
@@ -1131,6 +1231,7 @@ def clear_parsed(payload: dict[str, Any] = Body(default={})):
                 conn.execute(f"DELETE FROM {table} WHERE network_name = ?", (network,))
             else:
                 conn.execute(f"DELETE FROM {table}")
+    audit.log("清理解析数据", network or "全部网络", "清除 device_assets/lldp/arp/mac/route/interface/stp 表数据")
     return {"ok": True}
 
 
@@ -1149,6 +1250,8 @@ def reset_config(payload: dict[str, Any] = Body(default={})):
             if not payload.get("devices"):
                 conn.execute("UPDATE devices SET credential_id = NULL")
             conn.execute("DELETE FROM credentials")
+    detail = f"网络={bool(payload.get('networks'))} 设备={bool(payload.get('devices'))} 凭证={bool(payload.get('credentials'))}"
+    audit.log("重置配置数据", "系统维护", detail)
     return {"ok": True}
 
 
@@ -1259,4 +1362,6 @@ def import_legacy(payload: dict[str, Any] = Body(...)):
                     stats["remote"] = True
     finally:
         src.close()
+    audit.log("导入旧版数据", str(base_dir),
+              f"网络 {stats['networks']} 设备 {stats['devices']} 凭证 {stats['credentials']} 链路 {stats['links']}")
     return {"ok": True, "stats": stats}

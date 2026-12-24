@@ -6,6 +6,7 @@
         <div class="page-subtitle">配置基线合规检查、配置全文搜索与快照版本差异对比</div>
       </div>
       <div class="toolbar-row">
+        <el-button @click="goChanges">查看变更记录</el-button>
         <el-button :icon="Refresh" :loading="loading" @click="loadCompliance">刷新</el-button>
       </div>
     </div>
@@ -19,7 +20,7 @@
           <div class="stat-card"><div class="stat-label">违规项</div><div class="stat-value">{{ comp.summary.violations }}</div><div class="stat-hint">规则 {{ comp.rules.length }} 条</div></div>
         </div>
         <div class="toolbar-row" style="margin-bottom: 10px">
-          <el-input v-model="compKeyword" placeholder="过滤 IP / 主机名" clearable style="width: 220px" />
+          <recent-search-input v-model="compKeyword" history-key="config.compliance" placeholder="过滤 IP / 主机名" clearable style="width: 220px" />
           <span class="muted">基线规则：</span>
           <el-tag v-for="r in comp.rules" :key="r.key" size="small" :type="r.severity === 'critical' ? 'danger' : r.severity === 'warning' ? 'warning' : 'info'" effect="plain" :title="r.hint">{{ r.label }}</el-tag>
         </div>
@@ -59,9 +60,9 @@
 
       <el-tab-pane label="配置全文搜索" name="search">
         <div class="toolbar-row" style="margin-bottom: 10px">
-          <el-input v-model="searchQ" placeholder="输入配置关键字，例如 vlan 1288 / acl 3000 / ip route-static（至少 2 个字符）" clearable style="width: 480px" @keyup.enter="doSearch">
+          <recent-search-input v-model="searchQ" history-key="config.search" placeholder="输入配置关键字，例如 vlan 1288 / acl 3000 / ip route-static（至少 2 个字符）" clearable style="width: 480px" @keyup.enter="doSearch" @select="doSearch()">
             <template #prefix><el-icon><Search /></el-icon></template>
-          </el-input>
+          </recent-search-input>
           <el-button type="primary" :loading="searching" @click="doSearch">搜索</el-button>
           <span class="muted" v-if="searched">共匹配 {{ searchResult.total }} 行{{ searchResult.truncated ? '（仅显示前 ' + searchResult.items.length + ' 行）' : '' }}</span>
         </div>
@@ -79,7 +80,7 @@
 
       <el-tab-pane label="配置版本对比" name="versions">
         <div class="toolbar-row" style="margin-bottom: 10px">
-          <el-input v-model="verIp" placeholder="设备 IP，例如 172.31.9.11" clearable style="width: 220px" />
+          <recent-search-input v-model="verIp" history-key="config.versionIp" placeholder="设备 IP，例如 172.31.9.11" clearable style="width: 220px" @select="loadVersions()" />
           <el-button type="primary" :loading="verLoading" @click="loadVersions">读取快照版本</el-button>
           <template v-if="versions.length >= 2">
             <span class="muted">基准：</span>
@@ -111,12 +112,17 @@
 
 <script setup>
 import { computed, onMounted, reactive, ref, watch } from 'vue'
+import { useRouter } from 'vue-router'
 import { ElMessage } from 'element-plus'
 import { Refresh, Search } from '@element-plus/icons-vue'
 import { get, qs } from '../api'
 import { appState } from '../store'
 
+const router = useRouter()
 const network = computed(() => appState.currentNetwork || '')
+function goChanges() {
+  router.push({ path: '/changes', query: network.value ? { network: network.value } : {} })
+}
 const tab = ref('compliance')
 const loading = ref(false)
 const compKeyword = ref('')

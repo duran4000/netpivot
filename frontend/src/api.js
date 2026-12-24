@@ -32,7 +32,9 @@ export async function api(path, options = {}) {
         window.location.hash = '#/login'
       }
     }
-    throw new Error(msg)
+    const err = new Error(msg)
+    err.status = res.status
+    throw err
   }
   const ct = res.headers.get('content-type') || ''
   if (ct.includes('application/json')) return res.json()

@@ -9,11 +9,31 @@ from typing import Any
 from .. import db
 
 
+EVENT_LABELS = {
+    "alert": "告警事件",
+    "device": "设备变更",
+    "ip": "IP 分配/回收",
+    "ticket": "工单流转",
+    "report": "巡检报告",
+}
+ALL_EVENTS = tuple(EVENT_LABELS)
+
+
 def config() -> dict[str, Any]:
+    raw = (db.get_setting("webhook_events", "alert") or "alert").strip()
+    events = [e.strip() for e in raw.split(",") if e.strip() in EVENT_LABELS] or ["alert"]
     return {
         "enabled": (db.get_setting("webhook_enabled", "false") or "").lower() == "true",
         "url": (db.get_setting("webhook_url", "") or "").strip(),
+        "events": events,
     }
+
+
+def enabled_events() -> set[str]:
+    try:
+        return set(config().get("events") or ["alert"])
+    except Exception:  # noqa: BLE001
+        return {"alert"}
 
 
 def configured() -> bool:
@@ -53,13 +73,18 @@ def build_alert_payload(alert: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def send_alert(alert: dict[str, Any]) -> None:
-    """异步推送告警到已配置的 Webhook（未启用时静默跳过）。"""
+def send_event(event: str, data: dict[str, Any]) -> None:
+    """按事件类型异步推送到已配置的 Webhook（未启用或未订阅该事件时静默跳过）。"""
     try:
-        if not configured():
+        if event not in EVENT_LABELS or not configured() or event not in enabled_events():
             return
         cfg = config()
-        payload = build_alert_payload(alert)
+        payload = {"event": event, "event_label": EVENT_LABELS[event], **data}
         threading.Thread(target=post_json, args=(cfg["url"], payload), daemon=True).start()
     except Exception:  # noqa: BLE001
         pass
+
+
+def send_alert(alert: dict[str, Any]) -> None:
+    """异步推送告警到已配置的 Webhook（未启用时静默跳过）。"""
+    send_event("alert", build_alert_payload(alert))

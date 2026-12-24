@@ -13,7 +13,7 @@ from . import audit
 
 # 高危接口：公网模式下仅允许本机（回环地址）调用
 RESTRICTED_EXTERNAL_PREFIXES = ("/api/maintenance",)
-RESTRICTED_EXTERNAL_PATHS = {"/api/system/restore", "/api/settings/remote/upload"}
+RESTRICTED_EXTERNAL_PATHS = {"/api/system/restore", "/api/system/migration/import", "/api/settings/remote/upload"}
 # 强制改密期间仍可访问的接口
 PASSWORD_CHANGE_ALLOWED_PATHS = {"/api/auth/change-password", "/api/auth/logout", "/api/auth/me", "/api/health"}
 
@@ -38,6 +38,8 @@ _hits: dict[str, list[float]] = {}
 _violations: dict[str, int] = {}
 _blocked: dict[str, float] = {}
 _login_fails: dict[str, list[float]] = {}
+_last_sweep = 0.0
+SWEEP_INTERVAL = 60.0
 
 LOGIN_FAIL_WINDOW = 600
 BLOCK_VIOLATIONS = 5
@@ -163,6 +165,8 @@ def login_rate_per_min() -> int:
 def max_body_mb(path: str) -> int:
     if path == "/api/system/restore":
         return 350
+    if path == "/api/system/migration/import":
+        return 1200
     return max(1, int_setting("sec_max_body_mb", 8))
 
 
@@ -192,9 +196,29 @@ def _prune(store: dict[str, list[float]], key: str, window: float, now: float) -
     return items
 
 
+def _sweep_stale(now: float) -> None:
+    """定期清理限流/登录失败/封禁字典中的过期项，避免长期运行时内存持续增长。"""
+    global _last_sweep
+    if now - _last_sweep < SWEEP_INTERVAL:
+        return
+    _last_sweep = now
+    for key in list(_hits.keys()):
+        if not _prune(_hits, key, 60.0, now):
+            _hits.pop(key, None)
+    for key in list(_login_fails.keys()):
+        if not _prune(_login_fails, key, LOGIN_FAIL_WINDOW, now):
+            _login_fails.pop(key, None)
+    for ip in list(_blocked.keys()):
+        until = _blocked.get(ip, 0)
+        if until <= now:
+            _blocked.pop(ip, None)
+            _violations.pop(ip, None)
+
+
 def check_rate(key: str, limit: int, window: float = 60.0) -> bool:
     now = time.time()
     with _lock:
+        _sweep_stale(now)
         hits = _prune(_hits, key, window, now)
         if len(hits) >= limit:
             ip = key.split("|", 1)[-1]

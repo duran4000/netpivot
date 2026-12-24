@@ -4,7 +4,8 @@ from __future__ import annotations
 from typing import Any
 
 from .. import db
-from ..core.normalizer import format_mac
+from ..core.normalizer import format_mac, normalize_mac
+from .ipam import DISABLED_MAC
 
 
 def search(q: str, limit: int = 30) -> dict[str, Any]:
@@ -62,6 +63,8 @@ def search(q: str, limit: int = 30) -> dict[str, Any]:
         owner = r.get("owner") or ""
         mac = r.get("observed_mac") or r.get("mac_address") or ""
         status = r.get("status") or ""
+        if normalize_mac(mac) == DISABLED_MAC:
+            status = "disabled"
         sub_parts = [r.get("network_name") or "", r.get("hostname") or r.get("observed_hostname") or "", owner]
         if mac:
             sub_parts.append(format_mac(mac))
@@ -69,7 +72,7 @@ def search(q: str, limit: int = 30) -> dict[str, Any]:
             "type": "ip", "key": f"{r['network_name']}|{r['ip_address']}",
             "label": r["ip_address"],
             "sub": " · ".join(x for x in sub_parts if x),
-            "tag": {"free": "空闲", "allocated": "已分配", "reserved": "保留", "observed": "未登记"}.get(status, status),
+            "tag": {"free": "空闲", "allocated": "已分配", "reserved": "保留", "observed": "未登记", "disabled": "已禁用"}.get(status, status),
             "network": r["network_name"],
             "route": {"path": "/ipam", "query": {"q": r["ip_address"], "network": r["network_name"]}},
             "actions": [
@@ -116,6 +119,26 @@ def search(q: str, limit: int = 30) -> dict[str, Any]:
             "label": r.get("title") or "",
             "sub": f"{r.get('network_name') or '-'} · {r.get('device_ip') or ''} · {r.get('detail') or ''}"[:120],
             "route": {"path": "/changes", "query": {"q": text, "network": r.get("network_name") or ""}},
+        })
+
+    # 7) 工单
+    ticket_status = {"open": "待处理", "in_progress": "处理中", "resolved": "已解决", "closed": "已关闭"}
+    for r in db.query(
+        """SELECT * FROM tickets WHERE title LIKE ? OR content LIKE ? OR assignee LIKE ? OR CAST(id AS TEXT) = ?
+           ORDER BY id DESC LIMIT 4""",
+        (like, like, like, text),
+    ):
+        sub_parts = [f"#{r['id']}", ticket_status.get(r.get("status") or "", r.get("status") or "")]
+        if r.get("network_name"):
+            sub_parts.append(r["network_name"])
+        if r.get("assignee"):
+            sub_parts.append(f"处理人 {r['assignee']}")
+        add({
+            "type": "ticket", "key": f"ticket|{r['id']}",
+            "label": r.get("title") or f"工单 #{r['id']}",
+            "sub": " · ".join(x for x in sub_parts if x),
+            "tag": ticket_status.get(r.get("status") or "", r.get("status") or ""),
+            "route": {"path": "/tickets", "query": {"q": text}},
         })
 
     limit = max(1, min(int(limit or 30), 100))

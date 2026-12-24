@@ -19,6 +19,16 @@
         <el-radio-button value="LR" title="横向层次布局">横向</el-radio-button>
       </el-radio-group>
       <el-button size="small" @click="runAutoLayout">自动布局</el-button>
+      <el-select v-model="edgeStyle" size="small" style="width: 132px" title="连线样式">
+        <el-option label="连线：曲线" value="curve" />
+        <el-option label="连线：折线" value="orth" />
+      </el-select>
+      <el-select v-model="spacingPreset" size="small" style="width: 132px" title="视图密度预设" @change="onSpacingChange">
+        <el-option label="视图：紧凑" value="compact" />
+        <el-option label="视图：标准" value="standard" />
+        <el-option label="视图：舒展" value="wide" />
+      </el-select>
+      <el-button size="small" :icon="QuestionFilled" title="查看操作帮助" @click="helpDialog = true">帮助</el-button>
       <el-button size="small" title="撤销 (Ctrl+Z)" @click="canvasRef?.undo()">↶</el-button>
       <el-button size="small" title="重做 (Ctrl+Y)" @click="canvasRef?.redo()">↷</el-button>
       <el-button v-if="canManage" size="small" type="warning" plain @click="manualDialog = true">补充链路</el-button>
@@ -28,10 +38,10 @@
       <span v-if="connectMode" class="muted" style="font-size: 12px; color: #0ea5e9">
         从一台设备的端口按住拖拽到另一台设备的端口即可建立手工链路
       </span>
-      <el-input v-model="search" placeholder="搜索设备 / IP / 端口 / 描述 / 对端" clearable style="width: 240px"
-        @keyup.enter="doSearch" @clear="doSearch">
+      <recent-search-input v-model="search" history-key="topology.ports.search" placeholder="搜索设备 / IP / 端口 / 描述 / 对端" clearable style="width: 240px"
+        @keyup.enter="doSearch" @clear="doSearch" @select="doSearch()">
         <template #prefix><el-icon><Search /></el-icon></template>
-      </el-input>
+      </recent-search-input>
       <el-button :icon="Search" @click="doSearch">搜索</el-button>
       <el-checkbox v-model="showUnmanaged">未纳管设备</el-checkbox>
       <template v-if="canManage">
@@ -59,6 +69,8 @@
       </el-dropdown>
     </div>
 
+    <el-alert v-if="largeTopo" type="info" :closable="false" show-icon style="margin-bottom: 8px"
+      title="当前拓扑规模较大，建议切换「视图：紧凑」并使用折线，或通过搜索/选择网络缩小展示范围，以获得更流畅的交互。" />
     <div v-if="graph" class="topo-body">
       <div ref="graphWrapRef" class="card graph-wrap" v-loading="loading">
         <PortTopologyX6
@@ -68,6 +80,8 @@
           :wall="wall"
           :positions="effectivePositions"
           :direction="direction"
+          :edge-style="edgeStyle"
+          :spacing="spacing"
           :search="search"
           :connect-mode="connectMode"
           :path-node-ids="activePath.nodeIds"
@@ -301,6 +315,22 @@
         <el-button type="primary" :loading="connectDialog.saving" @click="submitConnect">保存手工链路</el-button>
       </template>
     </el-dialog>
+
+    <el-dialog v-model="helpDialog" title="端口拓扑操作帮助" width="620px">
+      <div class="help-list">
+        <div class="help-item"><b>调整布局</b>：拖拽设备卡片移动到合适位置；按住空白处拖动可平移画布，滚轮缩放。</div>
+        <div class="help-item"><b>视图预设</b>：左上「视图」可在紧凑 / 标准 / 舒展之间切换，自动按整图中心缩放间距。</div>
+        <div class="help-item"><b>连线样式</b>：折线适合端口密集的对齐场景，曲线更易区分交叉链路（曲线模式下端口标注自动避让）。</div>
+        <div class="help-item"><b>查找设备</b>：搜索框支持设备名 / IP / 端口 / 描述 / 对端名称，回车后自动定位并高亮匹配设备。</div>
+        <div class="help-item"><b>端口详情</b>：点击设备卡片查看端口状态、负载、错包与 LLDP 对端；点击连线查看两端端口与链路属性。</div>
+        <div class="help-item"><b>路径查询</b>：在详情面板选择起止设备，可高亮两端之间的最短链路路径并查看跳数。</div>
+        <div class="help-item"><b>保存布局</b>：管理员调整后可「保存布局」，下次进入自动恢复；「重置布局」恢复自动布局。</div>
+        <div class="help-item"><b>快捷键</b>：Ctrl+Z 撤销、Ctrl+Y 重做、Esc 退出全屏或手工连线模式。</div>
+      </div>
+      <template #footer>
+        <el-button type="primary" @click="helpDialog = false">知道了</el-button>
+      </template>
+    </el-dialog>
   </div>
 </template>
 
@@ -308,7 +338,7 @@
 import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { ElMessage, ElMessageBox } from 'element-plus'
-import { Refresh, Search, Download, ArrowDown, Connection, FullScreen } from '@element-plus/icons-vue'
+import { Refresh, Search, Download, ArrowDown, Connection, FullScreen, QuestionFilled } from '@element-plus/icons-vue'
 import PortTopologyX6 from '../components/PortTopologyX6.vue'
 import ManualLinksDialog from '../components/ManualLinksDialog.vue'
 import DeviceSnapshotDialog from '../components/DeviceSnapshotDialog.vue'
@@ -327,6 +357,13 @@ const graph = ref<TopoGraph | null>(null)
 const wall = ref<WallData | null>(null)
 const loading = ref(false)
 const direction = ref<'TB' | 'LR'>('TB')
+const edgeStyle = ref<'orth' | 'curve'>('curve')
+const spacingPreset = ref<'compact' | 'standard' | 'wide'>('standard')
+const spacing = computed(() => ({ compact: 0.82, standard: 1, wide: 1.3 })[spacingPreset.value])
+const helpDialog = ref(false)
+function onSpacingChange() {
+  nextTick(() => runAutoLayout())
+}
 const search = ref('')
 function doSearch() {
   const text = String(search.value || '').trim()
@@ -393,6 +430,12 @@ const effectivePositions = computed<PositionMap>(() => ({
   ...savedPositions.value,
   ...tempPositions.value,
 }))
+
+const largeTopo = computed(() => {
+  const g = displayGraph.value
+  if (!g) return false
+  return g.nodes.length > 150 || g.edges.length > 450
+})
 
 const stat = computed(() => {
   const g = displayGraph.value
@@ -1421,5 +1464,18 @@ html.dark .neighbor-port {
 html.dark .neighbor-item:hover {
   border-color: #2563eb;
   background: #0f172a;
+}
+.help-list {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  font-size: 13px;
+  line-height: 1.7;
+  color: #334155;
+}
+.help-item b {
+  display: inline-block;
+  min-width: 84px;
+  color: #0f172a;
 }
 </style>

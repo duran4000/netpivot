@@ -8,13 +8,13 @@ from pathlib import Path
 from typing import Any
 
 from fastapi import APIRouter, Body, Depends, HTTPException, Query, Request
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, Response
 
 from .auth_api import get_current_user
 from .. import config, db
 from ..core import topology as topo
 from ..services import (
-    alerts, audit, changes, diagnose, guard, health, impact, manual_links, notify as notify_svc,
+    alerts, audit, changes, diagnose, guard, health, impact, manual_links, migration, notify as notify_svc,
     onboarding, ports, reports, search as search_svc, system as system_svc,
 )
 
@@ -29,6 +29,17 @@ def _operator(user: dict[str, Any]) -> str:
 @router.get("/health/overview")
 def health_overview(network: str = Query(default=""), user: dict[str, Any] = Depends(get_current_user)):
     return health.compute(network or None)
+
+
+@router.get("/health/export")
+def health_export(network: str = Query(default=""), user: dict[str, Any] = Depends(get_current_user)):
+    """导出健康驾驶舱数据为 CSV（utf-8-sig，Excel 可直接打开）。"""
+    from datetime import date
+
+    text = reports.health_csv(network)
+    filename = f"netpivot-health-{date.today().isoformat()}.csv"
+    return Response(content=text.encode("utf-8-sig"), media_type="text/csv; charset=utf-8",
+                    headers={"Content-Disposition": f'attachment; filename="{filename}"'})
 
 
 # ================= 全局搜索 =================
@@ -258,6 +269,29 @@ def alert_summary(network: str = Query(default=""), user: dict[str, Any] = Depen
     return alerts.summary(network)
 
 
+@router.get("/alerts/silences")
+def alert_silences(user: dict[str, Any] = Depends(get_current_user)):
+    return {"items": alerts.list_silences(),
+            "rules": [{"value": k, "label": v} for k, v in alerts.RULE_LABELS.items()]}
+
+
+@router.post("/alerts/silences")
+def create_alert_silence(payload: dict[str, Any] = Body(...),
+                         user: dict[str, Any] = Depends(get_current_user)):
+    row = alerts.create_silence(payload or {}, user)
+    audit.log("新增告警静默", row.get("network_name") or "全部网络",
+              f"规则={row.get('rule_key') or '全部'} 对象={row.get('object_id') or '全部'} "
+              f"至 {row.get('ends_at')}，原因：{row.get('reason') or '-'}", user)
+    return row
+
+
+@router.delete("/alerts/silences/{silence_id}")
+def delete_alert_silence(silence_id: int, user: dict[str, Any] = Depends(get_current_user)):
+    alerts.delete_silence(silence_id)
+    audit.log("取消告警静默", f"#{silence_id}", "", user)
+    return {"ok": True}
+
+
 @router.post("/alerts/{alert_id}/ack")
 def alert_ack(alert_id: int, user: dict[str, Any] = Depends(get_current_user)):
     try:
@@ -462,6 +496,41 @@ def system_backup(user: dict[str, Any] = Depends(get_current_user)):
         raise HTTPException(400, f"备份失败: {exc}") from exc
     audit.log("下载数据库备份", res["name"], f"大小 {res['size']} 字节", user)
     return FileResponse(res["path"], filename=res["name"], media_type="application/octet-stream")
+
+
+@router.get("/system/migration/export")
+def migration_export(include_files: bool = Query(default=True), user: dict[str, Any] = Depends(get_current_user)):
+    """导出整机迁移包（数据库 + 主密钥 + 快照等文件），用于换机部署。"""
+    try:
+        res = migration.export_package(include_files)
+    except Exception as exc:  # noqa: BLE001
+        raise HTTPException(400, f"导出迁移包失败: {exc}") from exc
+    files = res["manifest"].get("files") or {}
+    audit.log("导出整机迁移包", res["name"],
+              f"大小 {res['size']} 字节，含目录 {', '.join(f'{k}:{v}' for k, v in files.items()) or '无'}", user)
+    return FileResponse(res["path"], filename=res["name"], media_type="application/zip")
+
+
+@router.post("/system/migration/import")
+def migration_import(payload: dict[str, Any] = Body(...), user: dict[str, Any] = Depends(get_current_user)):
+    """导入整机迁移包：自动备份当前库后恢复数据库、主密钥与快照文件。"""
+    raw = str(payload.get("data_base64") or "")
+    if "," in raw and raw.startswith("data:"):
+        raw = raw.split(",", 1)[1]
+    if not raw:
+        raise HTTPException(400, "请选择迁移包文件")
+    try:
+        blob = base64.b64decode(raw)
+    except binascii.Error as exc:
+        raise HTTPException(400, "迁移包文件无效") from exc
+    try:
+        res = migration.import_package(blob)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    audit.log("导入整机迁移包", res.get("manifest", {}).get("source_data_dir", ""),
+              f"恢复前自动备份 {res.get('pre_backup')}，主密钥{'已还原' if res.get('master_key_restored') else '未变更'}，"
+              f"文件 {res.get('files')}", user)
+    return res
 
 
 @router.get("/system/backups")

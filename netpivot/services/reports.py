@@ -164,8 +164,47 @@ td{{padding:8px;border-bottom:1px solid #f1f5f9;vertical-align:top}} tr:last-chi
     name = f"report_{safe_net}_{ts}.html"
     path = config.REPORT_DIR / name
     path.write_text(doc, encoding="utf-8")
-    return {"ok": True, "name": name, "path": str(path), "html": doc, "created_at": now.strftime("%Y-%m-%d %H:%M:%S"),
-            "network": network or "", "score": score, "level": level}
+    result = {"ok": True, "name": name, "path": str(path), "html": doc,
+              "created_at": now.strftime("%Y-%m-%d %H:%M:%S"),
+              "network": network or "", "score": score, "level": level}
+    try:
+        from . import webhook
+
+        webhook.send_event("report", {"name": name, "network": network or "", "score": score,
+                                      "level": level, "created_at": result["created_at"]})
+    except Exception:  # noqa: BLE001
+        pass
+    return result
+
+
+def health_csv(network: str = "") -> str:
+    """把健康驾驶舱的维度评分与关键指标导出为 CSV，便于在 Excel 中留存与对比。"""
+    import csv
+    import io
+
+    from . import health as health_svc
+
+    data = health_svc.compute(network or None, include_trends=False)
+    buf = io.StringIO()
+    writer = csv.writer(buf)
+    writer.writerow(["网络", network or "全部"])
+    writer.writerow(["健康分", data.get("score"), data.get("level_label")])
+    writer.writerow(["生成时间", data.get("updated_at")])
+    writer.writerow([])
+    writer.writerow(["维度", "指标", "得分", "状态", "说明"])
+    for d in data.get("dimensions") or []:
+        writer.writerow([d.get("label"), d.get("value"), d.get("score"), d.get("status"), d.get("detail")])
+    writer.writerow([])
+    writer.writerow(["原始指标", "值"])
+    for key, value in (data.get("raw") or {}).items():
+        if isinstance(value, dict):
+            for sub_key, sub_value in value.items():
+                if isinstance(sub_value, (dict, list)):
+                    continue
+                writer.writerow([f"{key}.{sub_key}", sub_value])
+        elif not isinstance(value, list):
+            writer.writerow([key, value])
+    return buf.getvalue()
 
 
 def list_reports(limit: int = 50) -> list[dict[str, Any]]:

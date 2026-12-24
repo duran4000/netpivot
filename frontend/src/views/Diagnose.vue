@@ -113,6 +113,8 @@
               <el-button v-if="result.target.ip" plain @click="goIpam">查看 IP 台账</el-button>
               <el-button v-if="result.network" plain @click="goTopology">打开网络拓扑</el-button>
               <el-button v-if="result.kind === 'device' && result.target.ip" plain @click="goDevicePanel">查看设备端口面板</el-button>
+              <el-button v-if="isAdmin && !createdTicket" type="warning" plain :loading="creatingTicket" @click="createTicket">转工单跟进</el-button>
+              <el-button v-if="createdTicket" type="success" plain @click="$router.push('/tickets')">查看工单 #{{ createdTicket.id }}</el-button>
             </div>
           </div>
 
@@ -176,7 +178,7 @@ import { ElMessage } from 'element-plus'
 import {
   Search, FirstAidKit, CircleCheckFilled, CircleCloseFilled, WarningFilled, InfoFilled, ArrowRight, Right,
 } from '@element-plus/icons-vue'
-import { get, qs } from '../api'
+import { get, post, qs } from '../api'
 import { appState, refreshOverview, setCurrentNetwork } from '../store'
 
 const HISTORY_KEY = 'netpivot.diagnose.history'
@@ -187,6 +189,9 @@ const network = ref(appState.currentNetwork || '')
 const query = ref('')
 const loading = ref(false)
 const result = ref(null)
+const creatingTicket = ref(false)
+const createdTicket = ref(null)
+const isAdmin = computed(() => appState.auth.user?.role === 'admin')
 const history = ref(readHistory())
 let seq = 0
 
@@ -217,7 +222,7 @@ function statusTagType(st) {
   return { ok: 'success', warn: 'warning', fail: 'danger', info: 'info' }[st] || 'info'
 }
 function statusText(st) {
-  return { free: '空闲', allocated: '已分配', reserved: '保留', observed: '已观测未登记' }[st] || st
+  return { free: '空闲', allocated: '已分配', reserved: '保留', observed: '已观测未登记', disabled: '已禁用' }[st] || st
 }
 
 async function run(updateUrl = false) {
@@ -228,6 +233,7 @@ async function run(updateUrl = false) {
   }
   const my = ++seq
   loading.value = true
+  createdTicket.value = null
   try {
     const res = await get(`/api/ops/diagnose${qs({ q, network: network.value })}`)
     if (my !== seq) return
@@ -266,6 +272,38 @@ function goDevicePanel() {
 function goIpam() {
   if (!result.value?.target.ip) return
   router.push({ path: '/ipam', query: { q: result.value.target.ip, ...(result.value.network ? { network: result.value.network } : {}) } })
+}
+async function createTicket() {
+  const r = result.value
+  if (!r || creatingTicket.value) return
+  creatingTicket.value = true
+  try {
+    const target = r.target || {}
+    const name = target.label || target.ip || target.mac_display || query.value
+    const stepLines = (r.steps || []).map((s) => `- [${statusLabel(s.status)}] ${s.title}：${s.detail || ''}`)
+    const content = [
+      `来源：排障向导`,
+      `目标：${name}${target.ip ? `（${target.ip}）` : ''}${target.mac_display ? ` MAC ${target.mac_display}` : ''}`,
+      `网络：${r.network || '-'}`,
+      `结论：${r.summary?.title || '-'}`,
+      r.summary?.message ? `说明：${r.summary.message}` : '',
+      '',
+      ...stepLines,
+    ].filter((x) => x !== undefined).join('\n')
+    const row = await post('/api/tickets', {
+      title: `[排障] ${name} · ${r.summary?.title || '诊断跟进'}`.slice(0, 120),
+      content: content.slice(0, 4000),
+      priority: r.summary?.status === 'fail' ? 'high' : 'normal',
+      network_name: r.network || '',
+      ticket_type: 'diagnose',
+    })
+    createdTicket.value = row
+    ElMessage.success(`已创建工单 #${row.id}`)
+  } catch (e) {
+    ElMessage.error(e.message)
+  } finally {
+    creatingTicket.value = false
+  }
 }
 function goTopology() {
   router.push({ path: '/topology', query: { ...(result.value.network ? { network: result.value.network } : {}) } })

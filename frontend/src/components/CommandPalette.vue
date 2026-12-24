@@ -16,6 +16,18 @@
           />
           <kbd class="cp-kbd">ESC</kbd>
         </div>
+        <div v-if="recentSearches.length" class="cp-recent">
+          <span class="cp-recent-label">最近搜索：</span>
+          <button
+            v-for="item in recentSearches"
+            :key="item"
+            type="button"
+            class="cp-recent-chip"
+            :title="'填入：' + item"
+            @click="useRecent(item)"
+          >{{ item }}</button>
+          <button type="button" class="cp-recent-clear" @click="clearRecent">清空</button>
+        </div>
         <div class="cp-body" ref="bodyEl">
           <template v-for="section in sections" :key="section.title">
             <div v-if="section.items.length" class="cp-section">
@@ -56,6 +68,8 @@ import { computed, nextTick, ref, watch } from 'vue'
 import { useRouter } from 'vue-router'
 import { Search, Right } from '@element-plus/icons-vue'
 import { get } from '../api'
+import { MENU_ORDER } from '../router'
+import { clearSearchHistory, readSearchHistory, rememberSearch } from '../searchHistory'
 import { appState } from '../store'
 
 const router = useRouter()
@@ -65,27 +79,26 @@ const query = ref('')
 const results = ref([])
 const loading = ref(false)
 const activeKey = ref('')
+const HISTORY_KEY = 'global.palette'
+const recentSearches = ref(readSearchHistory(HISTORY_KEY))
 let timer = null
 let seq = 0
-
-const MENU_ROUTES = [
-  '/dashboard', '/topology', '/ports', '/terminal', '/diagnose', '/ipam', '/analysis',
-  '/alerts', '/changes', '/inventory', '/snapshots', '/collect', '/devices', '/exec',
-  '/requests', '/users', '/onboarding', '/audit', '/system', '/settings',
-]
 
 const role = computed(() => appState.auth.user?.role || '')
 
 const menuItems = computed(() => {
   const all = router.getRoutes()
-  return MENU_ROUTES.map((path) => all.find((r) => r.path === path)).filter(Boolean).map((r) => ({
-    type: 'menu', key: 'menu|' + r.path, badge: '功能', label: r.meta.title,
-    sub: r.meta.group || '', route: { path: r.path },
-  }))
+  return MENU_ORDER.map((path) => all.find((r) => r.path === path))
+    .filter((r) => r && r.meta?.title)
+    .filter((r) => !r.meta.roles || r.meta.roles.includes(role.value))
+    .map((r) => ({
+      type: 'menu', key: 'menu|' + r.path, badge: '功能', label: r.meta.title,
+      sub: r.meta.group || '', route: { path: r.path },
+    }))
 })
 
 function typeLabel(t) {
-  return { device: '设备', ip: 'IP', port: '端口', alert: '告警', change: '变更', action: '动作', menu: '功能' }[t] || '结果'
+  return { device: '设备', ip: 'IP', port: '端口', alert: '告警', change: '变更', ticket: '工单', action: '动作', menu: '功能' }[t] || '结果'
 }
 
 const keyword = computed(() => query.value.trim())
@@ -144,9 +157,20 @@ function chooseActive() {
 
 function run(item) {
   if (!item) return
+  if (keyword.value) recentSearches.value = rememberSearch(HISTORY_KEY, keyword.value)
   close()
   if (item.route) router.push(item.route)
   else if (item.path) router.push(item.path)
+}
+
+function useRecent(item) {
+  query.value = item
+  nextTick(() => inputEl.value?.focus())
+}
+
+function clearRecent() {
+  clearSearchHistory(HISTORY_KEY)
+  recentSearches.value = []
 }
 
 function close() {
@@ -158,6 +182,7 @@ watch(
   async (open) => {
     if (open) {
       await nextTick()
+      recentSearches.value = readSearchHistory(HISTORY_KEY)
       inputEl.value?.focus()
       activeKey.value = sections.value.flatMap((s) => s.items)[0]?.key || ''
     }
@@ -245,6 +270,37 @@ watch(flat, () => {
   padding: 1px 6px;
   color: #64748b;
 }
+.cp-recent {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  padding: 8px 16px;
+  border-bottom: 1px solid #eef2f7;
+}
+.cp-recent-label { font-size: 11px; color: #94a3b8; }
+.cp-recent-chip {
+  max-width: 200px;
+  padding: 2px 7px;
+  border: 1px solid #e2e8f0;
+  border-radius: 5px;
+  background: #f8fafc;
+  color: #475569;
+  font-size: 11.5px;
+  cursor: pointer;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.cp-recent-chip:hover { border-color: #93c5fd; color: #2563eb; }
+.cp-recent-clear {
+  border: none;
+  background: transparent;
+  color: #94a3b8;
+  font-size: 11px;
+  cursor: pointer;
+}
+.cp-recent-clear:hover { color: #2563eb; }
 .cp-body { overflow: auto; padding: 6px 8px 10px; flex: 1; }
 .cp-section-title {
   font-size: 11px;
@@ -274,6 +330,7 @@ watch(flat, () => {
 .cp-badge.t-port { background: #fef3c7; color: #b45309; }
 .cp-badge.t-alert { background: #fee2e2; color: #b91c1c; }
 .cp-badge.t-change { background: #ede9fe; color: #6d28d9; }
+.cp-badge.t-ticket { background: #ffedd5; color: #c2410c; }
 .cp-badge.t-action { background: #e0f2fe; color: #0369a1; }
 .cp-item-main { flex: 1; min-width: 0; display: flex; flex-direction: column; }
 .cp-item-label { font-size: 13.5px; color: #111827; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
@@ -294,7 +351,8 @@ watch(flat, () => {
 .cp-foot-right { margin-left: auto; color: #94a3b8; }
 html.dark .cp-panel { background: #111827; border-color: #1f2937; }
 html.dark .cp-input { color: #f1f5f9; }
-html.dark .cp-input-row, html.dark .cp-foot { border-color: #1f2937; }
+html.dark .cp-input-row, html.dark .cp-foot, html.dark .cp-recent { border-color: #1f2937; }
+html.dark .cp-recent-chip { background: #0f172a; border-color: #1f2937; color: #cbd5e1; }
 html.dark .cp-foot { background: #0b1220; }
 html.dark .cp-item.active { background: #1e3a8a55; }
 html.dark .cp-item-label { color: #e5e7eb; }

@@ -7,11 +7,24 @@ import io
 import ipaddress
 import json
 import re
+import threading
+from functools import wraps
 from typing import Any
 
 from .. import db
 from ..core.normalizer import format_mac, is_valid_ipv4, normalize_mac
 from .ip_user import parse_table, sync_mapping_from_ledger
+
+# 串行化 IP 分配/保留/释放等写操作，避免并发审批或管理员操作互相覆盖
+ALLOC_LOCK = threading.RLock()
+
+
+def serialized(fn):
+    @wraps(fn)
+    def wrapper(*args, **kwargs):
+        with ALLOC_LOCK:
+            return fn(*args, **kwargs)
+    return wrapper
 
 STATUS_FREE = "free"
 STATUS_ALLOCATED = "allocated"
@@ -19,10 +32,12 @@ STATUS_RESERVED = "reserved"
 STATUS_OBSERVED = "observed"
 # 仅登记（导入/参考）：不代表物理占用，是否占用以设备快照观测为准
 STATUS_REGISTERED = "registered"
+# 网络侧把空闲 IP 绑定到占位 MAC 即表示禁用该 IP（派生状态，不落库）
+STATUS_DISABLED = "disabled"
 STATUS_LABELS = {
     STATUS_FREE: "空闲", STATUS_ALLOCATED: "已分配",
     STATUS_RESERVED: "保留", STATUS_OBSERVED: "已观测未登记",
-    STATUS_REGISTERED: "已登记（参考）",
+    STATUS_REGISTERED: "已登记（参考）", STATUS_DISABLED: "已禁用",
 }
 SOURCE_LABELS = {
     "manual": "手工登记", "request": "网络申请", "snapshot": "快照对账",
@@ -30,13 +45,44 @@ SOURCE_LABELS = {
 }
 CONFLICT_META = {
     "mac_mismatch": ("MAC 与快照不一致", "error"),
-    "duplicate_mac": ("MAC 重复绑定", "error"),
+    "multi_mac": ("IP 绑定多个 MAC", "error"),
     "gateway_in_use": ("网关地址被占用", "error"),
     "out_of_subnet": ("IP 不在网段内", "warning"),
     "unregistered": ("未登记占用", "warning"),
     "observed_on_free": ("空闲但仍在用", "warning"),
 }
 MAX_HOSTS = 4096
+# 禁用占位 MAC：绑定到该 MAC 的 IP 视为已被网络侧禁用
+DISABLED_MAC = "111111111111"
+_BROADCAST_MAC = "ffffffffffff"
+
+
+def is_disabled_mac(mac: str) -> bool:
+    return normalize_mac(mac or "") == DISABLED_MAC
+
+
+def is_disabled_binding(mac_address: str = "", observed_macs: list[str] | None = None,
+                        observed_mac: str = "") -> bool:
+    """判断 IP 是否被绑定到禁用占位 MAC。
+
+    快照观测到 MAC 时以观测为准：全部为占位 MAC 才算禁用（同时存在真实 MAC 属于异常，另行告警）；
+    没有观测数据时以台账登记 MAC 为准。
+    """
+    macs = [m for m in (observed_macs or []) if m]
+    if not macs and observed_mac:
+        macs = [normalize_mac(observed_mac)]
+    if macs:
+        return all(m == DISABLED_MAC for m in macs)
+    return normalize_mac(mac_address or "") == DISABLED_MAC
+
+
+def effective_status(row: dict[str, Any] | None, observed_macs: list[str] | None = None) -> str:
+    """台账记录的对外状态：绑定禁用占位 MAC 时返回“已禁用”。"""
+    status = (row or {}).get("status") or STATUS_FREE
+    if is_disabled_binding((row or {}).get("mac_address") or "", observed_macs,
+                           (row or {}).get("observed_mac") or ""):
+        return STATUS_DISABLED
+    return status
 
 
 def _now() -> str:
@@ -126,11 +172,122 @@ def _log(conn, row_id: int | None, network: str, ip: str, action: str, detail: s
 
 
 # ================= 观测数据与对账 =================
+def managed_device_ips(network: str | None = None) -> dict[str, set[str]]:
+    """各网络「网络与设备列表」中已纳管设备的 IP 集合。
+
+    用于忽略旧快照残留、但设备已不在网络设备列表中的解析数据（如同一台设备旧管理 IP 的快照）。
+    """
+    sql = """SELECT n.name AS network_name, d.ip AS ip
+             FROM devices d
+             JOIN network_devices nd ON nd.device_id = d.id
+             JOIN networks n ON n.id = nd.network_id
+             WHERE COALESCE(d.ip, '') <> ''"""
+    params: list[Any] = []
+    if network:
+        sql += " AND n.name = ?"
+        params.append(network)
+    out: dict[str, set[str]] = {}
+    for r in db.query(sql, params):
+        out.setdefault(r["network_name"], set()).add((r.get("ip") or "").strip())
+    return out
+
+
+def _device_allowed(managed: dict[str, set[str]], network: str, device_ip: str) -> bool:
+    """网络有已纳管设备时，只接受这些设备上报的快照数据；网络未配置设备时不做限制。"""
+    allowed = managed.get(network)
+    if not allowed:
+        return True
+    return (device_ip or "").strip() in allowed
+
+
+def detected_gateways(network: str | None = None) -> dict[tuple[str, str], dict[str, Any]]:
+    """从已纳管设备的直连路由与 ARP Interface 表项识别 VLAN 接口子网网关。
+
+    返回 {(网络, 网关IP): {"device_ip", "interface", "vpn_instance", "mac", "cidr", "cidr_list"}}。
+    """
+    managed = managed_device_ips(network)
+    net_sql = " WHERE network_name = ?" if network else ""
+    params: tuple[Any, ...] = (network,) if network else ()
+    out: dict[tuple[str, str], dict[str, Any]] = {}
+    for r in db.query("SELECT network_name, device_ip, dest_network, mask, proto, next_hop, interface FROM route_table" + net_sql,
+                      params):
+        if not _device_allowed(managed, r["network_name"], r.get("device_ip") or ""):
+            continue
+        if (r.get("proto") or "").strip().lower() != "direct":
+            continue
+        mask = str(r.get("mask") or "").strip()
+        if not mask.isdigit() or int(mask) >= 32:
+            continue
+        gw = (r.get("next_hop") or "").strip()
+        if not is_valid_ipv4(gw) or gw == "127.0.0.1":
+            continue
+        try:
+            cidr = str(ipaddress.ip_network(f"{r.get('dest_network')}/{mask}", strict=False))
+        except ValueError:
+            continue
+        info = out.setdefault((r["network_name"], gw), {
+            "device_ip": (r.get("device_ip") or "").strip(), "interface": (r.get("interface") or "").strip(),
+            "vpn_instance": "", "mac": "", "cidr": cidr, "cidr_list": [],
+        })
+        if cidr not in info["cidr_list"]:
+            info["cidr_list"].append(cidr)
+    # ARP Interface 表项补充 VLAN 接口名 / MAC / VPN 实例（直连路由缺失时也可识别）
+    for r in db.query("SELECT network_name, device_ip, ip_address, mac_address, interface, vpn_instance, type FROM arp_table" + net_sql,
+                      params):
+        if not _device_allowed(managed, r["network_name"], r.get("device_ip") or ""):
+            continue
+        if (r.get("type") or "").strip().lower() != "interface":
+            continue
+        iface = (r.get("interface") or "").strip()
+        low = iface.lower()
+        if not (low.startswith("vlan") or "vlan-interface" in low or low.startswith("vl")):
+            continue
+        ip = (r.get("ip_address") or "").strip()
+        if not is_valid_ipv4(ip):
+            continue
+        info = out.setdefault((r["network_name"], ip), {
+            "device_ip": (r.get("device_ip") or "").strip(), "interface": iface,
+            "vpn_instance": "", "mac": "", "cidr": "", "cidr_list": [],
+        })
+        if not info.get("interface"):
+            info["interface"] = iface
+        if not info.get("mac"):
+            info["mac"] = normalize_mac(r.get("mac_address") or "")
+        if not info.get("vpn_instance"):
+            info["vpn_instance"] = (r.get("vpn_instance") or "").strip()
+    return out
+
+
+def auto_reserved_ips(network: str | None = None) -> dict[tuple[str, str], str]:
+    """由 VLAN 接口子网（直连路由）推导的保留地址：网络地址与广播地址。"""
+    managed = managed_device_ips(network)
+    net_sql = " WHERE network_name = ?" if network else ""
+    params: tuple[Any, ...] = (network,) if network else ()
+    out: dict[tuple[str, str], str] = {}
+    for r in db.query("SELECT network_name, device_ip, dest_network, mask, proto FROM route_table" + net_sql, params):
+        if not _device_allowed(managed, r["network_name"], r.get("device_ip") or ""):
+            continue
+        if (r.get("proto") or "").strip().lower() != "direct":
+            continue
+        mask = str(r.get("mask") or "").strip()
+        if not mask.isdigit() or int(mask) >= 31:
+            continue
+        try:
+            sub = ipaddress.ip_network(f"{r.get('dest_network')}/{mask}", strict=False)
+        except ValueError:
+            continue
+        net_name = r["network_name"]
+        out.setdefault((net_name, str(sub.network_address)), f"VLAN接口子网 {sub} 网络地址（保留）")
+        out.setdefault((net_name, str(sub.broadcast_address)), f"VLAN接口子网 {sub} 广播地址（保留）")
+    return out
+
+
 def observed_map(network: str | None = None) -> dict[tuple[str, str], dict[str, str]]:
     """从已解析快照数据（ARP / 设备资产 / LLDP）汇总观测到的 IP->MAC/主机名。"""
     net_sql = " WHERE network_name = ?" if network else ""
     params: tuple[Any, ...] = (network,) if network else ()
     obs: dict[tuple[str, str], dict[str, str]] = {}
+    managed = managed_device_ips(network)
     try:
         attached_ips = {
             r["ip"] for r in db.query("SELECT ip FROM devices WHERE COALESCE(parent_ip, '') <> ''")
@@ -150,13 +307,48 @@ def observed_map(network: str | None = None) -> dict[tuple[str, str], dict[str, 
         if hostname and not item["hostname"]:
             item["hostname"] = hostname
 
-    for r in db.query("SELECT network_name, ip_address, mac_address FROM arp_table" + net_sql, params):
+    for r in db.query("SELECT network_name, device_ip, ip_address, mac_address FROM arp_table" + net_sql, params):
+        if not _device_allowed(managed, r["network_name"], r.get("device_ip") or ""):
+            continue
         add(r["network_name"], r["ip_address"], normalize_mac(r.get("mac_address") or ""))
     for r in db.query("SELECT network_name, device_ip, hostname FROM device_assets" + net_sql, params):
+        if not _device_allowed(managed, r["network_name"], r.get("device_ip") or ""):
+            continue
         add(r["network_name"], r["device_ip"], "", (r.get("hostname") or "").strip())
     for r in db.query("SELECT network_name, remote_ip, remote_device_name FROM lldp_neighbors" + net_sql, params):
         add(r["network_name"], r["remote_ip"], "", (r.get("remote_device_name") or "").strip())
     return obs
+
+
+def observed_bindings(network: str | None = None) -> dict[tuple[str, str], dict[str, list[str]]]:
+    """从 ARP 表汇总每个 IP 观测到的全部 MAC 及其上报设备：{(网络, IP): {MAC: [设备 IP...]}}。
+
+    用于判定“一个 IP 绑定多个 MAC”与“多个 IP 绑定同一 MAC”。
+    """
+    net_sql = " WHERE network_name = ?" if network else ""
+    params: tuple[Any, ...] = (network,) if network else ()
+    managed = managed_device_ips(network)
+    try:
+        attached_ips = {
+            r["ip"] for r in db.query("SELECT ip FROM devices WHERE COALESCE(parent_ip, '') <> ''")
+        }
+    except Exception:  # noqa: BLE001
+        attached_ips = set()
+    bindings: dict[tuple[str, str], dict[str, list[str]]] = {}
+    for r in db.query("SELECT network_name, device_ip, ip_address, mac_address FROM arp_table" + net_sql, params):
+        if not _device_allowed(managed, r["network_name"], r.get("device_ip") or ""):
+            continue
+        ip = (r["ip_address"] or "").strip()
+        if not is_valid_ipv4(ip) or ip in ("0.0.0.0", "255.255.255.255") or ip in attached_ips:
+            continue
+        mac = normalize_mac(r.get("mac_address") or "")
+        if not mac or mac == _BROADCAST_MAC:
+            continue
+        devs = bindings.setdefault((r["network_name"], ip), {}).setdefault(mac, [])
+        dev = (r.get("device_ip") or "").strip()
+        if dev and dev not in devs:
+            devs.append(dev)
+    return bindings
 
 
 def _enabled_infos(network: str | None = None) -> list[dict[str, Any]]:
@@ -271,6 +463,9 @@ def _subnet_stats(network: str | None = None) -> list[dict[str, Any]]:
                       (network,) if network else ())
     # 占用判定以设备快照观测为准：登记（导入参考）只有在快照中观测到才算占用
     obs_map = observed_map(network)
+    bindings = observed_bindings(network)
+    auto_gw = detected_gateways(network)
+    auto_res = auto_reserved_ips(network)
     result: list[dict[str, Any]] = []
     for row in subnets:
         try:
@@ -288,10 +483,31 @@ def _subnet_stats(network: str | None = None) -> list[dict[str, Any]]:
                     gateway_set.add(gateway_ip)
             except ValueError:
                 pass
+        # 自动识别 VLAN 接口子网网关与子网网络/广播保留地址（来自已纳管设备快照）
+        for (net_k, gw_ip) in auto_gw:
+            if net_k != row["network_name"] or not is_valid_ipv4(gw_ip):
+                continue
+            try:
+                gw_obj = ipaddress.IPv4Address(gw_ip)
+            except ValueError:
+                continue
+            if gw_obj in net and gw_obj not in (net.network_address, net.broadcast_address):
+                gateway_set.add(gw_ip)
+        auto_reserved: set[str] = set()
+        for (net_k, r_ip) in auto_res:
+            if net_k != row["network_name"] or not is_valid_ipv4(r_ip):
+                continue
+            try:
+                r_obj = ipaddress.IPv4Address(r_ip)
+            except ValueError:
+                continue
+            if r_obj in net and r_obj not in (net.network_address, net.broadcast_address):
+                auto_reserved.add(r_ip)
         alloc: set[str] = set()
         reserved_led: set[str] = set()
         observed: set[str] = set()
         registered: set[str] = set()
+        disabled: set[str] = set()
         ledger_ips: set[str] = set()
         for r in ledger:
             if r["network_name"] != row["network_name"]:
@@ -307,6 +523,12 @@ def _subnet_stats(network: str | None = None) -> list[dict[str, Any]]:
             snap_seen = bool(obs_item.get("mac") or obs_item.get("hostname")
                              or r.get("observed_mac") or r.get("observed_hostname"))
             st = r["status"]
+            obs_macs = sorted(bindings.get((r["network_name"], ip)) or {})
+            # 绑定禁用占位 MAC 的 IP 单独归类，不计入占用/观测（网关与保留地址优先）
+            if st != STATUS_RESERVED and is_disabled_binding(
+                    r.get("mac_address") or "", obs_macs, r.get("observed_mac") or ""):
+                disabled.add(ip)
+                continue
             if st == STATUS_ALLOCATED:
                 alloc.add(ip)
             elif st == STATUS_RESERVED:
@@ -331,21 +553,31 @@ def _subnet_stats(network: str | None = None) -> list[dict[str, Any]]:
                 continue
             ip_obj = ipaddress.IPv4Address(ip)
             if ip_obj in net and ip_obj not in (net.network_address, net.broadcast_address):
-                observed.add(ip)
-        reserved_cfg_only = reserved_cfg - gateway_set
+                obs_macs = sorted(bindings.get((net_k, ip)) or {})
+                if is_disabled_binding("", obs_macs, item.get("mac") or ""):
+                    disabled.add(ip)
+                else:
+                    observed.add(ip)
+        reserved_cfg_only = (reserved_cfg | auto_reserved) - gateway_set
         reserved_union = reserved_cfg_only | reserved_led
         # 网关/保留地址优先归类，不重复计算为占用、观测或登记
         hold_union = gateway_set | reserved_union
-        alloc_eff = alloc - hold_union
+        disabled_eff = disabled - hold_union
+        alloc_eff = alloc - hold_union - disabled_eff
         allocated_cnt = len(alloc_eff)
         gateway_cnt = len(gateway_set)
-        reserved_cnt = len(reserved_union)
-        observed_cnt = len(observed - hold_union - alloc_eff - registered)
-        registered_cnt = len(registered - hold_union - alloc_eff - observed)
-        free = max(usable - allocated_cnt - gateway_cnt - reserved_cnt - observed_cnt - registered_cnt, 0)
+        # 网络地址与广播地址本身不在 hosts 内，作为保留地址计入展示统计（不占用可用主机数）
+        reserved_boundary = 2 if net.prefixlen <= 30 else 0
+        reserved_cnt = len(reserved_union) + reserved_boundary
+        disabled_cnt = len(disabled_eff)
+        observed_cnt = len(observed - hold_union - alloc_eff - registered - disabled_eff)
+        registered_cnt = len(registered - hold_union - alloc_eff - observed - disabled_eff)
+        free = max(usable - allocated_cnt - gateway_cnt - len(reserved_union) - observed_cnt - registered_cnt
+                   - disabled_cnt, 0)
         result.append(_subnet_public(row, {
             "usable_total": usable, "allocated": allocated_cnt, "reserved": reserved_cnt,
-            "gateway": gateway_cnt, "observed": observed_cnt, "registered": registered_cnt, "free": free,
+            "gateway": gateway_cnt, "observed": observed_cnt, "registered": registered_cnt,
+            "disabled": disabled_cnt, "free": free,
             "utilization": round((allocated_cnt + observed_cnt) / max(usable, 1) * 100, 1),
             "_net": net, "_enabled": bool(row["enabled"]),
         }))
@@ -552,8 +784,32 @@ def compute_conflicts(network: str | None = None) -> list[dict[str, Any]]:
     infos = _enabled_infos(network)
     rows = db.query("SELECT * FROM ip_addresses" + (" WHERE network_name = ?" if network else ""),
                     (network,) if network else ())
+    bindings = observed_bindings(network)
+    auto_gw = detected_gateways(network)
+    auto_res = auto_reserved_ips(network)
     conflicts: list[dict[str, Any]] = []
-    mac_groups: dict[tuple[str, str], list[dict[str, Any]]] = {}
+    row_by_key = {(r["network_name"], r["ip_address"]): r for r in rows}
+    def _meaningful_name(name: str) -> str:
+        s = (name or "").strip()
+        return "" if s.lower() in ("", "unknown", "-", "none", "null") else s
+
+    dev_names: dict[tuple[str, str], str] = {}
+    for r in db.query("SELECT network_name, device_ip, hostname FROM device_assets"
+                      + (" WHERE network_name = ?" if network else ""), (network,) if network else ()):
+        host = _meaningful_name(r.get("hostname") or "")
+        if host:
+            dev_names[(r["network_name"], (r.get("device_ip") or "").strip())] = host
+    # 快照未包含版本/配置段时设备名可能是 Unknown，此时回退到设备列表中的名称
+    for r in db.query(
+            """SELECT n.name AS network_name, d.ip AS device_ip, d.name AS device_name
+               FROM devices d JOIN network_devices nd ON nd.device_id = d.id
+               JOIN networks n ON n.id = nd.network_id"""
+            + (" WHERE n.name = ?" if network else ""), (network,) if network else ()):
+        key = (r["network_name"], (r.get("device_ip") or "").strip())
+        if key not in dev_names:
+            name = _meaningful_name(r.get("device_name") or "")
+            if name and name != key[1]:
+                dev_names[key] = name
 
     def add(c_type: str, row: dict[str, Any], message: str, subnet_id: int | None = None) -> None:
         label, severity = CONFLICT_META[c_type]
@@ -566,34 +822,67 @@ def compute_conflicts(network: str | None = None) -> list[dict[str, Any]]:
             "owner": row.get("owner") or "", "org": row.get("org") or "", "message": message,
         })
 
+    def mac_detail(net_name: str, mac: str, devs: list[str]) -> str:
+        labels = []
+        for dev in devs[:3]:
+            host = dev_names.get((net_name, dev), "")
+            labels.append(f"{dev}[{host}]" if host else dev)
+        return f"{format_mac(mac)}（{'、'.join(labels) or '未知设备'}）"
+
+    def synthetic(net_name: str, ip: str, observed_mac: str = "") -> dict[str, Any]:
+        return {"id": None, "network_name": net_name, "ip_address": ip, "mac_address": "",
+                "observed_mac": observed_mac, "observed_hostname": "", "owner": "", "org": "",
+                "subnet_id": None}
+
+    def subnet_of(net_name: str, ip: str, row: dict[str, Any] | None = None) -> int | None:
+        info = _find_info(net_name, ip, infos) if is_valid_ipv4(ip) else None
+        return info["row"]["id"] if info else (row or {}).get("subnet_id")
+
+    def multi_mac_message(net_name: str, macs: dict[str, list[str]]) -> str:
+        return (f"该 IP 在快照中绑定到 {len(macs)} 个不同 MAC："
+                + "；".join(mac_detail(net_name, m, macs[m]) for m in sorted(macs)))
+
     for r in rows:
         ip = r["ip_address"]
+        net_name = r["network_name"]
         status = r["status"]
-        info = _find_info(r["network_name"], ip, infos) if is_valid_ipv4(ip) else None
+        info = _find_info(net_name, ip, infos) if is_valid_ipv4(ip) else None
         subnet_id = info["row"]["id"] if info else r.get("subnet_id")
+        key = (net_name, ip)
+        is_auto_gw = key in auto_gw
+        is_auto_res = key in auto_res
+        obs = bindings.get((net_name, ip)) or {}
+        obs_macs = sorted(obs)
+        if len(obs_macs) > 1:
+            add("multi_mac", r, multi_mac_message(net_name, obs), subnet_id)
+        disabled = is_disabled_binding(r.get("mac_address") or "", obs_macs, r.get("observed_mac") or "")
         if status in (STATUS_ALLOCATED, STATUS_REGISTERED, STATUS_RESERVED):
-            if info and info["gateway"] == ip and status == STATUS_ALLOCATED:
+            if status == STATUS_ALLOCATED and ((info and info["gateway"] == ip) or is_auto_gw):
                 add("gateway_in_use", r, "网关地址被登记为已分配", subnet_id)
             if r.get("mac_address") and r.get("observed_mac") and r["mac_address"] != r["observed_mac"]:
                 ack = _parse_ack(r.get("conflict_ack"))
                 sig = f"{normalize_mac(r['mac_address'])}|{normalize_mac(r['observed_mac'])}"
                 if ack.get("mac_mismatch") != sig:
                     add("mac_mismatch", r, f"登记 MAC {format_mac(r['mac_address'])} 与快照观测 {format_mac(r['observed_mac'])} 不一致", subnet_id)
-            if r.get("mac_address"):
-                mac_groups.setdefault((r["network_name"], r["mac_address"]), []).append(r)
-            has_subnets = any(i["row"]["network_name"] == r["network_name"] for i in infos)
+            has_subnets = any(i["row"]["network_name"] == net_name for i in infos)
             if has_subnets and not info:
                 add("out_of_subnet", r, "IP 不属于任何已配置网段", subnet_id)
         elif status == STATUS_OBSERVED:
-            obs_text = format_mac(r.get("observed_mac") or "") or (r.get("observed_hostname") or "-")
-            add("unregistered", r, f"快照观测到在用（{obs_text}），尚未登记归属", subnet_id)
+            # 禁用占位 MAC、VLAN 接口网关与子网保留地址均不提示未登记归属
+            if not disabled and not is_auto_gw and not is_auto_res:
+                obs_text = format_mac(r.get("observed_mac") or "") or (r.get("observed_hostname") or "-")
+                add("unregistered", r, f"快照观测到在用（{obs_text}），尚未登记归属", subnet_id)
         elif status == STATUS_FREE and (r.get("observed_mac") or r.get("observed_hostname")):
-            add("observed_on_free", r, "台账状态为空闲，但快照仍观测到在用", subnet_id)
-    for (net_name, mac), group in mac_groups.items():
-        if len(group) > 1:
-            ips = [g["ip_address"] for g in group]
-            for r in group:
-                add("duplicate_mac", r, f"MAC {format_mac(mac)} 绑定了多个 IP：{', '.join(ips)}", r.get("subnet_id"))
+            if not disabled and not is_auto_gw and not is_auto_res:
+                add("observed_on_free", r, "台账状态为空闲，但快照仍观测到在用", subnet_id)
+
+    # 台账尚无记录、但快照已观测到且落在已配置网段内的 IP
+    for (net_name, ip), macs in bindings.items():
+        if (net_name, ip) in row_by_key or not _find_info(net_name, ip, infos):
+            continue
+        obs_macs = sorted(macs)
+        if len(obs_macs) > 1:
+            add("multi_mac", synthetic(net_name, ip, obs_macs[0]), multi_mac_message(net_name, macs), subnet_of(net_name, ip))
     return conflicts
 
 
@@ -608,7 +897,7 @@ def _parse_ack(raw: Any) -> dict[str, str]:
 
 
 def resolve_conflict(ip_id: int, action: str, operator: str = "") -> dict[str, Any]:
-    """处理台账冲突：可按用户选择采纳快照观测值或保留登记值、保留/解除重复 MAC 绑定。"""
+    """处理台账冲突：可按用户选择采纳快照观测值或保留登记值（忽略本次观测差异）。"""
     row = _get_row(ip_id)
     network, ip = row["network_name"], row["ip_address"]
     reg_mac = normalize_mac(row.get("mac_address") or "")
@@ -620,7 +909,6 @@ def resolve_conflict(ip_id: int, action: str, operator: str = "") -> dict[str, A
             raise ValueError("该 IP 当前没有快照观测 MAC，无法采纳")
         if obs_mac == reg_mac:
             raise ValueError("登记 MAC 与快照观测 MAC 已一致")
-        _check_mac_conflict(network, obs_mac, exclude_ip=ip)
         with db.session() as conn:
             conn.execute("UPDATE ip_addresses SET mac_address=?, conflict_ack='', updated_by=?, updated_at=? WHERE id=?",
                          (obs_mac, operator, now, ip_id))
@@ -645,42 +933,6 @@ def resolve_conflict(ip_id: int, action: str, operator: str = "") -> dict[str, A
                  operator)
         return {"ok": True, "ip_address": ip, "message": f"已保留登记 MAC {format_mac(reg_mac)}，忽略本次快照观测差异"}
 
-    if action == "keep_only_this_mac":
-        if not reg_mac:
-            raise ValueError("该 IP 未登记 MAC")
-        others = db.query("SELECT * FROM ip_addresses WHERE network_name = ? AND mac_address = ? AND id <> ?",
-                          (network, reg_mac, ip_id))
-        with db.session() as conn:
-            for o in others:
-                conn.execute("UPDATE ip_addresses SET mac_address='', conflict_ack='', updated_by=?, updated_at=? WHERE id=?",
-                             (operator, now, o["id"]))
-                _log(conn, o["id"], network, o["ip_address"], "unbind",
-                     f"冲突处理：MAC {format_mac(reg_mac)} 保留给 {ip}，本 IP 解除绑定", operator)
-                sync_mapping_from_ledger(
-                    conn, network, o["ip_address"], mac_address="",
-                    owner=o.get("owner") or "", org=o.get("org") or "", phone=o.get("phone") or "",
-                    note=o.get("note") or "", operator=operator, now=now,
-                )
-            if others:
-                _log(conn, ip_id, network, ip, "update",
-                     f"冲突处理：保留本 IP 与 MAC {format_mac(reg_mac)} 的绑定，解除其他 {len(others)} 个 IP 的绑定", operator)
-        return {"ok": True, "ip_address": ip,
-                "message": f"已保留 {ip} 的 MAC 绑定" + (f"，解除其他 {len(others)} 个 IP 的绑定" if others else "")}
-
-    if action == "unbind_this_mac":
-        if not reg_mac:
-            raise ValueError("该 IP 未登记 MAC")
-        with db.session() as conn:
-            conn.execute("UPDATE ip_addresses SET mac_address='', conflict_ack='', updated_by=?, updated_at=? WHERE id=?",
-                         (operator, now, ip_id))
-            _log(conn, ip_id, network, ip, "unbind",
-                 f"冲突处理：解除本 IP 的 MAC 绑定（原 MAC {format_mac(reg_mac)}）", operator)
-            sync_mapping_from_ledger(
-                conn, network, ip, mac_address="", owner=row.get("owner") or "", org=row.get("org") or "",
-                phone=row.get("phone") or "", note=row.get("note") or "", operator=operator, now=now,
-            )
-        return {"ok": True, "ip_address": ip, "message": f"已解除 {ip} 的 MAC 绑定"}
-
     raise ValueError("不支持的冲突处理动作")
 
 
@@ -697,10 +949,11 @@ def summary() -> dict[str, Any]:
     gateway = sum(s.get("gateway", 0) for s in subs)
     observed = sum(s["observed"] for s in subs)
     registered = sum(s.get("registered", 0) for s in subs)
+    disabled = sum(s.get("disabled", 0) for s in subs)
     free = sum(s["free"] for s in subs)
     return {
         "subnet_count": len(subs), "total_ips": total, "allocated": allocated, "reserved": reserved,
-        "gateway": gateway, "observed": observed, "registered": registered, "free": free,
+        "gateway": gateway, "observed": observed, "registered": registered, "disabled": disabled, "free": free,
         "utilization": round((allocated + observed) / max(total, 1) * 100, 1),
         "conflicts": len(errors) + len(warnings), "error_count": len(errors),
         "warning_count": len(warnings), "unregistered": unregistered,
@@ -719,6 +972,9 @@ def _entry_from_row(row: dict[str, Any] | None, subnet: dict[str, Any] | None, n
         "subnet_name": (subnet or {}).get("name", ""), "subnet_cidr": (subnet or {}).get("cidr", ""),
         "subnet_gateway": (subnet or {}).get("gateway", "") or "",
         "ip_address": ip, "status": status, "status_label": STATUS_LABELS.get(status, status),
+        "ledger_status": status, "observed_macs": [],
+        "vlan_cidr": "", "vlan_interface": "", "vlan_id": "", "vlan_vrf": "",
+        "vlan_gateway": "", "vlan_device": "",
         "mac_address": mac, "mac_display": format_mac(mac) if mac else "",
         "hostname": (row or {}).get("hostname") or "", "owner": (row or {}).get("owner") or "",
         "org": (row or {}).get("org") or "", "phone": (row or {}).get("phone") or "",
@@ -732,7 +988,57 @@ def _entry_from_row(row: dict[str, Any] | None, subnet: dict[str, Any] | None, n
         "updated_at": (row or {}).get("updated_at") or "", "updated_by": (row or {}).get("updated_by") or "",
         "conflict_types": [], "conflict_messages": [], "has_conflict": False,
     }
+    entry.update(_expiry_fields((row or {}).get("expires_at") or ""))
     return entry
+
+
+def _norm_expiry(value: str) -> str:
+    text = (value or "").strip()
+    if not text:
+        return ""
+    for fmt in ("%Y-%m-%d %H:%M:%S", "%Y-%m-%d"):
+        try:
+            return datetime.datetime.strptime(text[:19] if fmt.endswith("%S") else text[:10], fmt).strftime(
+                "%Y-%m-%d %H:%M:%S")
+        except ValueError:
+            continue
+    return text[:19]
+
+
+def _emit_ip_event(action: str, entry: dict[str, Any], operator: str = "") -> None:
+    """把 IP 生命周期动作推送到 Webhook（未订阅 IP 事件时自动跳过）。"""
+    try:
+        from . import webhook
+
+        webhook.send_event("ip", {
+            "action": action, "network": entry.get("network_name"), "ip": entry.get("ip_address"),
+            "status": entry.get("status"), "owner": entry.get("owner"), "org": entry.get("org"),
+            "expires_at": entry.get("expires_at"), "operator": operator,
+        })
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def _expiry_fields(expires_at: str) -> dict[str, Any]:
+    """把到期时间转换为剩余天数/是否临期/是否过期，便于台账与回收建议统一展示。"""
+    text = (expires_at or "").strip()
+    if not text:
+        return {"expires_at": "", "expires_in_days": None, "expiring": False, "expired": False}
+    try:
+        dt = datetime.datetime.strptime(text[:19], "%Y-%m-%d %H:%M:%S")
+    except ValueError:
+        try:
+            dt = datetime.datetime.strptime(text[:10], "%Y-%m-%d")
+        except ValueError:
+            return {"expires_at": text, "expires_in_days": None, "expiring": False, "expired": False}
+    delta = dt - datetime.datetime.now()
+    days = int(delta.total_seconds() // 86400)
+    return {
+        "expires_at": text,
+        "expires_in_days": days,
+        "expiring": 0 <= days <= 30,
+        "expired": delta.total_seconds() < 0,
+    }
 
 
 def _attach_observed(entry: dict[str, Any], obs: dict[tuple[str, str], dict[str, str]]) -> None:
@@ -744,6 +1050,96 @@ def _attach_observed(entry: dict[str, Any], obs: dict[tuple[str, str], dict[str,
         entry["observed_mac_display"] = format_mac(item["mac"])
     if not entry["observed_hostname"] and item.get("hostname"):
         entry["observed_hostname"] = item["hostname"]
+
+
+def _apply_binding_state(entry: dict[str, Any], bindings: dict[tuple[str, str], dict[str, list[str]]]) -> None:
+    """补充快照观测到的全部 MAC，并在绑定禁用占位 MAC 时把展示状态改为“已禁用”。"""
+    obs = bindings.get((entry["network_name"], entry["ip_address"])) or {}
+    macs = sorted(obs)
+    entry["observed_macs"] = [format_mac(m) for m in macs]
+    entry["ledger_status"] = entry["status"]
+    if entry["status"] == STATUS_RESERVED:
+        return
+    if is_disabled_binding(entry.get("mac_address") or "", macs, entry.get("observed_mac") or ""):
+        entry["status"] = STATUS_DISABLED
+        entry["status_label"] = STATUS_LABELS[STATUS_DISABLED]
+
+
+def _vlan_segments(auto_gw: dict[tuple[str, str], dict[str, Any]]) -> dict[str, list[dict[str, Any]]]:
+    """把识别出的 VLAN 接口网关展开为子网段列表：{网络: [{net, cidr, gateway, interface, vlan_id, vpn_instance}]}。"""
+    segs: dict[str, list[dict[str, Any]]] = {}
+    for (net_name, gw_ip), info in auto_gw.items():
+        cidrs = info.get("cidr_list") or ([info["cidr"]] if info.get("cidr") else [])
+        iface = (info.get("interface") or "").strip()
+        m = re.search(r"(\d+)", iface)
+        vlan_id = m.group(1) if m else ""
+        for cidr in cidrs:
+            try:
+                net_obj = ipaddress.ip_network(cidr, strict=False)
+            except ValueError:
+                continue
+            if net_obj.prefixlen >= 32:
+                continue
+            segs.setdefault(net_name, []).append({
+                "net": net_obj, "cidr": cidr, "gateway": gw_ip, "interface": iface,
+                "vlan_id": vlan_id, "vpn_instance": (info.get("vpn_instance") or "").strip(),
+                "device_ip": (info.get("device_ip") or "").strip(),
+            })
+    return segs
+
+
+def _apply_vlan_segment_state(entry: dict[str, Any], segs: dict[str, list[dict[str, Any]]]) -> None:
+    """标注 IP 所属的 VLAN 接口子网（子网范围、VLAN 接口/ID、VRF、网关）。"""
+    ip = entry.get("ip_address") or ""
+    if not is_valid_ipv4(ip):
+        return
+    try:
+        ip_obj = ipaddress.IPv4Address(ip)
+    except ValueError:
+        return
+    best = None
+    for seg in segs.get(entry.get("network_name") or "", []):
+        if ip_obj in seg["net"] and (best is None or seg["net"].prefixlen > best["net"].prefixlen):
+            best = seg
+    if not best:
+        return
+    entry["vlan_cidr"] = best["cidr"]
+    entry["vlan_interface"] = best["interface"]
+    entry["vlan_id"] = best["vlan_id"]
+    entry["vlan_vrf"] = best["vpn_instance"]
+    entry["vlan_gateway"] = best["gateway"]
+    entry["vlan_device"] = best["device_ip"]
+
+
+def _apply_auto_infra_state(entry: dict[str, Any], auto_gw: dict[tuple[str, str], dict[str, Any]],
+                            auto_res: dict[tuple[str, str], str]) -> None:
+    """把 VLAN 接口子网网关与子网网络/广播地址展示为保留/网关（已分配记录保持原样）。"""
+    if entry.get("ledger_status") == STATUS_ALLOCATED:
+        return
+    key = (entry["network_name"], entry["ip_address"])
+    gw = auto_gw.get(key)
+    if gw:
+        interface = (gw.get("interface") or "").strip()
+        cidr = (gw.get("cidr") or "").strip()
+        detail = "，".join(x for x in (interface, cidr) if x)
+        entry["status"] = STATUS_RESERVED
+        entry["status_label"] = STATUS_LABELS[STATUS_RESERVED]
+        entry["ledger_status"] = STATUS_RESERVED
+        entry["source"] = "auto"
+        entry["source_label"] = SOURCE_LABELS["auto"]
+        entry["purpose"] = f"VLAN接口网关（{detail}）" if detail else "VLAN接口网关"
+        entry["is_gateway"] = True
+        entry["gateway_interface"] = interface
+        entry["gateway_device"] = gw.get("device_ip") or ""
+        return
+    reason = auto_res.get(key)
+    if reason:
+        entry["status"] = STATUS_RESERVED
+        entry["status_label"] = STATUS_LABELS[STATUS_RESERVED]
+        entry["ledger_status"] = STATUS_RESERVED
+        entry["source"] = "auto"
+        entry["source_label"] = SOURCE_LABELS["auto"]
+        entry["purpose"] = reason
 
 
 def list_ips(network: str = "", subnet_id: int | None = None, status: str = "", q: str = "",
@@ -763,6 +1159,10 @@ def list_ips(network: str = "", subnet_id: int | None = None, status: str = "", 
             (effective_network,) if effective_network else (),
         )
     obs = observed_map(effective_network or None)
+    bindings = observed_bindings(effective_network or None)
+    auto_gw = detected_gateways(effective_network or None)
+    auto_res = auto_reserved_ips(effective_network or None)
+    vlan_segs = _vlan_segments(auto_gw)
     ledger = db.query("SELECT * FROM ip_addresses" + (" WHERE network_name = ?" if effective_network else ""),
                       (effective_network,) if effective_network else ())
     ledger_map = {(r["network_name"], r["ip_address"]): r for r in ledger}
@@ -789,6 +1189,7 @@ def list_ips(network: str = "", subnet_id: int | None = None, status: str = "", 
             if entry["status"] == STATUS_FREE and ip in reserved:
                 entry["status"] = STATUS_RESERVED
                 entry["status_label"] = STATUS_LABELS[STATUS_RESERVED]
+                entry["ledger_status"] = STATUS_RESERVED
                 entry["source"] = "auto"
                 entry["source_label"] = SOURCE_LABELS["auto"]
                 entry["purpose"] = entry["purpose"] or ("网关地址" if ip == gateway else "网段保留地址")
@@ -811,6 +1212,9 @@ def list_ips(network: str = "", subnet_id: int | None = None, status: str = "", 
             _attach_observed(entry, obs)
             entries.append(entry)
     for e in entries:
+        _apply_binding_state(e, bindings)
+        _apply_auto_infra_state(e, auto_gw, auto_res)
+        _apply_vlan_segment_state(e, vlan_segs)
         for c in conflict_map.get((e["network_name"], e["ip_address"]), []):
             e["conflict_types"].append(c["type"])
             e["conflict_messages"].append(c["message"])
@@ -846,6 +1250,33 @@ def list_ips(network: str = "", subnet_id: int | None = None, status: str = "", 
     return {"items": items, "total": total, "page": page, "page_size": page_size}
 
 
+def expiring_ips(days: int = 30, network: str = "") -> dict[str, Any]:
+    """列出临期/已过期的分配与保留地址，并给出续用或回收建议。"""
+    days = max(0, min(int(days or 30), 365))
+    limit = (datetime.datetime.now() + datetime.timedelta(days=days)).strftime("%Y-%m-%d %H:%M:%S")
+    sql = "SELECT * FROM ip_addresses WHERE COALESCE(expires_at, '') <> '' AND expires_at <= ?"
+    params: list[Any] = [limit]
+    if network:
+        sql += " AND network_name = ?"
+        params.append(network)
+    rows = db.query(sql + " ORDER BY expires_at", params)
+    items: list[dict[str, Any]] = []
+    counts = {"expired": 0, "expiring": 0}
+    for r in rows:
+        if r["status"] not in (STATUS_ALLOCATED, STATUS_RESERVED):
+            continue
+        info, _ = _find_covering(r["network_name"], r["ip_address"])
+        entry = _entry_from_row(r, info["row"] if info else None, r["network_name"], r["ip_address"])
+        if entry["expired"]:
+            counts["expired"] += 1
+            entry["suggestion"] = "已过期，建议确认后回收"
+        else:
+            counts["expiring"] += 1
+            entry["suggestion"] = "即将到期，建议确认是否续用"
+        items.append(entry)
+    return {"items": items, "total": len(items), "days": days, **counts}
+
+
 def get_ip_detail(ip_id: int) -> dict[str, Any]:
     row = db.query_one("SELECT * FROM ip_addresses WHERE id = ?", (ip_id,))
     if not row:
@@ -853,6 +1284,10 @@ def get_ip_detail(ip_id: int) -> dict[str, Any]:
     subnet = db.query_one("SELECT * FROM ip_subnets WHERE id = ?", (row["subnet_id"],)) if row.get("subnet_id") else None
     entry = _entry_from_row(row, subnet, row["network_name"], row["ip_address"])
     _attach_observed(entry, observed_map(row["network_name"]))
+    _apply_binding_state(entry, observed_bindings(row["network_name"]))
+    auto_gw = detected_gateways(row["network_name"])
+    _apply_auto_infra_state(entry, auto_gw, auto_reserved_ips(row["network_name"]))
+    _apply_vlan_segment_state(entry, _vlan_segments(auto_gw))
     for c in compute_conflicts(row["network_name"]):
         if c["ip_address"] == row["ip_address"]:
             entry["conflict_types"].append(c["type"])
@@ -898,25 +1333,19 @@ def _validate_usable_ip(network: str, ip: str, action: str = "分配",
     if info and ip in info["reserved"]:
         kind = "网关地址" if ip == info["gateway"] else "网段保留地址"
         raise ValueError(f"该 IP 为{kind}，不能{action}")
+    if network and (network, ip) in detected_gateways(network):
+        raise ValueError(f"该 IP 为 VLAN 接口子网网关地址，不能{action}")
+    if network and (network, ip) in auto_reserved_ips(network):
+        raise ValueError(f"该 IP 为 VLAN 接口子网保留地址（网络/广播），不能{action}")
     return info, info["row"] if info else None
 
 
-def _check_mac_conflict(network: str, mac: str, exclude_ip: str = "") -> None:
-    if not mac:
-        return
-    other = db.query_one(
-        "SELECT ip_address FROM ip_addresses WHERE network_name = ? AND mac_address = ? AND ip_address != ? AND status IN (?,?) LIMIT 1",
-        (network, mac, exclude_ip, STATUS_ALLOCATED, STATUS_RESERVED),
-    )
-    if other:
-        raise ValueError(f"该 MAC 已绑定到 IP {other['ip_address']}")
-
-
+@serialized
 def allocate_ip(network_name: str, ip_address: str, *, mac_address: str = "", hostname: str = "",
                 owner: str = "", org: str = "", phone: str = "", purpose: str = "", note: str = "",
                 source: str = "manual", request_id: int | None = None, operator: str = "",
                 history_detail: str = "", allow_out_of_subnet: bool = False,
-                assign_status: str = STATUS_ALLOCATED) -> dict[str, Any]:
+                assign_status: str = STATUS_ALLOCATED, expires_at: str = "") -> dict[str, Any]:
     network = (network_name or "").strip()
     ip = (ip_address or "").strip()
     if not _network_exists(network):
@@ -935,27 +1364,31 @@ def allocate_ip(network_name: str, ip_address: str, *, mac_address: str = "", ho
             raise ValueError(f"该 IP 已被分配（使用人：{existing.get('owner') or '-'}）")
         if existing["status"] == STATUS_RESERVED:
             raise ValueError("该 IP 已被保留，请先释放后再分配")
-    _check_mac_conflict(network, mac, exclude_ip=ip)
     now = _now()
+    expiry = _norm_expiry(expires_at)
     old_owner = (existing or {}).get("owner") or ""
     with db.session() as conn:
         if existing:
-            conn.execute(
+            cur = conn.execute(
                 """UPDATE ip_addresses SET subnet_id=?, status=?, mac_address=?, hostname=?, owner=?, org=?, phone=?,
-                   purpose=?, source=?, request_id=?, note=?, assigned_at=?, released_at='', updated_by=?, updated_at=? WHERE id=?""",
+                   purpose=?, source=?, request_id=?, note=?, assigned_at=?, released_at='', expires_at=?,
+                   updated_by=?, updated_at=?
+                   WHERE id=? AND status NOT IN (?,?)""",
                 (subnet["id"] if subnet else existing.get("subnet_id"), assign_status, mac, hostname.strip(),
                  owner.strip(), org.strip(), phone.strip(), purpose.strip(), source, request_id, note.strip(),
-                 now, operator, now, existing["id"]),
+                 now, expiry, operator, now, existing["id"], STATUS_ALLOCATED, STATUS_RESERVED),
             )
+            if cur.rowcount == 0:
+                raise ValueError("该 IP 状态已变化，请刷新后重试")
             row_id = existing["id"]
         else:
             cur = conn.execute(
                 """INSERT INTO ip_addresses(network_name, subnet_id, ip_address, status, mac_address, hostname, owner,
-                   org, phone, purpose, source, request_id, note, assigned_at, updated_by, created_at, updated_at)
-                   VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                   org, phone, purpose, source, request_id, note, assigned_at, expires_at, updated_by, created_at, updated_at)
+                   VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
                 (network, subnet["id"] if subnet else None, ip, assign_status, mac, hostname.strip(),
                  owner.strip(), org.strip(), phone.strip(), purpose.strip(), source, request_id, note.strip(),
-                 now, operator, now, now),
+                 now, expiry, operator, now, now),
             )
             row_id = cur.lastrowid
         if history_detail:
@@ -969,11 +1402,14 @@ def allocate_ip(network_name: str, ip_address: str, *, mac_address: str = "", ho
             conn, network, ip, mac_address=mac, owner=owner.strip(), org=org.strip(),
             phone=phone.strip(), note=note.strip(), operator=operator, now=now,
         )
-    return _entry_from_row(_get_row(row_id), subnet, network, ip)
+    entry = _entry_from_row(_get_row(row_id), subnet, network, ip)
+    _emit_ip_event("allocate" if assign_status == STATUS_ALLOCATED else "register", entry, operator)
+    return entry
 
 
+@serialized
 def reserve_ip(network_name: str, ip_address: str, *, owner: str = "", org: str = "", purpose: str = "",
-               note: str = "", operator: str = "") -> dict[str, Any]:
+               note: str = "", operator: str = "", expires_at: str = "") -> dict[str, Any]:
     network = (network_name or "").strip()
     ip = (ip_address or "").strip()
     if not _network_exists(network):
@@ -986,21 +1422,27 @@ def reserve_ip(network_name: str, ip_address: str, *, owner: str = "", org: str 
         if existing["status"] == STATUS_RESERVED:
             raise ValueError("该 IP 已是保留状态")
     now = _now()
+    expiry = _norm_expiry(expires_at)
     with db.session() as conn:
         if existing:
-            conn.execute(
+            cur = conn.execute(
                 """UPDATE ip_addresses SET subnet_id=?, status=?, mac_address='', hostname='', owner=?, org=?, phone='',
-                   purpose=?, source='manual', request_id=NULL, note=?, assigned_at=?, updated_by=?, updated_at=? WHERE id=?""",
+                   purpose=?, source='manual', request_id=NULL, note=?, assigned_at=?, expires_at=?, updated_by=?, updated_at=?
+                   WHERE id=? AND status NOT IN (?,?)""",
                 (subnet["id"] if subnet else existing.get("subnet_id"), STATUS_RESERVED, owner.strip(), org.strip(),
-                 purpose.strip(), note.strip(), now, operator, now, existing["id"]),
+                 purpose.strip(), note.strip(), now, expiry, operator, now, existing["id"],
+                 STATUS_ALLOCATED, STATUS_RESERVED),
             )
+            if cur.rowcount == 0:
+                raise ValueError("该 IP 状态已变化，请刷新后重试")
             row_id = existing["id"]
         else:
             cur = conn.execute(
                 """INSERT INTO ip_addresses(network_name, subnet_id, ip_address, status, owner, org, purpose, source,
-                   note, assigned_at, updated_by, created_at, updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                   note, assigned_at, expires_at, updated_by, created_at, updated_at)
+                   VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
                 (network, subnet["id"] if subnet else None, ip, STATUS_RESERVED, owner.strip(), org.strip(),
-                 purpose.strip(), "manual", note.strip(), now, operator, now, now),
+                 purpose.strip(), "manual", note.strip(), now, expiry, operator, now, now),
             )
             row_id = cur.lastrowid
         _log(conn, row_id, network, ip, "reserve", f"保留：{purpose.strip() or purpose or '未填写用途'}", operator)
@@ -1008,9 +1450,12 @@ def reserve_ip(network_name: str, ip_address: str, *, owner: str = "", org: str 
             conn, network, ip, mac_address="", owner=owner.strip(), org=org.strip(),
             phone="", note=note.strip(), operator=operator, now=now,
         )
-    return _entry_from_row(_get_row(row_id), subnet, network, ip)
+    entry = _entry_from_row(_get_row(row_id), subnet, network, ip)
+    _emit_ip_event("reserve", entry, operator)
+    return entry
 
 
+@serialized
 def release_ip(ip_id: int, operator: str = "", detail: str = "") -> dict[str, Any]:
     row = _get_row(ip_id)
     if row["status"] == STATUS_FREE:
@@ -1029,13 +1474,16 @@ def release_ip(ip_id: int, operator: str = "", detail: str = "") -> dict[str, An
     with db.session() as conn:
         conn.execute(
             """UPDATE ip_addresses SET status=?, mac_address='', hostname='', owner='', org='', phone='', purpose='',
-               request_id=NULL, note='', assigned_at='', released_at=?, updated_by=?, updated_at=? WHERE id=?""",
+               request_id=NULL, note='', assigned_at='', released_at=?, expires_at='', updated_by=?, updated_at=?
+               WHERE id=?""",
             (new_status, now, operator, now, ip_id),
         )
         _log(conn, ip_id, row["network_name"], row["ip_address"], "release", detail or old_detail, operator)
         # 释放后清空对应关系表中的使用者信息，避免终端追踪仍显示旧使用人
         sync_mapping_from_ledger(conn, row["network_name"], row["ip_address"], operator=operator, now=now)
-    return _entry_from_row(_get_row(ip_id), info["row"] if info else None, row["network_name"], row["ip_address"])
+    entry = _entry_from_row(_get_row(ip_id), info["row"] if info else None, row["network_name"], row["ip_address"])
+    _emit_ip_event("release", entry, operator)
+    return entry
 
 
 def _bind_row(row: dict[str, Any], mac_address: str, operator: str, detail: str = "") -> dict[str, Any]:
@@ -1044,7 +1492,6 @@ def _bind_row(row: dict[str, Any], mac_address: str, operator: str, detail: str 
         raise ValueError("MAC 地址格式不正确")
     if row["status"] == STATUS_FREE:
         raise ValueError("该 IP 当前为空闲状态，请先分配或保留后再绑定 MAC")
-    _check_mac_conflict(row["network_name"], mac, exclude_ip=row["ip_address"])
     now = _now()
     with db.session() as conn:
         conn.execute("UPDATE ip_addresses SET mac_address=?, conflict_ack='', updated_by=?, updated_at=? WHERE id=?",
@@ -1060,10 +1507,12 @@ def _bind_row(row: dict[str, Any], mac_address: str, operator: str, detail: str 
     return _entry_from_row(_get_row(row["id"]), info["row"] if info else None, row["network_name"], row["ip_address"])
 
 
+@serialized
 def bind_mac(ip_id: int, mac_address: str, operator: str = "") -> dict[str, Any]:
     return _bind_row(_get_row(ip_id), mac_address, operator)
 
 
+@serialized
 def unbind_mac(ip_id: int, operator: str = "") -> dict[str, Any]:
     row = _get_row(ip_id)
     if not row.get("mac_address"):
@@ -1100,13 +1549,16 @@ def update_ip(ip_id: int, payload: dict[str, Any], operator: str = "") -> dict[s
             if val != (row.get(col) or ""):
                 updates[col] = val
                 changes.append(f"{label}：{row.get(col) or '-'} → {val or '-'}")
+    if "expires_at" in payload:
+        expiry = _norm_expiry(payload.get("expires_at") or "")
+        if expiry != (row.get("expires_at") or ""):
+            updates["expires_at"] = expiry
+            changes.append(f"到期时间：{row.get('expires_at') or '-'} → {expiry or '-'}")
     if "mac_address" in payload:
         raw = (payload.get("mac_address") or "").strip()
         mac = normalize_mac(raw) if raw else ""
         if raw and not mac:
             raise ValueError("MAC 地址格式不正确")
-        if mac:
-            _check_mac_conflict(row["network_name"], mac, exclude_ip=row["ip_address"])
         if mac != (row.get("mac_address") or ""):
             updates["mac_address"] = mac
             updates["conflict_ack"] = ""
@@ -1145,6 +1597,7 @@ def ip_availability_for_request(network: str, ip: str) -> None:
             raise ValueError("快照显示该 IP 正在使用，请更换空闲 IP")
 
 
+@serialized
 def bind_for_request(network: str, ip: str, mac: str, *, requester: dict[str, Any], request_id: int,
                      operator: str = "") -> dict[str, Any]:
     row = db.query_one("SELECT * FROM ip_addresses WHERE network_name = ? AND ip_address = ?", (network, ip.strip()))
@@ -1164,6 +1617,7 @@ def bind_for_request(network: str, ip: str, mac: str, *, requester: dict[str, An
     return _bind_row(row, mac, operator, detail=f"网络申请 #{request_id} 绑定 MAC {format_mac(normalize_mac(mac))}")
 
 
+@serialized
 def unbind_for_request(network: str, ip: str = "", mac: str = "", *, request_id: int = 0,
                        operator: str = "") -> dict[str, Any]:
     row = None
@@ -1273,8 +1727,8 @@ def suggest_free_ips(network: str, subnet: str = "", count: int = 5) -> dict[str
 
 
 # ================= C 段方块视图 =================
-TILE_STATES = ("free", "allocated", "observed", "registered", "reserved", "gateway", "conflict")
-_CONFLICT_TILE_TYPES = {"mac_mismatch", "duplicate_mac", "gateway_in_use", "out_of_subnet", "observed_on_free"}
+TILE_STATES = ("free", "allocated", "observed", "registered", "disabled", "reserved", "gateway", "conflict")
+_CONFLICT_TILE_TYPES = {"mac_mismatch", "multi_mac", "gateway_in_use", "out_of_subnet", "observed_on_free"}
 
 
 def _tile_state(entry: dict[str, Any]) -> str:
@@ -1283,6 +1737,8 @@ def _tile_state(entry: dict[str, Any]) -> str:
     if types & _CONFLICT_TILE_TYPES:
         return "conflict"
     st = entry.get("status")
+    if st == STATUS_DISABLED:
+        return "disabled"
     observed = bool(entry.get("observed_mac") or entry.get("observed_hostname"))
     if st == STATUS_ALLOCATED:
         return "allocated"
@@ -1314,6 +1770,38 @@ def ip_grid(network: str = "", subnet_id: int | None = None) -> dict[str, Any]:
         if not batch or len(items) >= int(res.get("total") or 0):
             break
         page += 1
+    # 补齐配置网段的网络地址与广播地址（hosts() 默认排除，会导致 C 段方块缺角），按保留地址展示
+    seen_keys = {(e["network_name"], e["ip_address"]) for e in items}
+    subnet_sql = "SELECT * FROM ip_subnets WHERE enabled = 1"
+    sub_params: list[Any] = []
+    if subnet_id:
+        subnet_sql += " AND id = ?"
+        sub_params.append(subnet_id)
+    elif network:
+        subnet_sql += " AND network_name = ?"
+        sub_params.append(network)
+    for srow in db.query(subnet_sql, sub_params):
+        try:
+            net = ipaddress.ip_network(srow["cidr"], strict=False)
+        except ValueError:
+            continue
+        if net.prefixlen > 30:
+            continue
+        for ip_obj, label in ((net.network_address, "网段网络地址（保留）"),
+                              (net.broadcast_address, "网段广播地址（保留）")):
+            ip = str(ip_obj)
+            key = (srow["network_name"], ip)
+            if key in seen_keys:
+                continue
+            seen_keys.add(key)
+            entry = _entry_from_row(None, srow, srow["network_name"], ip)
+            entry["status"] = STATUS_RESERVED
+            entry["status_label"] = STATUS_LABELS[STATUS_RESERVED]
+            entry["ledger_status"] = STATUS_RESERVED
+            entry["source"] = "auto"
+            entry["source_label"] = SOURCE_LABELS["auto"]
+            entry["purpose"] = label
+            items.append(entry)
     groups_map: dict[tuple[str, str], dict[str, Any]] = {}
     for e in items:
         parts = str(e.get("ip_address") or "").split(".")
@@ -1407,20 +1895,13 @@ def import_csv(subnet_id: int, csv_text: str, operator: str = "") -> dict[str, A
         if not is_valid_ipv4(ip):
             errors.append(f"第 {idx} 行 {ip}：IP 地址格式不正确")
             continue
-        # MAC 地址格式不正确或与其他 IP 冲突时置空后继续导入，仅做提醒
+        # MAC 地址格式不正确时置空后继续导入，仅做提醒
         raw_mac = cell("mac")
         mac_arg = raw_mac
         mac_warn = ""
-        mac_norm = normalize_mac(raw_mac) if raw_mac else ""
-        if raw_mac and not mac_norm:
+        if raw_mac and not normalize_mac(raw_mac):
             mac_arg = ""
             mac_warn = f"第 {idx} 行 {ip}：MAC 地址格式不正确（{raw_mac}），已置空后继续导入"
-        elif mac_norm:
-            try:
-                _check_mac_conflict(network, mac_norm, exclude_ip=ip)
-            except ValueError as exc:
-                mac_arg = ""
-                mac_warn = f"第 {idx} 行 {ip}：{exc}，已置空 MAC 后继续导入"
         info, has_subnets = _find_covering(network, ip)
         ip_outside = bool(has_subnets and not info)
         existing = db.query_one(

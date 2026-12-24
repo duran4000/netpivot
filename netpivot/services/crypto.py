@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import json
 import os
 import secrets
 from typing import Any
@@ -81,7 +82,7 @@ def migrate_plaintext_secrets() -> dict[str, int]:
     """启动时把历史明文敏感字段加密存储（幂等）。"""
     from .. import db
 
-    stats = {"credentials": 0, "wecom": 0, "remote": 0}
+    stats = {"credentials": 0, "wecom": 0, "remote": 0, "snmp": 0, "totp": 0, "wecom_callback": 0, "sms": 0}
     try:
         with db.session() as conn:
             for r in conn.execute("SELECT id, password, secret FROM credentials").fetchall():
@@ -102,6 +103,49 @@ def migrate_plaintext_secrets() -> dict[str, int]:
                 conn.execute("UPDATE remote_server SET password = ? WHERE id = 1",
                              (encrypt(row["password"]),))
                 stats["remote"] += 1
+            row = conn.execute("SELECT value FROM settings WHERE key = 'snmp_targets'").fetchone()
+            if row and row["value"]:
+                try:
+                    targets = json.loads(row["value"])
+                except (TypeError, ValueError):
+                    targets = []
+                changed = False
+                if isinstance(targets, list):
+                    for item in targets:
+                        if isinstance(item, dict):
+                            comm = str(item.get("community") or "")
+                            if comm and not is_encrypted(comm):
+                                item["community"] = encrypt(comm[:64])
+                                changed = True
+                if changed:
+                    conn.execute("UPDATE settings SET value = ? WHERE key = 'snmp_targets'",
+                                 (json.dumps(targets, ensure_ascii=False),))
+                    stats["snmp"] += 1
+            for r in conn.execute("SELECT id, totp_secret FROM users").fetchall():
+                secret = r["totp_secret"] or ""
+                if secret and not is_encrypted(secret):
+                    conn.execute("UPDATE users SET totp_secret = ? WHERE id = ?",
+                                 (encrypt(secret), r["id"]))
+                    stats["totp"] += 1
+            for key in ("wecom_callback_token", "wecom_callback_aes_key"):
+                row = conn.execute("SELECT value FROM settings WHERE key = ?", (key,)).fetchone()
+                val = (row["value"] if row else "") or ""
+                if val and not is_encrypted(val):
+                    conn.execute("UPDATE settings SET value = ? WHERE key = ?", (encrypt(val), key))
+                    stats["wecom_callback"] += 1
+            row = conn.execute("SELECT value FROM settings WHERE key = 'sms_config'").fetchone()
+            if row and row["value"]:
+                try:
+                    sms_cfg = json.loads(row["value"])
+                except (TypeError, ValueError):
+                    sms_cfg = {}
+                if isinstance(sms_cfg, dict):
+                    headers = str(sms_cfg.get("headers") or "")
+                    if headers and not is_encrypted(headers):
+                        sms_cfg["headers"] = encrypt(headers)
+                        conn.execute("UPDATE settings SET value = ? WHERE key = 'sms_config'",
+                                     (json.dumps(sms_cfg, ensure_ascii=False),))
+                        stats["sms"] += 1
     except Exception:  # noqa: BLE001
         pass
     return stats

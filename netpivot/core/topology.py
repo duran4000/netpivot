@@ -366,6 +366,176 @@ def build_graph(network: str) -> dict[str, Any]:
             "remark": (m.get("remark") or "").strip(),
         })
 
+    # 4.6) 自动推断经传输/三层可达链路：两台纳管设备之间没有 LLDP（如经过传输设备），
+    #      但双方 ARP 中都解析到对方 Vlan 接口 IP/MAC，且两端端口均不是已识别的纳管 LLDP 互联端口时，
+    #      自动补一条逻辑链路，供拓扑展示与终端接入路径追踪使用。
+    def _norm_mac(v: str) -> str:
+        return re.sub(r"[^0-9a-f]", "", (v or "").lower())
+
+    arp_rows = db.query(
+        "SELECT device_ip, ip_address, mac_address, vlan, interface, type, vpn_instance "
+        "FROM arp_table WHERE network_name = ?", (network,))
+    own_iface: dict[str, dict[str, tuple[str, str]]] = defaultdict(dict)  # dev -> {own_ip: (mac, iface)}
+    arp_by_dev: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    for r in arp_rows:
+        dip = canonical_ip(r.get("device_ip") or "")
+        if not dip:
+            continue
+        ipx = (r.get("ip_address") or "").strip()
+        macx = _norm_mac(r.get("mac_address") or "")
+        rtype = (r.get("type") or "").strip().lower()
+        if rtype == "interface" and ipx and macx:
+            own_iface[dip][ipx] = (macx, (r.get("interface") or "").strip())
+        arp_by_dev[dip].append(r)
+    # 部分设备（如 Raisecom）ARP 表不包含自身接口条目，用资产管理 IP 兜底参与互证
+    for dip in assets_by_ip:
+        own_iface.setdefault(dip, {})
+        if dip not in own_iface[dip]:
+            own_iface[dip][dip] = ("", "")
+    own_owner: dict[str, tuple[str, str]] = {}
+    for dip, mapping in own_iface.items():
+        if dip not in assets_by_ip:
+            continue
+        for ipx, (macx, _if) in mapping.items():
+            own_owner[ipx] = (dip, macx)
+
+    # 已被 LLDP 明确识别为纳管设备互联的本端端口 / 只连未纳管设备的 LLDP 端口
+    mgmt_lldp_ports: set[tuple[str, str]] = set()
+    unmanaged_lldp_ports: dict[str, list[str]] = defaultdict(list)
+    for r in lldp_rows:
+        dip = canonical_ip(r.get("device_ip") or "")
+        rip = canonical_ip(r.get("remote_ip") or "")
+        rn = normalize_device_name(r.get("remote_device_name") or "")
+        lp_raw = (r.get("local_interface") or "").strip()
+        lp = normalize_interface(lp_raw)
+        if not dip or not lp:
+            continue
+        if rip in assets_by_ip or (rn and rn in assets_by_name):
+            mgmt_lldp_ports.add((dip, lp))
+        elif lp_raw and lp_raw not in unmanaged_lldp_ports[dip]:
+            unmanaged_lldp_ports[dip].append(lp_raw)
+
+    def _usable_port(port: str) -> bool:
+        p = (port or "").strip()
+        if not p or p.isdigit():
+            return False
+        pl = p.lower()
+        if pl.startswith(("vlanif", "loopback", "null", "meth")):
+            return False
+        return True
+
+    existing_pairs = {tuple(sorted((e["source"], e["target"]))) for e in edges}
+
+    # 计算当前连通分量，只在跨分量之间补链，避免同广播域产生多条推断边
+    node_adj: dict[str, list[str]] = defaultdict(list)
+    for e in edges:
+        node_adj[e["source"]].append(e["target"])
+        node_adj[e["target"]].append(e["source"])
+    comp: dict[str, int] = {}
+    cid = 0
+    for nid in nodes:
+        if nid in comp:
+            continue
+        stack = [nid]
+        comp[nid] = cid
+        while stack:
+            cur = stack.pop()
+            for nxt in node_adj.get(cur, []):
+                if nxt not in comp:
+                    comp[nxt] = cid
+                    stack.append(nxt)
+        cid += 1
+
+    candidates: list[dict[str, Any]] = []
+    seen_cand: set[tuple[str, str]] = set()
+    for a_ip in list(assets_by_ip):
+        a_nid = by_ip.get(a_ip)
+        if not a_nid or a_nid not in nodes:
+            continue
+        a_own = own_iface.get(a_ip, {})
+        for r in arp_by_dev.get(a_ip, []):
+            if (r.get("type") or "").strip().lower() == "interface":
+                continue
+            ipx = (r.get("ip_address") or "").strip()
+            macx = _norm_mac(r.get("mac_address") or "")
+            if not ipx or not macx or macx == "111111111111":
+                continue
+            owner = own_owner.get(ipx)
+            if not owner:
+                continue
+            b_ip, b_own_mac = owner
+            if b_ip == a_ip or (b_own_mac and b_own_mac != macx):
+                continue
+            b_nid = by_ip.get(b_ip)
+            if not b_nid or b_nid not in nodes or not nodes[b_nid].get("managed"):
+                continue
+            if tuple(sorted((a_nid, b_nid))) in existing_pairs:
+                continue
+            if comp.get(a_nid) == comp.get(b_nid):
+                continue
+            a_port = (r.get("interface") or "").strip()
+            if not _usable_port(a_port) or (a_ip, normalize_interface(a_port)) in mgmt_lldp_ports:
+                continue
+            # B 侧证据：B 的 ARP 记录 A 接口 IP/MAC 时给出的出接口
+            b_port = ""
+            for a_if_ip, (a_if_mac, _) in a_own.items():
+                for rb in arp_by_dev.get(b_ip, []):
+                    if (rb.get("type") or "").strip().lower() == "interface":
+                        continue
+                    if (rb.get("ip_address") or "").strip() != a_if_ip:
+                        continue
+                    if a_if_mac and _norm_mac(rb.get("mac_address") or "") != a_if_mac:
+                        continue
+                    bp = (rb.get("interface") or "").strip()
+                    if _usable_port(bp):
+                        b_port = bp
+                        break
+                if b_port:
+                    break
+            if not _usable_port(b_port) or (b_ip, normalize_interface(b_port)) in mgmt_lldp_ports:
+                # 回退：B 只有一个只连接未纳管设备的 LLDP 端口时，视为其传输上联口
+                only_up = unmanaged_lldp_ports.get(b_ip, [])
+                b_port = only_up[0] if len(only_up) == 1 else ""
+            if not _usable_port(b_port) or (b_ip, normalize_interface(b_port)) in mgmt_lldp_ports:
+                continue
+            key = tuple(sorted((a_nid, b_nid)))
+            if key in seen_cand:
+                continue
+            seen_cand.add(key)
+            score = (
+                len(node_adj.get(b_nid, [])) + len(node_adj.get(a_nid, [])),
+                nodes[b_nid].get("role") in ("aggregation", "core", "router"),
+                nodes[a_nid].get("role") in ("core", "aggregation", "router"),
+            )
+            candidates.append({
+                "a_ip": a_ip, "b_ip": b_ip, "a_nid": a_nid, "b_nid": b_nid,
+                "a_port": a_port, "b_port": b_port,
+                "comp_key": tuple(sorted((comp.get(a_nid), comp.get(b_nid)))),
+                "score": score,
+            })
+
+    best_by_comp: dict[tuple[int, int], dict[str, Any]] = {}
+    for cand in candidates:
+        ck = cand["comp_key"]
+        if ck not in best_by_comp or cand["score"] > best_by_comp[ck]["score"]:
+            best_by_comp[ck] = cand
+    for cand in best_by_comp.values():
+        a_ip, b_ip = cand["a_ip"], cand["b_ip"]
+        a_nid, b_nid = cand["a_nid"], cand["b_nid"]
+        edges.append({
+            "source": a_nid, "target": b_nid,
+            "sourcePort": align_interface_name(cand["a_port"], iface_index.get(a_ip)),
+            "targetPort": align_interface_name(cand["b_port"], iface_index.get(b_ip)),
+            "mutual": True, "manual": True, "autoInferred": True,
+            "kind": "transit", "linkType": "transit",
+            "transportLabel": "自推",
+            "transportDesc": (
+                f"{a_ip}:{cand['a_port']} 与 {b_ip}:{cand['b_port']} 存在 ARP 互通证据但无 LLDP 邻居"
+                "（可能经过传输设备），已自动补充逻辑链路"
+            ),
+        })
+        existing_pairs.add(tuple(sorted((a_nid, b_nid))))
+
     # 5) 并行链路统计
     pair_count: dict[tuple[str, str], int] = defaultdict(int)
     for e in edges:

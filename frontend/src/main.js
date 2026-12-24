@@ -1,10 +1,12 @@
 import { createApp } from 'vue'
-import ElementPlus from 'element-plus'
-import * as ElementPlusIconsVue from '@element-plus/icons-vue'
-import 'element-plus/dist/index.css'
 import 'element-plus/theme-chalk/dark/css-vars.css'
-import zhCn from 'element-plus/es/locale/lang/zh-cn'
+import 'element-plus/es/components/message/style/css'
+import 'element-plus/es/components/message-box/style/css'
+import 'element-plus/es/components/notification/style/css'
+import 'element-plus/es/components/loading/style/css'
 import App from './App.vue'
+import LoadError from './components/LoadError.vue'
+import RecentSearchInput from './components/RecentSearchInput.vue'
 import router from './router'
 import { applyTheme, appState } from './store'
 import './styles.css'
@@ -12,9 +14,7 @@ import './styles.css'
 applyTheme(appState.theme)
 
 const app = createApp(App)
-for (const [key, component] of Object.entries(ElementPlusIconsVue)) {
-  app.component(key, component)
-}
-app.use(ElementPlus, { locale: zhCn })
+app.component('RecentSearchInput', RecentSearchInput)
+app.component('LoadError', LoadError)
 app.use(router)
 app.mount('#app')

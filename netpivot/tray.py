@@ -25,7 +25,7 @@ import webbrowser
 from pathlib import Path
 from typing import Any
 
-from . import config
+from . import config, tray_auth
 
 LOG_DIR = config.DATA_DIR / "logs"
 LOG_DIR.mkdir(parents=True, exist_ok=True)
@@ -70,8 +70,13 @@ def python_launcher_exe() -> Path:
     return cand if cand.exists() else exe
 
 
-def autostart_command() -> str:
-    return f'"{python_launcher_exe()}" "{launcher_path()}" --autostart'
+def autostart_command(host: str = "", port: int | None = None) -> str:
+    cmd = f'"{python_launcher_exe()}" "{launcher_path()}" --autostart'
+    if host:
+        cmd += f' --host {host}'
+    if port:
+        cmd += f' --port {int(port)}'
+    return cmd
 
 
 def is_autostart_enabled() -> bool:
@@ -100,12 +105,12 @@ def get_autostart_command() -> str:
         return ""
 
 
-def install_autostart() -> str:
+def install_autostart(host: str = "", port: int | None = None) -> str:
     if os.name != "nt":
         raise RuntimeError("开机自启动仅支持 Windows")
     import winreg
 
-    cmd = autostart_command()
+    cmd = autostart_command(host, port)
     with winreg.CreateKey(winreg.HKEY_CURRENT_USER, RUN_KEY) as key:
         winreg.SetValueEx(key, VALUE_NAME, 0, winreg.REG_SZ, cmd)
     logger.info("已开启开机自启动: %s", cmd)
@@ -395,6 +400,36 @@ def run_tray(host: str, port: int, interval: float) -> int:
     def open_web(icon=None, item=None) -> None:
         webbrowser.open(f"http://{supervisor.check_host}:{port}")
 
+    def open_collect(icon=None, item=None) -> None:
+        webbrowser.open(f"http://{supervisor.check_host}:{port}/collect")
+
+    def tray_request(path: str, method: str = "GET", payload: dict | None = None, timeout: float = 15) -> dict:
+        url = f"http://{supervisor.check_host}:{port}{path}"
+        data = json.dumps(payload).encode("utf-8") if payload is not None else None
+        req = urllib.request.Request(
+            url, data=data, method=method,
+            headers={"Content-Type": "application/json", "X-NetPivot-Tray": tray_auth.read_token()},
+        )
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            return json.loads(resp.read().decode("utf-8", errors="ignore"))
+
+    def start_collect(network: str | None = None):
+        def handler(icon=None, item=None) -> None:
+            def work() -> None:
+                try:
+                    payload = {"network": network} if network else {}
+                    res = tray_request("/api/tray/collect", "POST", payload)
+                    count = int(res.get("count") or 0)
+                    msg = f"已开始采集：{network}" if network else f"已开始采集 {count} 个网络"
+                    if icon:
+                        icon.notify(msg, "NetPivot")
+                except Exception as exc:  # noqa: BLE001
+                    logger.error("托盘触发采集失败: %s", exc)
+                    if icon:
+                        icon.notify(f"采集启动失败：{exc}", "NetPivot")
+            threading.Thread(target=work, daemon=True).start()
+        return handler
+
     def restart_service(icon=None, item=None) -> None:
         threading.Thread(target=supervisor.restart, args=("托盘菜单手动重启",), daemon=True).start()
         if icon:
@@ -443,10 +478,22 @@ def run_tray(host: str, port: int, interval: float) -> int:
             return f"◌ 服务启动/恢复中…  PID {supervisor.pid}"
         return "○ 服务未运行（Watchdog 守护中）"
 
+    def collect_menu_items():
+        """每次展开子菜单时重新拉取网络列表，新增网络无需重启托盘。"""
+        yield MenuItem("全部网络", start_collect(None))
+        try:
+            names = list((tray_request("/api/tray/networks", timeout=3) or {}).get("networks") or [])
+        except Exception:  # noqa: BLE001
+            names = []
+        for name in names:
+            yield MenuItem(name, start_collect(name))
+
     menu = Menu(
         MenuItem(status_text, lambda icon, item: None, enabled=False),
         Menu.SEPARATOR,
         MenuItem("打开 NetPivot 界面", open_web, default=True),
+        MenuItem("采集快照", Menu(collect_menu_items)),
+        MenuItem("打开采集中心", open_collect),
         MenuItem("重启服务", restart_service),
         Menu.SEPARATOR,
         MenuItem("打开数据目录", open_data_dir),
@@ -498,7 +545,7 @@ def main(argv: list[str] | None = None) -> int:
     setup_logging(verbose=args.verbose and not args.autostart)
 
     if args.install_autostart:
-        cmd = install_autostart()
+        cmd = install_autostart(args.host, args.port)
         print(f"已开启开机自启动: {cmd}")
         return 0
     if args.uninstall_autostart:

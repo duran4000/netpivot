@@ -15,10 +15,10 @@
       <el-select v-model="filters.action" placeholder="全部动作" clearable filterable style="width: 170px" @change="onFilter">
         <el-option v-for="a in actions" :key="a" :label="a" :value="a" />
       </el-select>
-      <el-input v-model="filters.username" placeholder="操作人" clearable style="width: 140px" @keyup.enter="onFilter" @clear="onFilter" />
-      <el-input v-model="filters.q" placeholder="搜索目标 / 详情 / 动作" clearable style="width: 220px" @keyup.enter="onFilter" @clear="onFilter">
+      <recent-search-input v-model="filters.username" history-key="audit.username" placeholder="操作人" clearable style="width: 140px" @keyup.enter="onFilter" @clear="onFilter" @select="onFilter()" />
+      <recent-search-input v-model="filters.q" history-key="audit.q" placeholder="搜索目标 / 详情 / 动作" clearable style="width: 220px" @keyup.enter="onFilter" @clear="onFilter" @select="onFilter()">
         <template #prefix><el-icon><Search /></el-icon></template>
-      </el-input>
+      </recent-search-input>
       <el-date-picker
         v-model="dateRange"
         type="daterange"
@@ -33,8 +33,10 @@
       <span class="muted">共 {{ total }} 条记录</span>
     </div>
 
-    <div class="card card-pad">
-      <el-table v-if="items.length" :data="items" size="small" v-loading="loading" stripe>
+    <load-error :message="loadError" @retry="load" />
+
+    <div class="card card-pad" v-loading="loading">
+      <el-table v-if="items.length" :data="items" size="small" stripe>
         <el-table-column prop="ts" label="时间" width="156" />
         <el-table-column label="操作人" width="132">
           <template #default="{ row }">
@@ -71,6 +73,7 @@ import { onMounted, reactive, ref } from 'vue'
 import { ElMessage } from 'element-plus'
 import { Refresh, Search, Download } from '@element-plus/icons-vue'
 import { get, qs } from '../api'
+import { downloadCsv } from '../utils/csv'
 
 const items = ref([])
 const actions = ref([])
@@ -78,6 +81,7 @@ const total = ref(0)
 const page = ref(1)
 const pageSize = 30
 const loading = ref(false)
+const loadError = ref('')
 const dateRange = ref([])
 const filters = reactive({ action: '', username: '', q: '' })
 
@@ -94,6 +98,7 @@ function actionType(action) {
 
 async function load() {
   loading.value = true
+  loadError.value = ''
   try {
     const res = await get(`/api/audit${qs({
       action: filters.action, username: filters.username, q: filters.q,
@@ -104,7 +109,7 @@ async function load() {
     total.value = res.total || 0
     actions.value = res.actions || []
   } catch (e) {
-    ElMessage.error(e.message)
+    loadError.value = e.message || '加载失败'
   } finally {
     loading.value = false
   }
@@ -122,15 +127,7 @@ function exportCsv() {
   }
   const headers = ['时间', '操作人', '角色', '动作', '对象', '详情', '来源IP']
   const rows = items.value.map((r) => [r.ts, r.username, roleLabel(r.role), r.action, r.target, r.detail, r.ip])
-  const esc = (v) => `"${String(v ?? '').replace(/"/g, '""')}"`
-  const csv = '\ufeff' + [headers, ...rows].map((r) => r.map(esc).join(',')).join('\n')
-  const blob = new Blob([csv], { type: 'text/csv;charset=utf-8' })
-  const url = URL.createObjectURL(blob)
-  const a = document.createElement('a')
-  a.href = url
-  a.download = `netpivot-audit-${new Date().toISOString().slice(0, 10)}.csv`
-  a.click()
-  URL.revokeObjectURL(url)
+  downloadCsv(`netpivot-audit-${new Date().toISOString().slice(0, 10)}.csv`, headers, rows)
 }
 
 onMounted(load)

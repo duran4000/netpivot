@@ -13,6 +13,7 @@ from typing import Any
 
 from .. import db
 from . import alerts as alerts_svc
+from . import crypto
 from . import snmp as snmp_client
 
 logger = logging.getLogger("netpivot.observability")
@@ -228,7 +229,8 @@ def probe_settings() -> dict[str, Any]:
         interval = max(1, int(float(db.get_setting("probe_interval_minutes", "5") or 5)))
     except ValueError:
         interval = 5
-    return {"targets": targets, "interval_minutes": interval,
+    enabled = (db.get_setting("probe_enabled", "true") or "true").lower() != "false"
+    return {"enabled": enabled, "targets": targets, "interval_minutes": interval,
             "last_run": db.get_setting("probe_last_run", "") or ""}
 
 
@@ -346,13 +348,13 @@ def probe_overview(limit: int = 100) -> dict[str, Any]:
         item["latest"] = dict(row) if row else None
         latest.append(item)
     history = db.query("SELECT * FROM probe_results ORDER BY id DESC LIMIT ?", (max(1, min(limit, 500)),))
-    return {"targets": latest, "history": history, "interval_minutes": cfg["interval_minutes"],
-            "last_run": cfg["last_run"]}
+    return {"enabled": cfg["enabled"], "targets": latest, "history": history,
+            "interval_minutes": cfg["interval_minutes"], "last_run": cfg["last_run"]}
 
 
 def maybe_run_probes() -> dict[str, Any] | None:
     cfg = probe_settings()
-    if not cfg["targets"]:
+    if not cfg["enabled"] or not cfg["targets"]:
         return None
     last = cfg["last_run"]
     if last:
@@ -366,13 +368,22 @@ def maybe_run_probes() -> dict[str, Any] | None:
 
 
 # ================= SNMP 轮询 =================
-def snmp_settings() -> dict[str, Any]:
+def snmp_settings(mask: bool = False) -> dict[str, Any]:
     try:
         targets = json.loads(db.get_setting("snmp_targets", "[]") or "[]")
     except Exception:  # noqa: BLE001
         targets = []
     if not isinstance(targets, list):
         targets = []
+    normalized: list[dict[str, Any]] = []
+    for item in targets:
+        if not isinstance(item, dict):
+            continue
+        row = dict(item)
+        plain = crypto.decrypt(str(row.get("community") or "")) or "public"
+        row["community"] = "******" if mask else plain
+        normalized.append(row)
+    targets = normalized
     try:
         interval = max(1, int(float(db.get_setting("snmp_interval_minutes", "10") or 10)))
     except ValueError:
@@ -381,9 +392,19 @@ def snmp_settings() -> dict[str, Any]:
             "last_run": db.get_setting("snmp_last_run", "") or ""}
 
 
-def normalize_snmp_targets(raw: Any) -> list[dict[str, Any]]:
+def normalize_snmp_targets(raw: Any, existing: list[dict[str, Any]] | None = None) -> list[dict[str, Any]]:
     if not isinstance(raw, list):
         raise ValueError("SNMP 目标必须为数组")
+    previous: dict[tuple[str, int], str] = {}
+    for item in existing or []:
+        if not isinstance(item, dict):
+            continue
+        host = str(item.get("host") or "").strip()
+        try:
+            port = int(item.get("port") or 161)
+        except (TypeError, ValueError):
+            port = 161
+        previous[(host, port)] = str(item.get("community") or "")
     out: list[dict[str, Any]] = []
     for item in raw[:100]:
         if not isinstance(item, dict):
@@ -406,10 +427,15 @@ def normalize_snmp_targets(raw: Any) -> list[dict[str, Any]]:
                 {"key": "sysUpTime", "oid": "1.3.6.1.2.1.1.3.0"},
                 {"key": "sysName", "oid": "1.3.6.1.2.1.1.5.0"},
             ]
+        community = str(item.get("community") or "").strip()
+        if not community or community == "******":
+            community = previous.get((host, port)) or "public"
+        elif crypto.is_encrypted(community):
+            community = crypto.decrypt(community) or "public"
         out.append({
             "name": str(item.get("name") or host).strip()[:64],
             "host": host[:128], "port": port,
-            "community": str(item.get("community") or "public")[:64],
+            "community": crypto.encrypt(community[:64]),
             "oids": oids,
         })
     return out
@@ -418,7 +444,8 @@ def normalize_snmp_targets(raw: Any) -> list[dict[str, Any]]:
 def poll_snmp_target(item: dict[str, Any]) -> dict[str, Any]:
     host = str(item.get("host") or "").strip()
     oids = [o["oid"] for o in item.get("oids") or [] if o.get("oid")]
-    res = snmp_client.get(host, str(item.get("community") or "public"), oids,
+    community = crypto.decrypt(str(item.get("community") or "")) or "public"
+    res = snmp_client.get(host, community, oids,
                           port=int(item.get("port") or 161), timeout=2.0, retries=1)
     metrics: list[dict[str, Any]] = []
     if res["ok"]:
@@ -459,7 +486,7 @@ def run_snmp(targets: list[dict[str, Any]] | None = None) -> dict[str, Any]:
 
 
 def snmp_overview() -> dict[str, Any]:
-    cfg = snmp_settings()
+    cfg = snmp_settings(mask=True)
     targets: list[dict[str, Any]] = []
     for t in cfg["targets"]:
         host = t.get("host", "")

@@ -39,6 +39,7 @@ CREATE TABLE IF NOT EXISTS devices (
     is_locked INTEGER DEFAULT 0,
     device_type TEXT DEFAULT 'access',
     parent_ip TEXT DEFAULT '',
+    arp_bind_enforce INTEGER DEFAULT 0,
     created_at TEXT DEFAULT (datetime('now', 'localtime'))
 );
 
@@ -405,6 +406,23 @@ CREATE TABLE IF NOT EXISTS alerts (
 CREATE INDEX IF NOT EXISTS idx_alerts_status ON alerts(status);
 CREATE INDEX IF NOT EXISTS idx_alerts_fp ON alerts(fingerprint, status);
 
+-- 告警维护窗口：在指定时间范围内按网络/规则/对象静默告警通知（告警仍照常记录）
+CREATE TABLE IF NOT EXISTS alert_silences (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    network_name TEXT DEFAULT '',
+    rule_key TEXT DEFAULT '',
+    object_type TEXT DEFAULT '',
+    object_id TEXT DEFAULT '',
+    severity TEXT DEFAULT '',
+    reason TEXT DEFAULT '',
+    starts_at TEXT DEFAULT '',
+    ends_at TEXT DEFAULT '',
+    created_by TEXT DEFAULT '',
+    created_at TEXT DEFAULT (datetime('now', 'localtime')),
+    enabled INTEGER DEFAULT 1
+);
+CREATE INDEX IF NOT EXISTS idx_silences_window ON alert_silences(enabled, ends_at);
+
 CREATE TABLE IF NOT EXISTS parse_runs (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     network_name TEXT DEFAULT '',
@@ -752,6 +770,7 @@ def init_db() -> None:
             ("devices", "device_uid", "ALTER TABLE devices ADD COLUMN device_uid TEXT DEFAULT ''"),
             ("devices", "alias", "ALTER TABLE devices ADD COLUMN alias TEXT DEFAULT ''"),
             ("devices", "parent_ip", "ALTER TABLE devices ADD COLUMN parent_ip TEXT DEFAULT ''"),
+            ("devices", "arp_bind_enforce", "ALTER TABLE devices ADD COLUMN arp_bind_enforce INTEGER DEFAULT 0"),
             ("networks", "root_ip", "ALTER TABLE networks ADD COLUMN root_ip TEXT DEFAULT ''"),
             ("backup_tasks", "command_profile", "ALTER TABLE backup_tasks ADD COLUMN command_profile TEXT DEFAULT 'full_config'"),
             ("backup_tasks", "device_ips", "ALTER TABLE backup_tasks ADD COLUMN device_ips TEXT DEFAULT ''"),
@@ -763,6 +782,12 @@ def init_db() -> None:
             ("users", "totp_secret", "ALTER TABLE users ADD COLUMN totp_secret TEXT DEFAULT ''"),
             ("users", "totp_enabled", "ALTER TABLE users ADD COLUMN totp_enabled INTEGER DEFAULT 0"),
             ("ip_addresses", "conflict_ack", "ALTER TABLE ip_addresses ADD COLUMN conflict_ack TEXT DEFAULT ''"),
+            ("ip_addresses", "expires_at", "ALTER TABLE ip_addresses ADD COLUMN expires_at TEXT DEFAULT ''"),
+            ("alerts", "silenced", "ALTER TABLE alerts ADD COLUMN silenced INTEGER DEFAULT 0"),
+            ("alerts", "flap", "ALTER TABLE alerts ADD COLUMN flap INTEGER DEFAULT 0"),
+            ("alerts", "flap_count", "ALTER TABLE alerts ADD COLUMN flap_count INTEGER DEFAULT 0"),
+            ("user_sessions", "ip", "ALTER TABLE user_sessions ADD COLUMN ip TEXT DEFAULT ''"),
+            ("user_sessions", "user_agent", "ALTER TABLE user_sessions ADD COLUMN user_agent TEXT DEFAULT ''"),
             ("manual_links", "link_type", "ALTER TABLE manual_links ADD COLUMN link_type TEXT DEFAULT 'transit'"),
             ("interface_table", "in_util", "ALTER TABLE interface_table ADD COLUMN in_util REAL DEFAULT 0"),
             ("interface_table", "out_util", "ALTER TABLE interface_table ADD COLUMN out_util REAL DEFAULT 0"),

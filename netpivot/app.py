@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import logging
+import os
 from contextlib import asynccontextmanager
 
 from fastapi import FastAPI, Request
@@ -87,6 +88,8 @@ PUBLIC_API_PATHS = {
     "/api/auth/login",
     "/api/auth/register",
     "/api/wecom/callback",
+    "/api/tray/networks",
+    "/api/tray/collect",
 }
 
 
@@ -116,7 +119,11 @@ async def auth_middleware(request: Request, call_next):
         return JSONResponse({"detail": "未登录或登录已过期"}, status_code=401)
     # 初始/重置密码用户、以及仍在使用默认口令的内置 admin 必须先修改密码
     if user.get("must_change_password") and path not in guard.PASSWORD_CHANGE_ALLOWED_PATHS:
-        test_exempt = guard.client_ip(request) == "testclient" and not user.get("password_reset_required")
+        test_exempt = (
+            os.environ.get("NETPIVOT_TEST_MODE") == "1"
+            and guard.client_ip(request) == "testclient"
+            and not user.get("password_reset_required")
+        )
         if not test_exempt:
             return JSONResponse(
                 {"detail": "当前账号仍在使用默认/初始密码，请先修改密码后再使用系统"}, status_code=403

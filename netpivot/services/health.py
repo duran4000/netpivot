@@ -60,6 +60,7 @@ def _ipam_metrics(network: str | None) -> dict[str, Any]:
     allocated = sum(int(s.get("allocated") or 0) for s in enabled)
     observed = sum(int(s.get("observed") or 0) for s in enabled)
     reserved = sum(int(s.get("reserved") or 0) for s in enabled)
+    disabled = sum(int(s.get("disabled") or 0) for s in enabled)
     free = sum(int(s.get("free") or 0) for s in enabled)
     utilization = round((allocated + observed) / max(total, 1) * 100, 1) if total else 0.0
     try:
@@ -71,7 +72,7 @@ def _ipam_metrics(network: str | None) -> dict[str, Any]:
     unregistered = sum(1 for c in conflicts if c.get("type") == "unregistered")
     return {
         "subnet_count": len(enabled), "total_ips": total, "allocated": allocated, "reserved": reserved,
-        "observed": observed, "free": free, "utilization": utilization,
+        "observed": observed, "disabled": disabled, "free": free, "utilization": utilization,
         "errors": len(errors), "warnings": len(warnings), "conflicts": len(errors) + len(warnings),
         "unregistered": unregistered, "conflict_items": errors + warnings,
     }

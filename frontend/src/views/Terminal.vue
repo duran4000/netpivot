@@ -7,6 +7,14 @@
       </div>
     </div>
 
+    <div class="toolbar-row" style="margin-bottom: 12px">
+      <el-radio-group v-model="viewMode" @change="onViewChange">
+        <el-radio-button value="track">终端追踪</el-radio-button>
+        <el-radio-button value="ledger">终端画像台账</el-radio-button>
+      </el-radio-group>
+    </div>
+
+    <template v-if="viewMode === 'track'">
     <div class="card card-pad" style="margin-bottom: 14px">
       <div class="toolbar-row">
         <el-select v-model="network" placeholder="全部网络" clearable style="width: 160px">
@@ -35,7 +43,10 @@
           <span v-if="results.length" class="muted">点击任意一行，在下方拓扑图中查看该接入位置</span>
         </div>
 
-        <el-alert v-if="results.length && !hasEdgeResult" type="warning" :closable="false" show-icon style="margin-bottom: 10px"
+        <el-alert v-if="results.some((r) => r.type === 'Disabled')" type="warning" :closable="false" show-icon style="margin-bottom: 10px"
+          title="查询目标已绑定禁用占位 MAC（1111-1111-1111），网络侧处于禁用状态，不作为在线终端定位。" />
+        <el-alert v-else-if="results.length && !hasEdgeResult && !results.every((r) => r.type === 'Managed_Device' || r.type === 'Disabled')"
+          type="warning" :closable="false" show-icon style="margin-bottom: 10px"
           title="未识别到末端接入端口：所有命中端口均为与纳管设备互联的上联/互联端口或聚合口，或仅定位到三层网关。该目标可能是网络设备 / 共享或虚拟 MAC，或终端位于未纳管的接入设备之后。" />
 
         <el-table v-if="results.length" :data="results" size="small" v-loading="loading"
@@ -71,11 +82,22 @@
           <el-table-column prop="vlan" label="VLAN" width="70" />
           <el-table-column label="定位判定" width="132">
             <template #default="{ row }">
-              <el-tag v-if="row.type === 'Mapping_Only'" size="small" type="info" effect="plain">仅使用者登记</el-tag>
+              <el-tag v-if="row.type === 'Managed_Device'" size="small" type="info" effect="plain">纳管网络设备</el-tag>
+              <el-tag v-else-if="row.type === 'Disabled'" size="small" type="danger" effect="plain">已禁用</el-tag>
+              <el-tag v-else-if="row.type === 'Mapping_Only'" size="small" type="info" effect="plain">仅使用者登记</el-tag>
               <el-tag v-else-if="row.type === 'L2_Access' && row.edge_kind === 'unmanaged'" size="small" type="warning" effect="plain">对端未纳管设备</el-tag>
               <el-tag v-else-if="row.type === 'L2_Access' && row.is_edge" size="small" type="success">末端接入端口</el-tag>
               <el-tag v-else-if="row.type === 'L2_Access'" size="small" type="warning">上联 / 互联端口</el-tag>
               <el-tag v-else size="small" type="warning">三层网关</el-tag>
+            </template>
+          </el-table-column>
+          <el-table-column label="可信度" width="118">
+            <template #default="{ row }">
+              <el-tag size="small" effect="plain"
+                      :type="row.confidence >= 80 ? 'success' : row.confidence >= 60 ? 'warning' : 'info'">
+                {{ row.confidence_label }} {{ row.confidence }}
+              </el-tag>
+              <div v-if="row.last_seen_label" class="muted" style="font-size: 11px">观测：{{ row.last_seen_label }}</div>
             </template>
           </el-table-column>
           <el-table-column prop="extra" label="备注" min-width="150" show-overflow-tooltip />
@@ -95,7 +117,7 @@
       </div>
 
       <!-- 拓扑定位 -->
-      <div v-if="results.length && selected && selected.type !== 'Mapping_Only'" class="card card-pad topo-card">
+      <div v-if="results.length && selected && selected.type !== 'Mapping_Only' && selected.type !== 'Disabled'" class="card card-pad topo-card">
         <div class="card-head topo-head">
           <div class="card-title">
             <el-icon><Share /></el-icon>
@@ -115,10 +137,11 @@
               <span class="sum-value mono">{{ selected.target_ip || fmtMac(selected.target_mac) || '-' }}</span>
               <span v-if="selected.target_ip && selected.target_mac" class="muted mono">{{ fmtMac(selected.target_mac) }}</span>
             </div>
-            <div class="sum-item" v-if="selected.owner || selected.org || selected.user_phone">
+            <div class="sum-item sum-wide" v-if="selected.owner || selected.org || selected.user_phone">
               <span class="sum-label">使用人</span>
-              <span class="sum-value">{{ [selected.owner, selected.org].filter(Boolean).join(' / ') || '-' }}</span>
-              <span v-if="selected.user_phone" class="muted">{{ selected.user_phone }}</span>
+              <span class="sum-value">{{ selected.owner || '-' }}</span>
+              <span v-if="selected.org" class="muted">{{ selected.org }}</span>
+              <span v-if="selected.user_phone" class="muted mono">{{ selected.user_phone }}</span>
               <el-tag v-if="selected.user_source" size="small" type="success" effect="plain">
                 {{ selected.user_source === 'mapping' ? '对应关系表' : 'IPAM 台账' }}
               </el-tag>
@@ -138,6 +161,11 @@
               <span class="sum-label">端口信息</span>
               <span class="sum-value">{{ [selected.port_status, selected.port_speed, selected.port_desc].filter(Boolean).join(' · ') }}</span>
             </div>
+            <div class="sum-item" v-if="selected.confidence_label">
+              <span class="sum-label">定位可信度</span>
+              <span class="sum-value">{{ selected.confidence_label }} · {{ selected.confidence }} 分</span>
+              <span v-if="selected.last_seen_label" class="muted">最近观测：{{ selected.last_seen_label }}</span>
+            </div>
             <div class="sum-item" v-if="rootInfo">
               <span class="sum-label">根设备</span>
               <span class="sum-value">{{ rootInfo.label || rootInfo.ip }}</span>
@@ -146,7 +174,7 @@
             </div>
             <div class="sum-item" v-if="selected.neighbor_device">
               <span class="sum-label">LLDP 对端</span>
-              <span class="sum-value">{{ selected.neighbor_device }}<span v-if="selected.neighbor_interface" class="mono"> {{ selected.neighbor_interface }}</span></span>
+              <span class="sum-value">{{ selected.neighbor_device }}<span v-if="selected.neighbor_interface" class="mono">&nbsp;{{ selected.neighbor_interface }}</span></span>
               <el-tag size="small" :type="selected.neighbor_managed ? 'success' : 'warning'" effect="plain">
                 {{ selected.neighbor_managed ? '已纳管设备' : '未纳管设备' }}
               </el-tag>
@@ -157,7 +185,9 @@
             <el-button size="small" plain type="primary" @click="goDiagnose">一键排障诊断</el-button>
             <el-button size="small" plain @click="goPortsPanel">打开设备端口面板</el-button>
           </div>
-          <el-alert v-if="selected.type === 'L3_Gateway'" type="warning" :closable="false" show-icon style="margin-bottom: 10px"
+          <el-alert v-if="selected.type === 'Managed_Device'" type="info" :closable="false" show-icon style="margin-bottom: 10px"
+            title="该 IP 属于纳管网络设备，此处展示的是它与上游设备之间的 LLDP 上联/互联端口，不是终端接入端口。" />
+          <el-alert v-else-if="selected.type === 'L3_Gateway'" type="warning" :closable="false" show-icon style="margin-bottom: 10px"
             title="仅定位到三层网关的 ARP 接口，未在 MAC 表中找到二层接入端口；下方拓扑已高亮网关设备。" />
           <el-alert v-else-if="selected.edge_kind === 'unmanaged'" type="info" :closable="false" show-icon style="margin-bottom: 10px"
             :title="`该端口对端为未纳管设备 ${selected.neighbor_device || '-'}${selected.neighbor_interface ? '（' + selected.neighbor_interface + '）' : ''}：终端位于该设备之后，这是当前纳管范围内最接近终端的端口；其余命中的上联端口为同 VLAN 泛洪学习结果。`" />
@@ -167,13 +197,12 @@
             :title="pathMissingText" />
 
           <div class="topo-wrap" v-loading="graphLoading">
-            <TopologyGraph
+            <DeviceTopologyX6
               v-if="viewGraph"
               :graph="viewGraph.graph"
               :highlights="viewGraph.highlights"
               :focus="focusPath"
-              :flow="true"
-              layout="TB"
+              layout="LR"
             />
             <el-empty v-else-if="!graphLoading" :description="selected.network ? `网络「${selected.network}」暂无拓扑数据` : '该定位结果缺少网络信息'" :image-size="64" />
           </div>
@@ -192,6 +221,8 @@
         </div>
       </div>
     </div>
+    </template>
+    <terminals-panel v-else embedded />
   </div>
 </template>
 
@@ -200,13 +231,21 @@ import { computed, onMounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { ElMessage } from 'element-plus'
 import { Search, InfoFilled, Share } from '@element-plus/icons-vue'
-import TopologyGraph from '../components/TopologyGraph.vue'
+import DeviceTopologyX6 from '../components/DeviceTopologyX6.vue'
+import TerminalsPanel from './Terminals.vue'
 import { get, qs, shortPort } from '../api'
 import { appState } from '../store'
 
 const HISTORY_KEY = 'netpivot.terminal.history'
 const route = useRoute()
 const router = useRouter()
+const viewMode = ref(route.query.view === 'ledger' ? 'ledger' : 'track')
+function onViewChange(val) {
+  const next = { ...route.query }
+  if (val === 'ledger') next.view = 'ledger'
+  else delete next.view
+  router.replace({ path: '/terminal', query: next })
+}
 const networks = computed(() => appState.networks || [])
 const network = ref('')
 const query = ref('')
@@ -244,6 +283,8 @@ function fmtMac(v) {
 }
 function judgementLabel(row) {
   if (!row) return ''
+  if (row.type === 'Managed_Device') return '纳管网络设备'
+  if (row.type === 'Disabled') return '已禁用'
   if (row.type === 'Mapping_Only') return '仅使用者登记'
   if (row.type === 'L3_Gateway') return '三层网关'
   if (row.edge_kind === 'unmanaged') return '对端未纳管设备'
@@ -345,6 +386,50 @@ function findNode(nodes, ip, name) {
   return null
 }
 
+function buildPathHighlights(baseNodes, baseEdges, startNode, endNode, color = '#2563eb') {
+  const hlNodes = []
+  const hlLinks = []
+  const pathIds = []
+  if (!startNode || !endNode || startNode.id === endNode.id) return { hlNodes, hlLinks, pathIds }
+  const adj = new Map()
+  for (const e of baseEdges) {
+    if (!adj.has(e.source)) adj.set(e.source, [])
+    if (!adj.has(e.target)) adj.set(e.target, [])
+    adj.get(e.source).push(e.target)
+    adj.get(e.target).push(e.source)
+  }
+  const prev = new Map([[startNode.id, null]])
+  const queue = [startNode.id]
+  while (queue.length && !prev.has(endNode.id)) {
+    const cur = queue.shift()
+    for (const nxt of adj.get(cur) || []) {
+      if (!prev.has(nxt)) {
+        prev.set(nxt, cur)
+        queue.push(nxt)
+      }
+    }
+  }
+  if (!prev.has(endNode.id)) return { hlNodes, hlLinks, pathIds }
+  const ids = []
+  let cur = endNode.id
+  while (cur) {
+    ids.unshift(cur)
+    cur = prev.get(cur)
+  }
+  pathIds.push(...ids)
+  const nodeById = Object.fromEntries(baseNodes.map((n) => [n.id, n]))
+  for (const id of ids) {
+    const n = nodeById[id]
+    if (n) hlNodes.push({ name: n.label, ip: n.ip, color })
+  }
+  for (let i = 0; i < ids.length - 1; i += 1) {
+    const a = nodeById[ids[i]]
+    const b = nodeById[ids[i + 1]]
+    if (a && b) hlLinks.push({ src: a.ip || a.label, dst: b.ip || b.label, color, bidirectional: true })
+  }
+  return { hlNodes, hlLinks, pathIds }
+}
+
 const viewGraph = computed(() => {
   const base = graph.value
   const r = selected.value
@@ -352,6 +437,24 @@ const viewGraph = computed(() => {
   const baseNodes = base.nodes || []
   const baseEdges = base.edges || []
   const swNode = findNode(baseNodes, r.switch_ip, r.switch_name)
+  // 纳管网络设备：从根设备开始高亮到该设备的上联路径，不再伪造终端节点
+  if (r.type === 'Managed_Device') {
+    const rootNode = findNode(baseNodes, base.root?.ip, base.root?.label)
+    const targetNode = findNode(baseNodes, r.target_ip, r.target_ip)
+    const endNode = targetNode || swNode
+    const pathInfo = buildPathHighlights(baseNodes, baseEdges, rootNode, endNode)
+    const hlNodes = pathInfo.hlNodes
+    const targetHl = targetNode
+      ? { name: targetNode.label, ip: targetNode.ip, color: '#16a34a' }
+      : (r.target_ip ? { name: r.target_ip, ip: r.target_ip, color: '#16a34a' } : null)
+    if (targetHl) {
+      const idx = hlNodes.findIndex((n) => n.ip === targetHl.ip && n.name === targetHl.name)
+      if (idx >= 0) hlNodes[idx] = targetHl
+      else hlNodes.push(targetHl)
+    }
+    if (!hlNodes.length && swNode) hlNodes.push({ name: swNode.label, ip: swNode.ip, color: '#2563eb' })
+    return { graph: { ...base, nodes: baseNodes, edges: baseEdges }, highlights: { nodes: hlNodes, links: pathInfo.hlLinks }, pathIds: pathInfo.pathIds }
+  }
   if (!swNode) return { graph: { ...base, nodes: baseNodes, edges: baseEdges }, highlights: { nodes: [], links: [] }, pathIds: [] }
 
   const mainColor = r.type === 'L2_Access' && r.is_edge ? '#16a34a' : '#f59e0b'
@@ -468,6 +571,10 @@ watch(
     }
   },
 )
+watch(
+  () => route.query.view,
+  (val) => { viewMode.value = val === 'ledger' ? 'ledger' : 'track' },
+)
 
 onMounted(runFromRoute)
 </script>
@@ -535,28 +642,48 @@ onMounted(runFromRoute)
 }
 .selected-summary {
   display: flex;
-  gap: 10px 22px;
   flex-wrap: wrap;
+  align-items: stretch;
+  gap: 10px;
   background: #f8fafc;
   border: 1px solid #e5e7eb;
   border-radius: 8px;
-  padding: 9px 12px;
-  margin-bottom: 10px;
+  padding: 10px 12px;
+  margin-bottom: 12px;
 }
 .sum-item {
-  display: flex;
-  align-items: baseline;
-  gap: 6px;
-  flex-wrap: wrap;
+  display: block;
+  flex: 0 1 auto;
+  max-width: 100%;
+  min-width: 0;
+  padding: 8px 10px;
+  border: 1px solid var(--np-border, #e8edf4);
+  border-radius: 7px;
+  background: var(--np-surface, #ffffff);
   font-size: 12.5px;
+  line-height: 1.75;
+  word-break: break-word;
 }
 .sum-label {
-  color: #6b7280;
-  font-size: 12px;
+  display: block;
+  color: var(--np-text-muted, #6b7280);
+  font-size: 11.5px;
+  line-height: 1.4;
+  margin-bottom: 3px;
+  letter-spacing: 0.2px;
 }
 .sum-value {
-  color: #111827;
+  color: var(--np-text, #111827);
   font-weight: 600;
+  margin-right: 8px;
+}
+.sum-item .muted {
+  color: var(--np-text-muted, #6b7280);
+  margin-right: 8px;
+}
+.sum-item .el-tag {
+  margin-right: 6px;
+  vertical-align: 1px;
 }
 .topo-wrap {
   height: 460px;
@@ -565,7 +692,8 @@ onMounted(runFromRoute)
   overflow: hidden;
   padding: 4px;
 }
-.topo-wrap > :deep(.cy-container) {
+.topo-wrap > :deep(.cy-container),
+.topo-wrap > :deep(.dt-wrap) {
   height: 100%;
   border: none;
 }

@@ -71,6 +71,23 @@
           <el-button :icon="Upload" @click="fileInput?.click()">选择备份文件并恢复</el-button>
         </div>
         <div class="maint-card">
+          <div class="maint-title">整机迁移（换电脑部署）</div>
+          <div class="hint">
+            迁移包 = 数据库 + 主密钥（凭据 / 企微 / TOTP 的加密密钥）+ 快照等运行文件。新电脑装好程序后导入即可完整还原，
+            无需手工拷贝 data 目录；导入时会自动把快照目录修正为新机器路径。
+          </div>
+          <div class="toolbar-row" style="margin-top: 10px">
+            <el-checkbox v-model="migrationIncludeFiles">包含快照与文件数据</el-checkbox>
+            <el-button type="primary" plain :icon="Download" :loading="exportingMigration" @click="exportMigration">导出迁移包</el-button>
+            <el-button :icon="Upload" :loading="importingMigration" @click="migrationInput?.click()">导入迁移包</el-button>
+            <input ref="migrationInput" type="file" accept=".zip" style="display: none" @change="onMigrationPicked" />
+          </div>
+          <el-alert type="warning" :closable="false" show-icon style="margin-top: 8px"
+            title="导入会覆盖当前数据库、主密钥与快照文件（系统会先自动备份当前数据库），完成后需要重新登录。" />
+          <el-alert v-if="migrationResult" :type="migrationResult.ok ? 'success' : 'error'" :closable="false" show-icon style="margin-top: 8px"
+            :title="migrationResult.message" :description="migrationResult.detail" />
+        </div>
+        <div class="maint-card">
           <div class="maint-title">服务器上的自动备份</div>
           <div class="hint">包含恢复前自动备份与手动生成的备份文件，位于 data/backups/。</div>
           <el-table v-if="backups.length" :data="backups" size="small" style="margin-top: 10px">
@@ -125,6 +142,7 @@
           <el-select v-model="reportNetwork" placeholder="全部网络" clearable style="width: 180px">
             <el-option v-for="n in networks" :key="n.network" :label="n.network" :value="n.network" />
           </el-select>
+          <el-button :icon="Download" :loading="exportingHealth" @click="exportHealthCsv">导出健康数据 CSV</el-button>
           <el-button type="primary" :icon="Document" :loading="generating" @click="generateReport">立即生成巡检报告</el-button>
         </div>
         <el-table v-if="reports.length" :data="reports" size="small" style="margin-top: 10px">
@@ -283,6 +301,7 @@ const reports = ref([])
 const networks = ref([])
 const reportNetwork = ref('')
 const generating = ref(false)
+const exportingHealth = ref(false)
 const backingUp = ref(false)
 const savingOps = ref(false)
 const fileInput = ref(null)
@@ -519,6 +538,72 @@ async function restoreByName(row) {
   }
 }
 
+// ===== 整机迁移 =====
+const exportingMigration = ref(false)
+const importingMigration = ref(false)
+const migrationIncludeFiles = ref(true)
+const migrationInput = ref(null)
+const migrationResult = ref(null)
+
+async function exportMigration() {
+  exportingMigration.value = true
+  try {
+    const token = localStorage.getItem('netpivot.token') || ''
+    const url = `/api/system/migration/export?include_files=${migrationIncludeFiles.value ? 'true' : 'false'}`
+    const resp = await fetch(url, { headers: { Authorization: `Bearer ${token}` } })
+    if (!resp.ok) throw new Error(`导出失败: HTTP ${resp.status}`)
+    const blob = await resp.blob()
+    const cd = resp.headers.get('content-disposition') || ''
+    const m = cd.match(/filename="?([^";]+)"?/)
+    saveBlob(blob, m ? m[1] : `netpivot-migration-${Date.now()}.zip`)
+    ElMessage.success('迁移包已生成并开始下载')
+  } catch (e) {
+    ElMessage.error(e.message)
+  } finally {
+    exportingMigration.value = false
+  }
+}
+
+async function onMigrationPicked(ev) {
+  const file = ev.target.files?.[0]
+  ev.target.value = ''
+  if (!file) return
+  try {
+    await ElMessageBox.confirm(
+      `确定导入迁移包「${file.name}」？当前数据库、主密钥与快照文件将被覆盖（系统会先自动备份当前数据库）。`,
+      '导入整机迁移包', { type: 'warning', confirmButtonText: '确认导入', cancelButtonText: '取消' },
+    )
+  } catch {
+    return
+  }
+  importingMigration.value = true
+  try {
+    const b64 = await readFileBase64(file)
+    const res = await post('/api/system/migration/import', { data_base64: b64 })
+    handleMigrationSuccess(res)
+  } catch (e) {
+    migrationResult.value = { ok: false, message: '导入失败', detail: e.message }
+    ElMessage.error(e.message)
+  } finally {
+    importingMigration.value = false
+  }
+}
+
+function handleMigrationSuccess(res) {
+  const files = res.files || {}
+  const parts = [
+    `恢复前自动备份：${res.pre_backup || '-'}`,
+    `数据：用户 ${res.counts?.users} / 网络 ${res.counts?.networks} / 设备 ${res.counts?.devices} / 资产 ${res.counts?.assets}`,
+    `主密钥：${res.master_key_restored ? '已还原（凭据可正常解密）' : '未变更'}`,
+    `文件：${Object.entries(files).map(([k, v]) => `${k} ${v} 个`).join('、') || '无'}`,
+  ]
+  if (res.snapshot_root_to) parts.push(`快照目录已改为：${res.snapshot_root_to}`)
+  migrationResult.value = { ok: true, message: res.message || '导入成功', detail: parts.join('；') }
+  ElMessage.success('迁移包导入成功，即将重新登录')
+  clearAuth()
+  setTimeout(() => router.replace('/login'), 1500)
+}
+
 function handleRestoreSuccess(res) {
   restoreResult.value = {
     ok: true, message: res.message || '恢复成功',
@@ -542,6 +627,21 @@ async function generateReport() {
     ElMessage.error(e.message)
   } finally {
     generating.value = false
+  }
+}
+
+async function exportHealthCsv() {
+  exportingHealth.value = true
+  try {
+    const net = reportNetwork.value || ''
+    const text = await get(`/api/health/export${net ? `?network=${encodeURIComponent(net)}` : ''}`)
+    const blob = new Blob([String(text || '')], { type: 'text/csv;charset=utf-8' })
+    saveBlob(blob, `netpivot-health-${new Date().toISOString().slice(0, 10)}.csv`)
+    ElMessage.success('健康数据已导出，可用 Excel 打开')
+  } catch (e) {
+    ElMessage.error(e.message)
+  } finally {
+    exportingHealth.value = false
   }
 }
 

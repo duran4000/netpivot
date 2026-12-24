@@ -6,6 +6,7 @@
         <i class="sq free"></i>空闲
         <i class="sq allocated"></i>已分配
         <i class="sq observed"></i>未登记
+        <i class="sq disabled"></i>已禁用
         <i class="sq reserved"></i>保留/网关
         <i class="sq conflict"></i>冲突
       </span>
@@ -18,7 +19,8 @@
           <span class="mig-counts">
             <b class="free">{{ g.counts.free || 0 }}</b> 空闲 ·
             <b>{{ g.counts.allocated || 0 }}</b> 已分配 ·
-            <b class="observed">{{ g.counts.observed || 0 }}</b> 未登记
+            <b class="observed">{{ g.counts.observed || 0 }}</b> 未登记<template v-if="g.counts.disabled"> ·
+            <b>{{ g.counts.disabled }}</b> 已禁用</template>
           </span>
         </div>
         <div class="mig-grid">
@@ -54,7 +56,7 @@ const groups = ref([])
 let seq = 0
 
 function stateLabel(s) {
-  return { free: '空闲', allocated: '已分配', observed: '未登记', reserved: '保留', conflict: '冲突' }[s] || s
+  return { free: '空闲', allocated: '已分配', observed: '未登记', disabled: '已禁用', reserved: '保留', conflict: '冲突' }[s] || s
 }
 
 async function load() {
@@ -115,6 +117,7 @@ watch(() => props.network, load, { immediate: true })
 .sq.free { background: #e5e7eb; }
 .sq.allocated { background: #22c55e; }
 .sq.observed { background: #f59e0b; }
+.sq.disabled { background: #334155; }
 .sq.reserved { background: #8b5cf6; }
 .sq.conflict { background: #ef4444; }
 .mig-selected {
@@ -177,6 +180,7 @@ watch(() => props.network, load, { immediate: true })
 }
 .mig-tile.st-allocated { background: #22c55e; color: #fff; }
 .mig-tile.st-observed { background: #f59e0b; color: #fff; }
+.mig-tile.st-disabled { background: #334155; color: #fff; }
 .mig-tile.st-reserved { background: #8b5cf6; color: #fff; }
 .mig-tile.st-conflict { background: #ef4444; color: #fff; }
 .mig-tile.disabled { cursor: not-allowed; opacity: 0.85; }

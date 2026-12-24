@@ -7,7 +7,7 @@ from typing import Any, Callable
 
 from .. import config, db
 from . import vendor as V
-from .parser import parse_snapshot_text
+from .parser import parse_snapshot_text, split_sections
 
 _IP_RE = re.compile(r"((?:(?:25[0-5]|2[0-4]\d|[01]?\d\d?)\.){3}(?:25[0-5]|2[0-4]\d|[01]?\d\d?))")
 
@@ -106,81 +106,118 @@ def find_latest_snapshots(network: str | None = None, ips: list[str] | None = No
     return found
 
 
-def save_parsed_result(result: dict[str, Any], source_file: str = "", run_id: int = 0) -> dict[str, Any]:
-    """把解析结果覆盖写入数据库（按 network + device_ip），并记录与旧状态的差异事件。"""
+def section_refresh_flags(present_sections: set[str] | None) -> dict[str, bool]:
+    """按快照实际包含的命令段决定要刷新哪些解析表；present_sections 为 None 时按全量处理。"""
+    keys = ("asset", "lldp", "arp", "mac", "route", "interfaces", "stp", "config")
+    if present_sections is None:
+        return {k: True for k in keys}
+    secs = set(present_sections)
+    return {
+        "asset": bool(secs & {"get_version", "get_config"}),
+        "lldp": bool(secs & {"get_lldp_brief", "get_lldp_detail"}),
+        "arp": "get_arp" in secs,
+        "mac": "get_mac" in secs,
+        "route": "get_route" in secs,
+        "interfaces": bool(secs & {"get_interface_brief", "get_interface_desc", "get_interface_detail"}),
+        "stp": "get_stp" in secs,
+        "config": "get_config" in secs,
+    }
+
+
+def save_parsed_result(result: dict[str, Any], source_file: str = "", run_id: int = 0,
+                       present_sections: set[str] | None = None) -> dict[str, Any]:
+    """把解析结果写入数据库（按 network + device_ip），并记录与旧状态的差异事件。
+
+    present_sections 为空时按全量覆盖写入；指定后只刷新快照实际包含的命令对应的表，
+    避免只采集 L2 转发表等局部快照时把该设备的其他解析数据清空。
+    """
     from ..services import changes
 
     net = result["network_name"]
     ip = result["device_ip"]
     asset = result["asset"]
+    flags = section_refresh_flags(present_sections)
     alert_actions: list[dict[str, Any]] = []
     with db.session() as conn:
         old_state = changes.snapshot_old_state(conn, net, ip)
-        for table in ("device_assets", "lldp_neighbors", "arp_table", "mac_table",
-                      "route_table", "interface_table", "stp_table"):
-            conn.execute(f"DELETE FROM {table} WHERE network_name = ? AND device_ip = ?", (net, ip))
-        conn.execute(
-            """INSERT INTO device_assets(network_name, device_ip, hostname, vendor, model, serial_number,
-               software_version, uptime, source_file, updated_at)
-               VALUES (?,?,?,?,?,?,?,?,?, datetime('now','localtime'))""",
-            (net, ip, asset.get("hostname", "Unknown"), asset.get("vendor", ""), asset.get("model", ""),
-             asset.get("serial_number", ""), asset.get("software_version", ""), asset.get("uptime", ""), source_file),
-        )
-        # 采集解析后，用设备自身 sysname（hostname）自动回填设备管理列表中的名称
-        hostname = (asset.get("hostname") or "").strip()
-        if hostname and hostname.lower() not in ("unknown", "-", "none", "null"):
+        for table, enabled in (
+            ("device_assets", flags["asset"]), ("lldp_neighbors", flags["lldp"]),
+            ("arp_table", flags["arp"]), ("mac_table", flags["mac"]),
+            ("route_table", flags["route"]), ("interface_table", flags["interfaces"]),
+            ("stp_table", flags["stp"]),
+        ):
+            if enabled:
+                conn.execute(f"DELETE FROM {table} WHERE network_name = ? AND device_ip = ?", (net, ip))
+        if flags["asset"]:
             conn.execute(
-                """UPDATE devices SET name = ? WHERE ip = ? AND id IN (
-                       SELECT nd.device_id FROM network_devices nd
-                       JOIN networks n ON n.id = nd.network_id
-                       WHERE n.name = ?)""",
-                (hostname, ip, net),
+                """INSERT INTO device_assets(network_name, device_ip, hostname, vendor, model, serial_number,
+                   software_version, uptime, source_file, updated_at)
+                   VALUES (?,?,?,?,?,?,?,?,?, datetime('now','localtime'))""",
+                (net, ip, asset.get("hostname", "Unknown"), asset.get("vendor", ""), asset.get("model", ""),
+                 asset.get("serial_number", ""), asset.get("software_version", ""), asset.get("uptime", ""), source_file),
             )
-        conn.executemany(
-            """INSERT INTO lldp_neighbors(network_name, device_ip, local_interface, remote_device_name,
-               remote_interface, remote_ip, remote_chassis, remote_vendor_hint, remote_model_hint)
-               VALUES (?,?,?,?,?,?,?,?,?)""",
-            [(net, ip, r.get("local_interface", ""), r.get("remote_device_name", ""), r.get("remote_interface", ""),
-              r.get("remote_ip", ""), r.get("remote_chassis", ""), r.get("remote_vendor_hint", ""),
-              r.get("remote_model_hint", "")) for r in result.get("lldp", [])],
-        )
-        conn.executemany(
-            """INSERT INTO arp_table(network_name, device_ip, ip_address, mac_address, vlan, interface, type, vpn_instance)
-               VALUES (?,?,?,?,?,?,?,?)""",
-            [(net, ip, r.get("ip_address", ""), r.get("mac_address", ""), r.get("vlan", ""), r.get("interface", ""),
-              r.get("type", ""), r.get("vpn_instance", "")) for r in result.get("arp", [])],
-        )
-        conn.executemany(
-            """INSERT INTO mac_table(network_name, device_ip, mac_address, vlan, interface, type, status)
-               VALUES (?,?,?,?,?,?,?)""",
-            [(net, ip, r.get("mac_address", ""), r.get("vlan", ""), r.get("interface", ""),
-              r.get("type", ""), r.get("status", "")) for r in result.get("mac", [])],
-        )
-        conn.executemany(
-            """INSERT INTO route_table(network_name, device_ip, dest_network, mask, proto, pre, cost, next_hop, interface)
-               VALUES (?,?,?,?,?,?,?,?,?)""",
-            [(net, ip, r.get("dest_network", ""), r.get("mask", ""), r.get("proto", ""),
-              int(r.get("pre") or 0), int(r.get("cost") or 0), r.get("next_hop", ""), r.get("interface", ""))
-             for r in result.get("route", [])],
-        )
-        conn.executemany(
-            """INSERT INTO interface_table(network_name, device_ip, name, phy_status, proto_status, speed, duplex,
-               description, mode, vlan, in_util, out_util, in_errors, out_errors)
-               VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
-            [(net, ip, r.get("name", ""), r.get("phy_status", ""), r.get("proto_status", ""), r.get("speed", ""),
-              r.get("duplex", ""), r.get("description", ""), r.get("mode", ""), r.get("vlan", ""),
-              float(r.get("in_util") or 0), float(r.get("out_util") or 0),
-              int(r.get("in_errors") or 0), int(r.get("out_errors") or 0))
-             for r in result.get("interfaces", [])],
-        )
-        conn.executemany(
-            """INSERT INTO stp_table(network_name, device_ip, interface, role, state, protection, vlan)
-               VALUES (?,?,?,?,?,?,?)""",
-            [(net, ip, r.get("interface", ""), r.get("role", ""), r.get("state", ""),
-              r.get("protection", ""), r.get("vlan", "")) for r in result.get("stp", [])],
-        )
+            # 采集解析后，用设备自身 sysname（hostname）自动回填设备管理列表中的名称
+            hostname = (asset.get("hostname") or "").strip()
+            if hostname and hostname.lower() not in ("unknown", "-", "none", "null"):
+                conn.execute(
+                    """UPDATE devices SET name = ? WHERE ip = ? AND id IN (
+                           SELECT nd.device_id FROM network_devices nd
+                           JOIN networks n ON n.id = nd.network_id
+                           WHERE n.name = ?)""",
+                    (hostname, ip, net),
+                )
+        if flags["lldp"]:
+            conn.executemany(
+                """INSERT INTO lldp_neighbors(network_name, device_ip, local_interface, remote_device_name,
+                   remote_interface, remote_ip, remote_chassis, remote_vendor_hint, remote_model_hint)
+                   VALUES (?,?,?,?,?,?,?,?,?)""",
+                [(net, ip, r.get("local_interface", ""), r.get("remote_device_name", ""), r.get("remote_interface", ""),
+                  r.get("remote_ip", ""), r.get("remote_chassis", ""), r.get("remote_vendor_hint", ""),
+                  r.get("remote_model_hint", "")) for r in result.get("lldp", [])],
+            )
+        if flags["arp"]:
+            conn.executemany(
+                """INSERT INTO arp_table(network_name, device_ip, ip_address, mac_address, vlan, interface, type, vpn_instance)
+                   VALUES (?,?,?,?,?,?,?,?)""",
+                [(net, ip, r.get("ip_address", ""), r.get("mac_address", ""), r.get("vlan", ""), r.get("interface", ""),
+                  r.get("type", ""), r.get("vpn_instance", "")) for r in result.get("arp", [])],
+            )
+        if flags["mac"]:
+            conn.executemany(
+                """INSERT INTO mac_table(network_name, device_ip, mac_address, vlan, interface, type, status)
+                   VALUES (?,?,?,?,?,?,?)""",
+                [(net, ip, r.get("mac_address", ""), r.get("vlan", ""), r.get("interface", ""),
+                  r.get("type", ""), r.get("status", "")) for r in result.get("mac", [])],
+            )
+        if flags["route"]:
+            conn.executemany(
+                """INSERT INTO route_table(network_name, device_ip, dest_network, mask, proto, pre, cost, next_hop, interface)
+                   VALUES (?,?,?,?,?,?,?,?,?)""",
+                [(net, ip, r.get("dest_network", ""), r.get("mask", ""), r.get("proto", ""),
+                  int(r.get("pre") or 0), int(r.get("cost") or 0), r.get("next_hop", ""), r.get("interface", ""))
+                 for r in result.get("route", [])],
+            )
+        if flags["interfaces"]:
+            conn.executemany(
+                """INSERT INTO interface_table(network_name, device_ip, name, phy_status, proto_status, speed, duplex,
+                   description, mode, vlan, in_util, out_util, in_errors, out_errors)
+                   VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                [(net, ip, r.get("name", ""), r.get("phy_status", ""), r.get("proto_status", ""), r.get("speed", ""),
+                  r.get("duplex", ""), r.get("description", ""), r.get("mode", ""), r.get("vlan", ""),
+                  float(r.get("in_util") or 0), float(r.get("out_util") or 0),
+                  int(r.get("in_errors") or 0), int(r.get("out_errors") or 0))
+                 for r in result.get("interfaces", [])],
+            )
+        if flags["stp"]:
+            conn.executemany(
+                """INSERT INTO stp_table(network_name, device_ip, interface, role, state, protection, vlan)
+                   VALUES (?,?,?,?,?,?,?)""",
+                [(net, ip, r.get("interface", ""), r.get("role", ""), r.get("state", ""),
+                  r.get("protection", ""), r.get("vlan", "")) for r in result.get("stp", [])],
+            )
         try:
-            event_count = changes.diff_and_record(conn, run_id, net, ip, old_state, result, alert_actions)
+            event_count = changes.diff_and_record(conn, run_id, net, ip, old_state, result, alert_actions,
+                                                  present_sections=present_sections)
         except Exception:  # noqa: BLE001
             event_count = 0
     # 事务提交后再执行告警联动，避免 SQLite 写锁等待
@@ -198,6 +235,14 @@ def save_parsed_result(result: dict[str, Any], source_file: str = "", run_id: in
                     )
                 elif act.get("op") == "resolve":
                     alerts_svc.resolve(act.get("network", ""), act.get("rule_key", ""), act.get("object_id", ""))
+        except Exception:  # noqa: BLE001
+            pass
+    # 若该设备被标记为“IP-MAC 绑定生效设备”，解析 ARP 表后检查是否存在动态 ARP 表项
+    if flags["arp"]:
+        try:
+            from ..services import arp_binding
+
+            arp_binding.evaluate_device(net, ip)
         except Exception:  # noqa: BLE001
             pass
     return {
@@ -218,7 +263,9 @@ def parse_snapshot_file(path: str | Path, network_name: str, device_ip: str | No
     if not vendor:
         vendor = V.detect_vendor(text)
     result = parse_snapshot_text(text, device_ip, network_name, vendor)
-    stats = save_parsed_result(result, source_file=str(p), run_id=run_id)
+    sections = set(split_sections(text).keys())
+    stats = save_parsed_result(result, source_file=str(p), run_id=run_id,
+                               present_sections=sections or None)
     stats["issues"] = result.get("issues", [])
     return stats
 

@@ -49,10 +49,12 @@ SETTINGS_DEFAULTS: dict[str, str] = {
     # 平台扩展：可观测性 / 通知 / 数据保留
     "webhook_enabled": "false",
     "webhook_url": "",
+    "webhook_events": "alert",
     "syslog_enabled": "true",
     "syslog_port": "5514",
     "syslog_alert_keywords": "error,fail,down,conflict,loop",
     "probe_targets": "[]",
+    "probe_enabled": "true",
     "probe_interval_minutes": "5",
     "probe_last_run": "",
     "snmp_targets": "[]",

@@ -10,6 +10,8 @@
       <el-button :icon="Refresh" @click="loadAll">刷新</el-button>
     </div>
 
+    <load-error :message="loadError" @retry="loadAll" />
+
     <div v-if="!isAdmin" class="flow-strip card">
       <span class="flow-step"><b>1</b> 填写并提交申请</span>
       <el-icon class="flow-arrow"><ArrowRight /></el-icon>
@@ -232,6 +234,7 @@ import MiniIpGrid from '../components/MiniIpGrid.vue'
 
 const router = useRouter()
 const isAdmin = computed(() => appState.auth.user?.role === 'admin')
+const loadError = ref('')
 const tab = ref('submit')
 const networkOptions = ref([])
 
@@ -294,7 +297,7 @@ async function loadNetworks() {
         : networkOptions.value[0]
     }
   } catch (e) {
-    ElMessage.error(e.message)
+    loadError.value = e.message || '加载失败'
   }
 }
 
@@ -353,7 +356,7 @@ async function loadMine() {
   try {
     myRequests.value = await get('/api/requests/mine')
   } catch (e) {
-    ElMessage.error(e.message)
+    loadError.value = e.message || '加载失败'
   } finally {
     mineLoading.value = false
   }
@@ -365,13 +368,14 @@ async function loadReviewList() {
   try {
     allRequests.value = await get(`/api/requests${qs({ status: reviewFilter.value || undefined })}`)
   } catch (e) {
-    ElMessage.error(e.message)
+    loadError.value = e.message || '加载失败'
   } finally {
     reviewLoading.value = false
   }
 }
 
 async function loadAll() {
+  loadError.value = ''
   await loadNetworks()
   await loadMine()
   if (isAdmin.value) await loadReviewList()

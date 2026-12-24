@@ -1,60 +1,75 @@
 <template>
-  <div class="topology-view">
-    <div v-if="displayGraph" class="toolbar-row toolbar-card card card-pad">
-      <el-radio-group v-model="layout" size="small">
-        <el-radio-button value="TB" title="纵向层次布局（自动分层，减少连线交叉）">纵向</el-radio-button>
-        <el-radio-button value="LR" title="横向层次布局（自动分层，减少连线交叉）">横向</el-radio-button>
-      </el-radio-group>
-      <el-button size="small" @click="autoLayout">自动布局</el-button>
-      <el-select v-model="edgeStyle" size="small" style="width: 132px" title="连线样式">
-        <el-option label="连线：自动混用" value="auto" />
-        <el-option label="连线：纯曲线" value="curve" />
-        <el-option label="连线：折线" value="orth" />
-      </el-select>
-      <el-input v-model="search" placeholder="搜索设备名称 / IP" clearable size="default" style="width: 180px"
-        @keyup.enter="doSearch" @clear="doSearch">
-        <template #prefix><el-icon><Search /></el-icon></template>
-      </el-input>
-      <el-button :icon="Search" @click="doSearch">搜索</el-button>
-      <el-checkbox v-model="showUnmanaged">未纳管设备</el-checkbox>
-      <el-checkbox v-model="showEdgeLabels">端口标签</el-checkbox>
-      <el-checkbox v-model="groupByFloor" :disabled="Boolean(historyView)">按楼层分组</el-checkbox>
-      <template v-if="canManage && !historyView">
-        <el-button size="small" :loading="savingLayout" :disabled="groupByFloor" @click="saveLayout">保存布局</el-button>
-        <el-button v-if="hasSavedLayout" size="small" text type="warning" @click="resetLayout">重置布局</el-button>
-      </template>
-      <el-tag v-if="currentRoot" size="small" type="primary" effect="plain" title="网络拓扑与终端追踪均以该根设备为基准">
-        ★ 根设备：{{ currentRoot.label || currentRoot.ip }}
-      </el-tag>
-      <div class="flex1"></div>
-      <el-button size="small" type="success" plain @click="openCompare">拓扑对比</el-button>
-      <el-select v-model="selectedRun" size="small" placeholder="历史批次回溯" style="width: 190px" @change="onSelectRun">
-        <el-option label="当前（最新解析）" value="" />
-        <el-option v-for="r in timelineRuns" :key="r.id" :label="`${fmtTime(r.started_at)}${r.warning_count ? ' · ' + r.warning_count + ' 变更告警' : ''}`" :value="r.id" />
-      </el-select>
-      <el-dropdown @command="onExportCommand">
-        <el-button type="primary" size="default" :icon="Download">
-          导出 / 下载<el-icon class="el-icon--right"><ArrowDown /></el-icon>
-        </el-button>
-        <template #dropdown>
-          <el-dropdown-menu>
-            <el-dropdown-item command="png">导出 PNG 图片</el-dropdown-item>
-            <el-dropdown-item command="svg">导出 SVG 矢量图</el-dropdown-item>
-            <el-dropdown-item command="graphml">下载 GraphML（yEd）</el-dropdown-item>
-            <el-dropdown-item divided command="mermaid">查看 / 下载 Mermaid</el-dropdown-item>
-            <el-dropdown-item v-if="canManage" command="llm">大模型生成 Mermaid</el-dropdown-item>
-          </el-dropdown-menu>
-        </template>
-      </el-dropdown>
-      <el-dropdown v-if="canManage" @command="onPushCommand">
-        <el-button size="default" :icon="Promotion">推送<el-icon class="el-icon--right"><ArrowDown /></el-icon></el-button>
-        <template #dropdown>
-          <el-dropdown-menu>
-            <el-dropdown-item command="wecom">推送拓扑图到企业微信</el-dropdown-item>
-            <el-dropdown-item command="remote">上传拓扑文件到远程服务器</el-dropdown-item>
-          </el-dropdown-menu>
-        </template>
-      </el-dropdown>
+  <div ref="fsRoot" class="topology-view" :class="{ 'fs-mode': fsMode }">
+    <div v-if="displayGraph" class="toolbar-card card card-pad">
+      <div class="topo-toolbar-row">
+        <div class="topo-toolbar-group">
+          <el-radio-group v-model="layout" size="small">
+            <el-radio-button value="LR" title="横向层次布局（自动分层，减少连线交叉）">横向</el-radio-button>
+            <el-radio-button value="TB" title="纵向层次布局（自动分层，减少连线交叉）">纵向</el-radio-button>
+          </el-radio-group>
+          <el-button size="small" @click="autoLayout">自动布局</el-button>
+          <el-select v-model="edgeStyle" size="small" style="width: 132px" title="连线样式">
+            <el-option label="连线：纯曲线" value="curve" />
+            <el-option label="连线：自动混用" value="auto" />
+            <el-option label="连线：折线" value="orth" />
+          </el-select>
+          <span class="toolbar-divider"></span>
+          <recent-search-input v-model="search" history-key="topology.devices.search" placeholder="搜索设备名称 / IP" clearable size="small" style="width: 220px"
+            @keyup.enter="doSearch" @clear="doSearch" @select="doSearch()">
+            <template #prefix><el-icon><Search /></el-icon></template>
+          </recent-search-input>
+          <el-button size="small" :icon="Search" @click="doSearch">搜索</el-button>
+          <el-button size="small" :icon="QuestionFilled" title="查看操作帮助" @click="helpVisible = true">帮助</el-button>
+        </div>
+        <div class="topo-toolbar-group topo-toolbar-actions">
+          <el-button size="small" :icon="FullScreen" :title="fsMode ? '退出全屏 (Esc)' : '全屏显示设备拓扑'" @click="toggleFullscreen">
+            {{ fsMode ? '退出全屏' : '全屏' }}
+          </el-button>
+          <el-select v-model="selectedRun" size="small" placeholder="历史批次回溯" style="width: 180px" @change="onSelectRun">
+            <el-option label="当前（最新解析）" value="" />
+            <el-option v-for="r in timelineRuns" :key="r.id" :label="`${fmtTime(r.started_at)}${r.warning_count ? ' · ' + r.warning_count + ' 变更告警' : ''}`" :value="r.id" />
+          </el-select>
+          <el-button size="small" type="success" plain @click="openCompare">拓扑对比</el-button>
+          <template v-if="canManage && !historyView">
+            <el-button size="small" :loading="savingLayout" :disabled="groupByFloor" @click="saveLayout">保存布局</el-button>
+            <el-button v-if="hasSavedLayout" size="small" text type="warning" @click="resetLayout">重置布局</el-button>
+          </template>
+          <el-dropdown @command="onExportCommand">
+            <el-button type="primary" size="small" :icon="Download">
+              导出 / 下载<el-icon class="el-icon--right"><ArrowDown /></el-icon>
+            </el-button>
+            <template #dropdown>
+              <el-dropdown-menu>
+                <el-dropdown-item command="png">导出 PNG 图片</el-dropdown-item>
+                <el-dropdown-item command="svg">导出 SVG 矢量图</el-dropdown-item>
+                <el-dropdown-item command="graphml">下载 GraphML（yEd）</el-dropdown-item>
+                <el-dropdown-item divided command="mermaid">查看 / 下载 Mermaid</el-dropdown-item>
+                <el-dropdown-item v-if="canManage" command="llm">大模型生成 Mermaid</el-dropdown-item>
+              </el-dropdown-menu>
+            </template>
+          </el-dropdown>
+          <el-dropdown v-if="canManage" @command="onPushCommand">
+            <el-button size="small" :icon="Promotion">推送<el-icon class="el-icon--right"><ArrowDown /></el-icon></el-button>
+            <template #dropdown>
+              <el-dropdown-menu>
+                <el-dropdown-item command="wecom">推送拓扑图到企业微信</el-dropdown-item>
+                <el-dropdown-item command="remote">上传拓扑文件到远程服务器</el-dropdown-item>
+              </el-dropdown-menu>
+            </template>
+          </el-dropdown>
+        </div>
+      </div>
+      <div class="topo-toolbar-row topo-toolbar-sub">
+        <div class="topo-toolbar-group">
+          <span class="topo-toolbar-label">显示选项</span>
+          <el-checkbox v-model="showUnmanaged">未纳管设备</el-checkbox>
+          <el-checkbox v-model="showEdgeLabels">端口标签</el-checkbox>
+          <el-checkbox v-model="groupByFloor" :disabled="Boolean(historyView)">按楼层分组</el-checkbox>
+        </div>
+        <el-tag v-if="currentRoot" size="small" type="primary" effect="plain" class="root-tag" title="网络拓扑与终端追踪均以该根设备为基准">
+          ★ 根设备：{{ currentRoot.label || currentRoot.ip }}
+        </el-tag>
+      </div>
     </div>
 
     <div v-if="historyView" class="card timeline-banner">
@@ -112,7 +127,7 @@
             <i :style="{ background: roleColors[role] }"></i>{{ label }}
           </span>
           <span class="legend-item"><i class="unmanaged-dot"></i>未纳管</span>
-          <span class="legend-tip">拖拽节点可调整位置，管理员可保存布局</span>
+          <span class="legend-tip">拖拽节点可调整位置，空白处拖动平移画布，Shift+拖动可框选多台设备，管理员可保存布局</span>
         </div>
       </div>
       <div class="card detail-panel">
@@ -274,6 +289,22 @@
       </el-empty>
     </div>
 
+    <el-dialog v-model="helpVisible" title="设备拓扑操作帮助" width="620px">
+      <div class="help-list">
+        <div class="help-item"><b>分层布局</b>：横向/纵向按设备层级自动分层，点击「自动布局」可重新排布；拖拽节点可手动微调。</div>
+        <div class="help-item"><b>连通类型</b>：连线默认在曲线与折线间自动混用，可按需切换为纯曲线（更易区分交叉）或纯折线（更整齐）。</div>
+        <div class="help-item"><b>楼层分组</b>：勾选「按楼层分组」后接入设备按楼层归组展示，适合大型园区网络导览。</div>
+        <div class="help-item"><b>查找定位</b>：搜索设备名称或 IP，回车自动定位并高亮目标设备。</div>
+        <div class="help-item"><b>历史回溯</b>：右上选择历史解析批次，可查看该时刻拓扑并高亮新增/消失的节点与链路。</div>
+        <div class="help-item"><b>故障模拟</b>：选中节点或链路可就地模拟单点宕机/断链，查看受影响设备清单。</div>
+        <div class="help-item"><b>保存布局</b>：管理员调整后可保存，下次进入自动恢复；「重置布局」恢复自动排布。</div>
+        <div class="help-item"><b>导出分享</b>：支持导出 PNG / SVG / GraphML，也可生成 Mermaid 源码或推送到企业微信。</div>
+      </div>
+      <template #footer>
+        <el-button type="primary" @click="helpVisible = false">知道了</el-button>
+      </template>
+    </el-dialog>
+
     <el-dialog v-model="mermaidVisible" title="Mermaid 拓扑" width="860px" top="5vh">
       <div class="toolbar-row" style="margin-bottom: 10px">
         <el-radio-group v-model="mermaidTab" size="small">
@@ -381,10 +412,10 @@
 </template>
 
 <script setup>
-import { computed, nextTick, onMounted, reactive, ref, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { ElMessage, ElMessageBox } from 'element-plus'
-import { Search, Download, ArrowDown, Promotion } from '@element-plus/icons-vue'
+import { Search, Download, ArrowDown, Promotion, FullScreen, QuestionFilled } from '@element-plus/icons-vue'
 import DeviceTopologyX6 from '../components/DeviceTopologyX6.vue'
 import DeviceSnapshotDialog from '../components/DeviceSnapshotDialog.vue'
 import { get, post, put, del, qs, shortPort, ROLE_COLORS, ROLE_LABELS } from '../api'
@@ -397,9 +428,58 @@ const canManage = computed(() => appState.auth.user?.role === 'admin')
 const network = ref(appState.currentNetwork || '')
 const graph = ref(null)
 const loading = ref(false)
-const layout = ref('TB')
-const edgeStyle = ref('auto')
+const layout = ref('LR')
+const edgeStyle = ref('curve')
 const search = ref('')
+const fsRoot = ref(null)
+const fsMode = ref(false)
+const helpVisible = ref(false)
+let usingNativeFs = false
+
+function refitCanvas() {
+  nextTick(() => setTimeout(() => { graphRef.value?.fit?.() }, 140))
+}
+
+function onFullscreenChange() {
+  // 浏览器原生全屏被 Esc 或系统退出时，同步退出页面全屏模式
+  if (!document.fullscreenElement && fsMode.value && usingNativeFs) {
+    usingNativeFs = false
+    fsMode.value = false
+    refitCanvas()
+  }
+}
+
+function enterFullscreen() {
+  fsMode.value = true
+  usingNativeFs = false
+  document.addEventListener('fullscreenchange', onFullscreenChange)
+  const el = fsRoot.value
+  if (el?.requestFullscreen) {
+    el.requestFullscreen().then(() => { usingNativeFs = true }).catch(() => { usingNativeFs = false })
+  }
+  refitCanvas()
+}
+
+function exitFullscreen() {
+  if (document.fullscreenElement) document.exitFullscreen?.().catch(() => {})
+  usingNativeFs = false
+  fsMode.value = false
+  document.removeEventListener('fullscreenchange', onFullscreenChange)
+  refitCanvas()
+}
+
+function toggleFullscreen() {
+  if (fsMode.value) exitFullscreen()
+  else enterFullscreen()
+}
+
+function onGlobalKeydown(e) {
+  // 全屏模式下 Esc 退出全屏（原生全屏已由 fullscreenchange 处理）
+  if (e.key === 'Escape' && fsMode.value && !document.fullscreenElement) {
+    exitFullscreen()
+    e.preventDefault()
+  }
+}
 
 function autoLayout() {
   graphRef.value?.runLayout?.(layout.value)
@@ -954,6 +1034,13 @@ onMounted(async () => {
     const n = (graph.value?.nodes || []).find((x) => x.ip === focus || x.label === focus)
     if (n) selectedNode.value = n
   }
+  window.addEventListener('keydown', onGlobalKeydown)
+})
+
+onBeforeUnmount(() => {
+  window.removeEventListener('keydown', onGlobalKeydown)
+  document.removeEventListener('fullscreenchange', onFullscreenChange)
+  if (document.fullscreenElement) document.exitFullscreen?.().catch(() => {})
 })
 </script>
 
@@ -964,6 +1051,22 @@ onMounted(async () => {
   display: flex;
   flex-direction: column;
   overflow: hidden;
+}
+/* 全屏模式：固定覆盖整个视口并最大化拓扑画布（浏览器不支持原生全屏时同样可用） */
+.topology-view.fs-mode {
+  position: fixed;
+  inset: 0;
+  z-index: 2100;
+  margin: 0;
+  padding: 10px 14px;
+  background: var(--el-bg-color-page, #f5f7fa);
+  max-width: none;
+}
+.topology-view.fs-mode .topo-body {
+  min-height: 0;
+}
+.topology-view.fs-mode .graph-wrap {
+  height: 100%;
 }
 .compare-banner {
   background: #f0fdf4;
@@ -1034,8 +1137,48 @@ onMounted(async () => {
 }
 .toolbar-card {
   margin-bottom: 6px;
-  padding: 6px 10px;
+  padding: 8px 10px;
   flex-shrink: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.topo-toolbar-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 14px;
+  flex-wrap: wrap;
+}
+.topo-toolbar-group {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+.topo-toolbar-actions {
+  justify-content: flex-end;
+}
+.topo-toolbar-sub {
+  padding-top: 8px;
+  border-top: 1px dashed var(--np-border);
+}
+.topo-toolbar-label {
+  font-size: 12px;
+  color: var(--np-text-muted);
+}
+.toolbar-divider {
+  width: 1px;
+  height: 18px;
+  background: var(--np-border);
+  margin: 0 2px;
+}
+.root-tag {
+  max-width: 440px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 .timeline-banner {
   display: flex;
@@ -1295,4 +1438,19 @@ onMounted(async () => {
 html.dark .timeline-banner { background: #1e293b; border-color: #334155; color: #fbbf24; }
 html.dark .impact-box { background: #1f1315; border-color: #7f1d1d; }
 html.dark .in-name, html.dark .neighbor-name { color: #e5e7eb; }
+.help-list {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  font-size: 13px;
+  line-height: 1.7;
+  color: #334155;
+}
+.help-item b {
+  display: inline-block;
+  min-width: 84px;
+  color: #0f172a;
+}
+html.dark .help-list { color: #cbd5e1; }
+html.dark .help-item b { color: #e5e7eb; }
 </style>

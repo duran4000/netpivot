@@ -88,15 +88,23 @@ def _status_up(val: str) -> bool:
 
 def diff_and_record(conn, run_id: int, network: str, device_ip: str,
                     old: dict[str, Any], result: dict[str, Any],
-                    alert_actions: list[dict[str, Any]] | None = None) -> int:
+                    alert_actions: list[dict[str, Any]] | None = None,
+                    present_sections: set[str] | None = None) -> int:
     """对比旧状态与新解析结果，写入 change_events；返回事件数。
 
     注意：此时外层事务尚未提交，不能在本函数内直接调用告警服务（会触发数据库写锁等待），
     需要把告警动作追加到 alert_actions，由调用方在事务提交后执行。
+    present_sections 指定后仅对比快照实际包含的命令段，避免局部快照产生虚假的“消失”变更。
     """
     events = 0
     asset = result.get("asset") or {}
     old_asset = old.get("asset")
+    if present_sections is None:
+        flags = {k: True for k in ("asset", "lldp", "arp", "mac", "route", "interfaces", "stp", "config")}
+    else:
+        from ..core.sync import section_refresh_flags
+
+        flags = section_refresh_flags(present_sections)
 
     def add(*args: Any, **kwargs: Any) -> None:
         nonlocal events
@@ -104,56 +112,58 @@ def diff_and_record(conn, run_id: int, network: str, device_ip: str,
         events += 1
 
     # 1) 设备资产变化
-    if old_asset is None:
-        add("device", "info", "新增设备", f"{asset.get('hostname', '')} ({device_ip}) {asset.get('vendor', '')} {asset.get('model', '')}".strip(),
-            object_key=f"device|{device_ip}")
-    else:
-        if (old_asset.get("hostname") or "") != (asset.get("hostname") or ""):
-            add("device", "info", "设备名称变更",
-                f"{old_asset.get('hostname') or '-'} → {asset.get('hostname') or '-'}",
-                object_key=f"device|{device_ip}",
-                old_value=old_asset.get("hostname") or "", new_value=asset.get("hostname") or "")
-        if (old_asset.get("software_version") or "") != (asset.get("software_version") or "") and asset.get("software_version"):
-            add("device", "info", "软件版本变更",
-                f"{old_asset.get('software_version') or '-'} → {asset.get('software_version')}",
-                object_key=f"version|{device_ip}",
-                old_value=old_asset.get("software_version") or "", new_value=asset.get("software_version") or "")
-        if (old_asset.get("model") or "") != (asset.get("model") or "") and asset.get("model"):
-            add("device", "info", "设备型号变更",
-                f"{old_asset.get('model') or '-'} → {asset.get('model')}",
-                object_key=f"model|{device_ip}",
-                old_value=old_asset.get("model") or "", new_value=asset.get("model") or "")
+    if flags["asset"]:
+        if old_asset is None:
+            add("device", "info", "新增设备", f"{asset.get('hostname', '')} ({device_ip}) {asset.get('vendor', '')} {asset.get('model', '')}".strip(),
+                object_key=f"device|{device_ip}")
+        else:
+            if (old_asset.get("hostname") or "") != (asset.get("hostname") or ""):
+                add("device", "info", "设备名称变更",
+                    f"{old_asset.get('hostname') or '-'} → {asset.get('hostname') or '-'}",
+                    object_key=f"device|{device_ip}",
+                    old_value=old_asset.get("hostname") or "", new_value=asset.get("hostname") or "")
+            if (old_asset.get("software_version") or "") != (asset.get("software_version") or "") and asset.get("software_version"):
+                add("device", "info", "软件版本变更",
+                    f"{old_asset.get('software_version') or '-'} → {asset.get('software_version')}",
+                    object_key=f"version|{device_ip}",
+                    old_value=old_asset.get("software_version") or "", new_value=asset.get("software_version") or "")
+            if (old_asset.get("model") or "") != (asset.get("model") or "") and asset.get("model"):
+                add("device", "info", "设备型号变更",
+                    f"{old_asset.get('model') or '-'} → {asset.get('model')}",
+                    object_key=f"model|{device_ip}",
+                    old_value=old_asset.get("model") or "", new_value=asset.get("model") or "")
 
     # 2) LLDP 邻居变化
-    new_links = {
-        (normalize_interface(r.get("local_interface") or ""), (r.get("remote_device_name") or "").strip().lower(),
-         normalize_interface(r.get("remote_interface") or ""))
-        for r in result.get("lldp", [])
-    }
-    old_links = old.get("lldp", set())
-    for local_if, remote_name, remote_if in sorted(old_links - new_links):
-        label = f"{local_if or '-'} → {remote_name or '-'} ({remote_if or '-'})"
-        key = f"{local_if}->{remote_name}:{remote_if}"
-        add("link", "warning", "LLDP 邻居消失", label, object_key=key)
-        if alert_actions is not None:
-            alert_actions.append({
-                "op": "create", "network": network, "rule_key": "link_removed",
-                "title": f"链路消失：{device_ip} {label}", "detail": label, "severity": "warning",
-                "object_type": "link", "object_id": key,
-                "fingerprint": f"{network}|link_removed|{device_ip}|{key}",
-            })
-    for local_if, remote_name, remote_if in sorted(new_links - old_links):
-        if not old_links and old_asset is None:
-            continue  # 首次解析不逐条刷屏
-        label = f"{local_if or '-'} → {remote_name or '-'} ({remote_if or '-'})"
-        key = f"{local_if}->{remote_name}:{remote_if}"
-        add("link", "info", "新增 LLDP 邻居", label, object_key=key)
-        if alert_actions is not None:
-            alert_actions.append({"op": "resolve", "network": network, "rule_key": "link_removed", "object_id": key})
+    if flags["lldp"]:
+        new_links = {
+            (normalize_interface(r.get("local_interface") or ""), (r.get("remote_device_name") or "").strip().lower(),
+             normalize_interface(r.get("remote_interface") or ""))
+            for r in result.get("lldp", [])
+        }
+        old_links = old.get("lldp", set())
+        for local_if, remote_name, remote_if in sorted(old_links - new_links):
+            label = f"{local_if or '-'} → {remote_name or '-'} ({remote_if or '-'})"
+            key = f"{local_if}->{remote_name}:{remote_if}"
+            add("link", "warning", "LLDP 邻居消失", label, object_key=key)
+            if alert_actions is not None:
+                alert_actions.append({
+                    "op": "create", "network": network, "rule_key": "link_removed",
+                    "title": f"链路消失：{device_ip} {label}", "detail": label, "severity": "warning",
+                    "object_type": "link", "object_id": key,
+                    "fingerprint": f"{network}|link_removed|{device_ip}|{key}",
+                })
+        for local_if, remote_name, remote_if in sorted(new_links - old_links):
+            if not old_links and old_asset is None:
+                continue  # 首次解析不逐条刷屏
+            label = f"{local_if or '-'} → {remote_name or '-'} ({remote_if or '-'})"
+            key = f"{local_if}->{remote_name}:{remote_if}"
+            add("link", "info", "新增 LLDP 邻居", label, object_key=key)
+            if alert_actions is not None:
+                alert_actions.append({"op": "resolve", "network": network, "rule_key": "link_removed", "object_id": key})
 
     # 3) 端口状态 / 描述 / VLAN 变化
     old_ifaces = old.get("interfaces", {})
-    if old_ifaces:
+    if flags["interfaces"] and old_ifaces:
         for iface in result.get("interfaces", []):
             name = str(iface.get("name") or "")
             prev = old_ifaces.get(name.lower())
@@ -181,36 +191,38 @@ def diff_and_record(conn, run_id: int, network: str, device_ip: str,
                     object_key=f"port|{name}|vlan", old_value=old_vlan, new_value=new_vlan)
 
     # 4) IP-MAC 映射变化
-    old_arp = old.get("arp", {})
-    for r in result.get("arp", []):
-        ip = (r.get("ip_address") or "").strip()
-        mac = normalize_mac(r.get("mac_address") or "")
-        if not ip or not mac or ip not in old_arp:
-            continue
-        prev_mac = old_arp[ip]
-        if prev_mac and prev_mac != mac:
-            add("terminal", "warning", "IP-MAC 映射变化",
-                f"{ip}: {_fmt_mac(prev_mac)} → {_fmt_mac(mac)}",
-                object_key=f"arp|{ip}", old_value=prev_mac, new_value=mac)
+    if flags["arp"]:
+        old_arp = old.get("arp", {})
+        for r in result.get("arp", []):
+            ip = (r.get("ip_address") or "").strip()
+            mac = normalize_mac(r.get("mac_address") or "")
+            if not ip or not mac or ip not in old_arp:
+                continue
+            prev_mac = old_arp[ip]
+            if prev_mac and prev_mac != mac:
+                add("terminal", "warning", "IP-MAC 映射变化",
+                    f"{ip}: {_fmt_mac(prev_mac)} → {_fmt_mac(mac)}",
+                    object_key=f"arp|{ip}", old_value=prev_mac, new_value=mac)
 
     # 5) MAC 接入端口变化（终端迁移/漂移）
-    old_mac = old.get("mac", {})
-    new_mac = {
-        normalize_mac(r.get("mac_address") or ""): normalize_interface(r.get("interface") or "")
-        for r in result.get("mac", []) if normalize_mac(r.get("mac_address") or "")
-    }
-    if old_mac:
-        for mac, iface in new_mac.items():
-            prev_if = old_mac.get(mac)
-            if prev_if and iface and prev_if != iface:
-                add("terminal", "info", "MAC 接入端口变化",
-                    f"{_fmt_mac(mac)}: {prev_if or '-'} → {iface}",
-                    object_key=f"mac|{mac}", old_value=prev_if, new_value=iface)
+    if flags["mac"]:
+        old_mac = old.get("mac", {})
+        new_mac = {
+            normalize_mac(r.get("mac_address") or ""): normalize_interface(r.get("interface") or "")
+            for r in result.get("mac", []) if normalize_mac(r.get("mac_address") or "")
+        }
+        if old_mac:
+            for mac, iface in new_mac.items():
+                prev_if = old_mac.get(mac)
+                if prev_if and iface and prev_if != iface:
+                    add("terminal", "info", "MAC 接入端口变化",
+                        f"{_fmt_mac(mac)}: {prev_if or '-'} → {iface}",
+                        object_key=f"mac|{mac}", old_value=prev_if, new_value=iface)
 
     # 6) 配置差异与配置存档
     new_cfg = result.get("config_text") or ""
     old_cfg = old.get("config") or ""
-    if new_cfg:
+    if flags["config"] and new_cfg:
         if old_cfg and old_cfg.strip() != new_cfg.strip():
             diff_lines = list(difflib.unified_diff(
                 old_cfg.splitlines(), new_cfg.splitlines(), fromfile="before", tofile="after", lineterm="", n=2

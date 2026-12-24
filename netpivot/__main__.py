@@ -14,6 +14,12 @@ import sys
 
 TAILSCALE_CIDR = os.environ.get("NETPIVOT_TAILSCALE_CIDR", "100.64.0.0/28")
 
+# pythonw / 托盘无控制台启动时 sys.stdout 与 sys.stderr 为 None，直接 print 会抛异常退出进程
+if sys.stdout is None:
+    sys.stdout = open(os.devnull, "w", encoding="utf-8")
+if sys.stderr is None:
+    sys.stderr = sys.stdout
+
 
 def detect_tailscale_ips(cidr: str = TAILSCALE_CIDR) -> list[str]:
     """探测本机位于指定 Tailscale 网段内的 IPv4 地址。"""

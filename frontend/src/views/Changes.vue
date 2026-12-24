@@ -9,6 +9,7 @@
         <el-select v-model="network" placeholder="全部网络" clearable filterable style="width: 190px" @change="onNetworkChange">
           <el-option v-for="n in networks" :key="n.network" :label="n.network" :value="n.network" />
         </el-select>
+        <el-button @click="goConfig">配置治理</el-button>
         <el-button :icon="Refresh" :loading="loading" @click="reloadAll">刷新</el-button>
       </div>
     </div>
@@ -62,9 +63,9 @@
         <el-option label="告警" value="warning" />
         <el-option label="提示" value="info" />
       </el-select>
-      <el-input v-model="filters.q" placeholder="搜索标题 / 详情 / 设备 IP" clearable style="width: 240px" @keyup.enter="onFilterChange" @clear="onFilterChange">
+      <recent-search-input v-model="filters.q" history-key="changes.q" placeholder="搜索标题 / 详情 / 设备 IP" clearable style="width: 240px" @keyup.enter="onFilterChange" @clear="onFilterChange" @select="onFilterChange()">
         <template #prefix><el-icon><Search /></el-icon></template>
-      </el-input>
+      </recent-search-input>
       <el-button size="small" @click="onFilterChange">查询</el-button>
       <div class="flex1"></div>
       <span class="muted">共 {{ total }} 项变更</span>
@@ -175,6 +176,9 @@ async function loadChanges() {
 
 async function reloadAll() {
   await Promise.all([loadRuns(), loadChanges()])
+}
+function goConfig() {
+  router.push({ path: '/config', query: network.value ? { network: network.value } : {} })
 }
 function onFilterChange() {
   page.value = 1

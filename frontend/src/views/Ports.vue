@@ -9,6 +9,7 @@
         <el-select v-model="network" placeholder="选择网络" filterable style="width: 190px" @change="onNetworkChange">
           <el-option v-for="n in networks" :key="n.network" :label="`${n.network}（${n.devices} 台）`" :value="n.network" />
         </el-select>
+        <el-button @click="goPortTopology">端口拓扑</el-button>
         <el-button :icon="Refresh" :loading="loading" @click="loadWall">刷新</el-button>
       </div>
     </div>
@@ -40,9 +41,9 @@
       </div>
 
       <div class="toolbar-row wall-toolbar card card-pad">
-        <el-input v-model="deviceKeyword" placeholder="搜索设备名称 / IP / 型号" clearable style="width: 240px">
+        <recent-search-input v-model="deviceKeyword" history-key="ports.device" placeholder="搜索设备名称 / IP / 型号" clearable style="width: 240px">
           <template #prefix><el-icon><Search /></el-icon></template>
-        </el-input>
+        </recent-search-input>
         <el-checkbox v-model="onlyProblem">仅显示有异常端口的设备</el-checkbox>
         <span class="muted">点击设备卡片进入端口面板</span>
         <div class="flex1"></div>
@@ -97,6 +98,7 @@
     <template v-else>
       <div class="card card-pad device-bar">
         <el-button :icon="ArrowLeft" size="small" @click="backToWall">返回端口墙</el-button>
+        <el-button size="small" plain @click="goDeviceTopology">在拓扑中查看</el-button>
         <div class="device-title">
           <span class="device-name">{{ selectedDevice.hostname }}</span>
           <el-tag size="small" type="info">{{ selectedDevice.device_ip }}</el-tag>
@@ -119,9 +121,9 @@
           <el-radio-button value="down">DOWN</el-radio-button>
           <el-radio-button value="problem">异常</el-radio-button>
         </el-radio-group>
-        <el-input v-model="portKeyword" placeholder="搜索端口名 / 描述 / VLAN / 对端 / 终端 IP" clearable style="width: 300px">
+        <recent-search-input v-model="portKeyword" history-key="ports.port" placeholder="搜索端口名 / 描述 / VLAN / 对端 / 终端 IP" clearable style="width: 300px">
           <template #prefix><el-icon><Search /></el-icon></template>
-        </el-input>
+        </recent-search-input>
         <div class="flex1"></div>
         <div class="wall-legend">
           <span><i class="dot up"></i>UP</span>
@@ -442,7 +444,7 @@ function portTitle(p, d) {
 }
 
 function statusLabel(s) {
-  return { free: '空闲', allocated: '已分配', reserved: '保留', observed: '未登记' }[s] || (s ? '未登记' : '-')
+  return { free: '空闲', allocated: '已分配', reserved: '保留', observed: '未登记', disabled: '已禁用' }[s] || (s ? '未登记' : '-')
 }
 
 // ---------- 端口悬浮信息卡（多行结构化展示，自动避让视口边缘） ----------
@@ -525,6 +527,13 @@ function openDevice(d) {
   }
 }
 
+function goPortTopology() {
+  router.push({ path: '/topology', query: { tab: 'ports', ...(network.value ? { network: network.value } : {}) } })
+}
+function goDeviceTopology() {
+  if (!selectedDevice.value) return
+  router.push({ path: '/topology', query: { ...(network.value ? { network: network.value } : {}), focus: selectedDevice.value.device_ip } })
+}
 function backToWall() {
   selectedDevice.value = null
   drawerVisible.value = false

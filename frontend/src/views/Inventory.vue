@@ -9,13 +9,15 @@
         <el-select v-model="network" placeholder="全部网络" clearable style="width: 170px" @change="load">
           <el-option v-for="n in networks" :key="n.network" :label="n.network" :value="n.network" />
         </el-select>
-        <el-input v-model="keyword" placeholder="搜索 IP / 主机名 / 型号" clearable style="width: 220px">
+        <recent-search-input v-model="keyword" history-key="inventory.keyword" placeholder="搜索 IP / 主机名 / 型号" clearable style="width: 220px">
           <template #prefix><el-icon><Search /></el-icon></template>
-        </el-input>
+        </recent-search-input>
         <el-button :icon="Refresh" @click="load">刷新</el-button>
         <el-button type="primary" plain :icon="Download" @click="exportCsv">导出 CSV</el-button>
       </div>
     </div>
+
+    <load-error :message="loadError" @retry="load" />
 
     <div class="stat-grid" style="margin-bottom: 14px">
       <div class="stat-card">
@@ -44,7 +46,7 @@
       </div>
     </div>
 
-    <div class="card card-pad">
+    <div class="card card-pad" v-loading="loading">
       <div class="card-head" style="margin-bottom: 10px">
         <div class="card-title">
           设备清单
@@ -52,7 +54,7 @@
         </div>
         <span class="muted">点击右上角「导出 CSV」可按当前筛选结果导出</span>
       </div>
-      <el-table v-if="filtered.length" :data="filtered" size="small" v-loading="loading" max-height="calc(100vh - 360px)">
+      <el-table v-if="filtered.length" :data="filtered" size="small" max-height="calc(100vh - 360px)">
         <el-table-column prop="network_name" label="网络" width="100" />
         <el-table-column prop="device_ip" label="IP 地址" width="136" />
         <el-table-column prop="hostname" label="主机名" min-width="180" show-overflow-tooltip />
@@ -117,6 +119,7 @@ import { ElMessage } from 'element-plus'
 import { Refresh, Search, Download } from '@element-plus/icons-vue'
 import { get, put, qs } from '../api'
 import { appState } from '../store'
+import { downloadCsv } from '../utils/csv'
 
 const VENDOR_NAMES = {
   huawei: '华为', hikvision: '海康', h3c: 'H3C', cisco: '思科', zte: '中兴', tplink: 'TP-Link', linux: 'Linux',
@@ -131,6 +134,7 @@ const network = ref('')
 const keyword = ref('')
 const data = ref({ total: 0, vendors: {}, models: {}, networks: {}, items: [] })
 const loading = ref(false)
+const loadError = ref('')
 
 const filtered = computed(() => {
   const k = keyword.value.trim().toLowerCase()
@@ -189,11 +193,12 @@ async function saveLife() {
 
 async function load() {
   loading.value = true
+  loadError.value = ''
   try {
     const [inv] = await Promise.all([get(`/api/analysis/inventory${qs({ network: network.value })}`), loadLifecycle()])
     data.value = inv
   } catch (e) {
-    ElMessage.error(e.message)
+    loadError.value = e.message || '加载失败'
   } finally {
     loading.value = false
   }
@@ -207,14 +212,11 @@ function exportCsv() {
   }
   const headers = ['网络', 'IP', '主机名', '厂商', '型号', '软件版本', '序列号', '运行时间', '更新时间']
   const keys = ['network_name', 'device_ip', 'hostname', 'vendor', 'model', 'software_version', 'serial_number', 'uptime', 'updated_at']
-  const esc = (v) => `"${String(v ?? '').replace(/"/g, '""')}"`
-  const csv = '\ufeff' + [headers.map(esc).join(','), ...rows.map((r) => keys.map((k) => esc(r[k])).join(','))].join('\n')
-  const blob = new Blob([csv], { type: 'text/csv;charset=utf-8' })
-  const a = document.createElement('a')
-  a.href = URL.createObjectURL(blob)
-  a.download = `netpivot-assets-${new Date().toISOString().slice(0, 10)}.csv`
-  a.click()
-  URL.revokeObjectURL(a.href)
+  downloadCsv(
+    `netpivot-assets-${new Date().toISOString().slice(0, 10)}.csv`,
+    headers,
+    rows.map((r) => keys.map((k) => r[k])),
+  )
 }
 
 onMounted(load)

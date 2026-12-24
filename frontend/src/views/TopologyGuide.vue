@@ -228,13 +228,44 @@
                   fill="#7dd3fc" font-size="9.5" text-anchor="middle"
                   font-family="ui-monospace, Consolas, monospace"
                 >{{ ic.ipText }}</text>
+
+                <!-- 下挂设备/终端（如 D38 挂在 172.31.9.65 下方），缩进展示 -->
+                <g v-for="(sn, ni) in (ic.nested || [])" :key="'nested-' + sn.node.id + '-' + ni">
+                  <path :d="sn.conn" fill="none" :stroke="row.color" stroke-width="1.2" stroke-dasharray="3 2" opacity="0.85" />
+                  <g
+                    class="tg-clickable"
+                    @click.stop="selectNode(sn.node)"
+                    @contextmenu.prevent.stop="showDeviceRadial(sn.node, $event)"
+                  >
+                    <title>{{ sn.node.label || sn.node.ip || sn.node.id }}{{ sn.node.managed === false ? '（未纳管）' : '' }}</title>
+                    <rect
+                      :x="sn.x" :y="sn.y" width="30" height="22" rx="4"
+                      :fill="sn.fill"
+                      :stroke="sn.node.managed === false ? '#64748b' : row.color"
+                      :stroke-width="selectedId === sn.node.id ? 2.2 : 1.1"
+                      :stroke-dasharray="sn.node.managed === false ? '3 2' : ''"
+                    />
+                    <rect
+                      v-for="(slot, si) in slots" :key="si"
+                      :x="sn.x + slot.x * 0.86 + 1.2" :y="sn.y + slot.y * 0.86 + 1.4"
+                      width="4.2" height="3.4" rx="0.8"
+                      :fill="sn.node.managed === false ? '#64748b' : row.color"
+                    />
+                    <text :x="sn.cx" :y="sn.y + 34" fill="#dbeafe" font-size="10" text-anchor="middle">{{ sn.nameText }}</text>
+                    <text
+                      v-if="sn.ipText" :x="sn.cx" :y="sn.y + 45"
+                      fill="#7dd3fc" font-size="9" text-anchor="middle"
+                      font-family="ui-monospace, Consolas, monospace"
+                    >{{ sn.ipText }}</text>
+                  </g>
+                </g>
               </g>
 
               <!-- 台数 -->
               <text
                 :x="row.countX" :y="row.y + 36"
                 :fill="row.color" font-size="23" font-weight="700" text-anchor="start"
-              >{{ row.children.length }}</text>
+              >{{ row.deviceCount ?? row.children.length }}</text>
               <text :x="row.countX" :y="row.y + 53" fill="#6f95b5" font-size="10.5" text-anchor="start">台</text>
             </g>
 
@@ -638,19 +669,44 @@ function computeLayout(data, netName = '') {
     parentOf.set(n.id, cands[0])
   }
 
-  // 只有汇聚角色作为分组卡片；接入交换机/AP 即使下挂终端也统一和同组交换机排在同一行，下挂关系用额外虚线表达
+  // 汇聚角色始终作为分组卡片；接入交换机/AP 仍留在所属分组行（按名称排序，如 .64、.65、.66），
+  // 其下挂终端（如 D38 挂在 172.31.9.65 下）保留直接父子关系，在对应图标下方缩进展示
   const isGroup = (id) => !coreIds.has(id) && nodeById.get(id)?.role === 'aggregation'
   const displayParent = new Map()
   for (const n of allNodes) {
     if (coreIds.has(n.id)) continue
     let p = parentOf.get(n.id)
-    while (p && !coreIds.has(p) && !isGroup(p)) p = parentOf.get(p)
+    while (p && !coreIds.has(p) && !isGroup(p)) {
+      const pNode = nodeById.get(p)
+      // 父节点是未分组的纳管接入设备时保留直接父子关系，稍后渲染为其下挂设备
+      if (pNode && pNode.managed !== false && pNode.role !== 'terminal' && pNode.role !== 'aggregation') break
+      p = parentOf.get(p)
+    }
     if (p) displayParent.set(n.id, p)
   }
   const displayChildrenOf = new Map()
   for (const [id, pid] of displayParent) {
     if (!displayChildrenOf.has(pid)) displayChildrenOf.set(pid, [])
     displayChildrenOf.get(pid).push(id)
+  }
+  // 每个叶子设备下挂的非分组子节点（如接入交换机下挂的终端），渲染在该设备图标下方
+  const nestedOfLeaf = new Map()
+  const collectNested = (pid, depth, out, seen) => {
+    const kids = (displayChildrenOf.get(pid) || [])
+      .filter((k) => !coreIds.has(k) && !isGroup(k) && !seen.has(k))
+      .sort((a, b) => byName(nodeById.get(a), nodeById.get(b)))
+    for (const k of kids) {
+      seen.add(k)
+      out.push({ node: nodeById.get(k), depth })
+      collectNested(k, depth + 1, out, seen)
+    }
+  }
+  for (const n of allNodes) {
+    if (coreIds.has(n.id) || isGroup(n.id)) continue
+    if (!(displayChildrenOf.get(n.id) || []).length) continue
+    const out = []
+    collectNested(n.id, 1, out, new Set([n.id]))
+    if (out.length) nestedOfLeaf.set(n.id, out)
   }
 
   const topGroupIds = []
@@ -895,12 +951,21 @@ function computeLayout(data, netName = '') {
   // 分组行布局（排在核心直连设备区域和核心总线通道下方），按层级缩进
   const busRailBase = Math.max(tierBottom + 22, directBottom + 16)
   const railBase = busRailBase + Math.max(1, cores.length) * 9 + 14
+  const nestedStride = 56
+  const nestedIndent = 22
   const rowMeta = rowDefs.map((r, ri) => {
     const count = r.leaves.length
     const cols = rowCols[ri] || 1
     const lines = Math.max(1, Math.ceil(count / cols))
-    const rowH = Math.max(count ? 86 : 74, 14 + lines * lineStride)
-    return { def: r, ri, cols, lines, rowH }
+    const lineExtras = []
+    for (let line = 0; line < lines; line += 1) {
+      const chunk = r.leaves.slice(line * cols, (line + 1) * cols)
+      const maxNested = chunk.reduce((mx, n) => Math.max(mx, (nestedOfLeaf.get(n.id) || []).length), 0)
+      lineExtras.push(maxNested * nestedStride)
+    }
+    const nestedTotal = lineExtras.reduce((a, b) => a + b, 0)
+    const rowH = Math.max(count ? 86 : 74, 14 + lines * lineStride + nestedTotal)
+    return { def: r, ri, cols, lines, rowH, lineExtras }
   })
   // 顶层分组块：分组很多时按画布宽高比自动排成多列，避免高度失控
   const blockMap = new Map()
@@ -1005,9 +1070,10 @@ function computeLayout(data, netName = '') {
     const trunkX = x + aggW + 18
     const rails = []
     const children = []
+    let lineOffset = 0
     for (let line = 0; line < lines; line += 1) {
       const chunk = r.leaves.slice(line * cols, (line + 1) * cols)
-      const railY = y + 8 + line * lineStride
+      const railY = y + 8 + lineOffset
       const iconTop = railY + 14
       const centers = chunk.map((_, idx) => firstX + idx * cellW + cellW / 2)
       rails.push({
@@ -1017,20 +1083,42 @@ function computeLayout(data, netName = '') {
         drops: centers.map((cx) => ({ x: cx, y2: iconTop })),
       })
       chunk.forEach((n, idx) => {
+        const nestedNodes = nestedOfLeaf.get(n.id) || []
+        const nested = nestedNodes.map((item, ni) => {
+          const nx = centers[idx] - iconW / 2 + nestedIndent * item.depth
+          const ncx = centers[idx] + nestedIndent * item.depth
+          const ny = iconTop + 56 + ni * nestedStride
+          // 连接线从父图标右侧引出，沿文字外侧竖向绕行后从子图标右侧接入，避免穿过名称/IP 文字
+          const corridorX = Math.max(centers[idx] + cellW / 2 - 8, nx + iconW + 6)
+          return {
+            ...item,
+            x: nx,
+            cx: ncx,
+            y: ny,
+            fill: '#0a2436',
+            nameText: truncatePx(item.node.label || item.node.ip || '', labelMaxW - 40, 10),
+            ipText: item.node.ip || '',
+            conn: `M ${centers[idx] + iconW / 2} ${iconTop + iconH / 2} H ${corridorX} V ${ny + iconH / 2} H ${nx + iconW}`,
+          }
+        })
         children.push({
           node: n,
           x: centers[idx] - iconW / 2,
           cx: centers[idx],
           y: iconTop,
           fill: '#0a2436',
-          nameText: truncatePx(n.label || n.ip || '', labelMaxW, 10.5),
+          // 有下挂设备时缩短名称宽度，给右侧绕行连接线留出通道
+          nameText: truncatePx(n.label || n.ip || '', nestedNodes.length ? labelMaxW - 26 : labelMaxW, 10.5),
           ipText: n.ip || '',
+          nested,
         })
       })
+      lineOffset += lineStride + (m.lineExtras[line] || 0)
     }
     const trunkPath = count
       ? `M ${x + aggW} ${y + aggH / 2} H ${trunkX} V ${rails[rails.length - 1].y}`
       : ''
+    const nestedCount = children.reduce((sum, c) => sum + (c.nested || []).length, 0)
     const row = {
       ...r,
       x,
@@ -1041,6 +1129,7 @@ function computeLayout(data, netName = '') {
       trunkPath,
       rails,
       children,
+      deviceCount: children.length + nestedCount,
       guide: '',
     }
     rowById.set(r.id, row)
@@ -1115,7 +1204,10 @@ function computeLayout(data, netName = '') {
   for (const blk of directBlocks) for (const ic of blk.icons) centerOf.set(ic.node.id, { x: ic.cx, y: ic.y + iconH / 2 })
   for (const r of rows) {
     if (r.node) centerOf.set(r.node.id, { x: r.x + r.w / 2, y: r.y + r.h / 2 })
-    for (const ic of r.children) centerOf.set(ic.node.id, { x: ic.cx, y: ic.y + iconH / 2 })
+    for (const ic of r.children) {
+      centerOf.set(ic.node.id, { x: ic.cx, y: ic.y + iconH / 2 })
+      for (const sn of ic.nested || []) centerOf.set(sn.node.id, { x: sn.cx, y: sn.y + iconH / 2 })
+    }
   }
   const extraLinks = []
   const seenExtra = new Set()

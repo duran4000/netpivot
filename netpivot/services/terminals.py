@@ -1,14 +1,18 @@
 """终端画像：IP-MAC-交换机端口台账、OUI 厂商识别与异常检测。"""
 from __future__ import annotations
 
+import gzip
 import re
+import threading
 from collections import defaultdict
+from pathlib import Path
 from typing import Any
 
 from .. import db
 from ..core.normalizer import format_mac, normalize_interface, normalize_mac
+from .ipam import DISABLED_MAC, managed_device_ips
 
-# 常见厂商 OUI 前缀（6 位十六进制小写）；本地管理位 MAC 会单独标记
+# 内置兜底 OUI（不依赖外部库；IEEE 未注册但常见的虚拟化/本地管理前缀）
 OUI_VENDORS: dict[str, str] = {
     "00000c": "Cisco",
     "000c29": "VMware",
@@ -24,11 +28,105 @@ OUI_VENDORS: dict[str, str] = {
     "646e97": "TP-Link",
 }
 
+_OUI_DB: dict[str, str] | None = None
+_OUI_LOCK = threading.Lock()
+_OUI_FILE = Path(__file__).resolve().parent.parent / "resources" / "oui.tsv.gz"
+
+
+def _load_oui_db() -> dict[str, str]:
+    """懒加载内置 IEEE OUI 数据库（MA-L 24 位 / MA-M 28 位 / MA-S 36 位前缀）。"""
+    global _OUI_DB
+    if _OUI_DB is not None:
+        return _OUI_DB
+    with _OUI_LOCK:
+        if _OUI_DB is not None:
+            return _OUI_DB
+        data: dict[str, str] = {}
+        try:
+            with gzip.open(_OUI_FILE, "rt", encoding="utf-8") as f:
+                for line in f:
+                    prefix, sep, vendor = line.rstrip("\n").partition("\t")
+                    if sep and prefix and vendor:
+                        data[prefix] = vendor
+        except Exception:  # noqa: BLE001
+            data = {}
+        _OUI_DB = data
+        return data
+
+
+"""常见厂商名称归一化：把 IEEE 长名称映射为简洁统一的展示名，避免同厂商多种写法碎片化。"""
+_VENDOR_ALIASES: list[tuple[str, str]] = [
+    ("cisco", "Cisco"),
+    ("huawei", "Huawei"),
+    ("h3c", "H3C"),
+    ("raisecom", "Raisecom"),
+    ("ruijie", "Ruijie"),
+    ("tp-link", "TP-Link"),
+    ("tplink", "TP-Link"),
+    ("zte", "ZTE"),
+    ("juniper", "Juniper"),
+    ("aruba", "Aruba"),
+    ("hewlett packard enterprise", "HPE"),
+    ("hewlett-packard", "HP"),
+    ("hewlett packard", "HP"),
+    ("hp inc", "HP"),
+    ("dell", "Dell"),
+    ("lenovo", "Lenovo"),
+    ("intel", "Intel"),
+    ("vmware", "VMware"),
+    ("microsoft", "Microsoft"),
+    ("realtek", "Realtek"),
+    ("micro-star", "MSI"),
+    ("msi", "MSI"),
+    ("asustek", "ASUS"),
+    ("giga-byte", "Gigabyte"),
+    ("hikvision", "Hikvision"),
+    ("dahua", "Dahua"),
+    ("apple", "Apple"),
+    ("samsung", "Samsung"),
+    ("xiaomi", "Xiaomi"),
+    ("brother", "Brother"),
+    ("epson", "Epson"),
+    ("canon", "Canon"),
+    ("xerox", "Xerox"),
+    ("netgear", "NETGEAR"),
+    ("d-link", "D-Link"),
+    ("mikrotik", "MikroTik"),
+    ("ubiquiti", "Ubiquiti"),
+    ("fortinet", "Fortinet"),
+    ("pantum", "Pantum"),
+    ("fujifilm", "Fujifilm"),
+    ("liteon", "LiteOn"),
+    ("quanta", "Quanta"),
+    ("wistron", "Wistron"),
+    ("compal", "Compal"),
+    ("hon hai", "Foxconn"),
+]
+
+
+def _canonical_vendor(name: str) -> str:
+    low = (name or "").strip().lower()
+    if not low:
+        return ""
+    if low.startswith("hp ") or low.startswith("hp,"):
+        return "HP"
+    for key, label in _VENDOR_ALIASES:
+        if key in low:
+            return label
+    return name.strip()
+
 
 def oui_vendor(mac: str) -> str:
     norm = normalize_mac(mac)
     if len(norm) != 12:
         return ""
+    # 禁用占位 MAC（1111-1111-1111）与广播地址不归属任何厂商
+    if norm in ("111111111111", "ffffffffffff", "000000000000"):
+        return ""
+    db = _load_oui_db()
+    vendor = db.get(norm[:9]) or db.get(norm[:7]) or db.get(norm[:6])
+    if vendor:
+        return _canonical_vendor(vendor)
     return OUI_VENDORS.get(norm[:6], "")
 
 
@@ -50,8 +148,15 @@ def guess_kind(mac: str, hostname: str = "") -> str:
     if re.search(r"(srv|server|nas)", host):
         return "服务器"
     vendor = oui_vendor(mac)
-    if vendor in ("Cisco", "Huawei", "TP-Link"):
+    vlow = vendor.lower()
+    if vlow in ("hp", "hpe") or any(k in vlow for k in (
+        "cisco", "huawei", "h3c", "tp-link", "tplink", "juniper", "hpe", "hewlett packard",
+        "aruba", "raisecom", "ruijie", "zte", "netgear", "d-link", "mikrotik", "ubiquiti",
+        "fortinet", "palo alto", "extreme networks", "ruckus", "meraki",
+    )):
         return "网络设备"
+    if any(k in vlow for k in ("vmware", "qemu", "virtualbox", "parallels", "xen", "microsoft")):
+        return f"{vendor} 设备（虚拟化）"
     if vendor:
         return f"{vendor} 设备"
     return "终端"
@@ -83,16 +188,23 @@ def terminal_ledger(network: str = "", q: str = "", only_anomaly: bool = False,
     assets = {(r["network_name"] or "", r["device_ip"]): r.get("hostname") or r["device_ip"] for r in asset_rows}
     uplinks = _uplinks(net)
 
+    managed = managed_device_ips(net or None)
     arp_by_mac: dict[str, list[str]] = defaultdict(list)
     macs_by_ip: dict[str, set[str]] = defaultdict(set)
     for r in arp_rows:
+        allowed = managed.get(r["network_name"] or "")
+        if allowed and (r.get("device_ip") or "").strip() not in allowed:
+            continue
         m = normalize_mac(r.get("mac_address") or "")
         ip = (r.get("ip_address") or "").strip()
         if not m or not ip:
             continue
+        macs_by_ip[ip].add(m)
+        # 禁用占位 MAC 不是真实终端，不单独生成终端行
+        if m == DISABLED_MAC:
+            continue
         if ip not in arp_by_mac[m]:
             arp_by_mac[m].append(ip)
-        macs_by_ip[ip].add(m)
     ipam_map = {(r["network_name"] or "", r["ip_address"] or ""): r for r in ipam_rows}
 
     # MAC -> 交换机端口候选
@@ -100,9 +212,12 @@ def terminal_ledger(network: str = "", q: str = "", only_anomaly: bool = False,
     nets_by_mac: dict[str, str] = {}
     for r in mac_rows:
         m = normalize_mac(r.get("mac_address") or "")
-        if not m:
+        if not m or m == DISABLED_MAC:
             continue
         nl = r["network_name"] or ""
+        allowed = managed.get(nl)
+        if allowed and (r.get("device_ip") or "").strip() not in allowed:
+            continue
         nets_by_mac.setdefault(m, nl)
         locs_by_mac[m].append({
             "network": nl, "switch_ip": r["device_ip"] or "", "interface": r.get("interface") or "",

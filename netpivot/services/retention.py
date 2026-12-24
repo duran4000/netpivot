@@ -24,7 +24,7 @@ TABLE_RULES: list[tuple[str, str, str]] = [
     ("backup_logs", "CASE WHEN end_time != '' THEN end_time ELSE start_time END", "retention_log_days"),
     ("device_exec_sessions", "started_at", "retention_session_days"),
     ("audit_logs", "ts", "retention_audit_days"),
-    ("syslog_events", "received_at", "retention_metric_days"),
+    ("syslog_events", "received_at", "retention_log_days"),
     ("probe_results", "checked_at", "retention_metric_days"),
     ("port_metric_samples", "created_at", "retention_metric_days"),
     ("snmp_samples", "created_at", "retention_metric_days"),
@@ -71,9 +71,33 @@ def _snapshot_dirs(cutoff_ts: float) -> list[Path]:
     return stale
 
 
+def _snapshot_edit_files(cutoff_ts: float) -> list[Path]:
+    root = config.BACKUP_DIR / "snapshot_edits"
+    if not root.is_dir():
+        return []
+    out: list[Path] = []
+    try:
+        root_resolved = root.resolve()
+    except OSError:
+        return []
+    for p in root.rglob("*"):
+        try:
+            if not p.is_file():
+                continue
+            resolved = p.resolve()
+            if root_resolved not in resolved.parents:
+                continue
+            if p.stat().st_mtime < cutoff_ts:
+                out.append(p)
+        except OSError:
+            continue
+    return out
+
+
 def preview(now: datetime.datetime | None = None) -> dict[str, Any]:
     now = now or datetime.datetime.now()
-    out: dict[str, Any] = {"now": now.strftime("%Y-%m-%d %H:%M:%S"), "tables": {}, "snapshots": 0, "backups": 0}
+    out: dict[str, Any] = {"now": now.strftime("%Y-%m-%d %H:%M:%S"), "tables": {}, "snapshots": 0,
+                          "backups": 0, "snapshot_edits": 0}
     for table, col, key in TABLE_RULES:
         days = _days(key)
         if days <= 0:
@@ -91,13 +115,15 @@ def preview(now: datetime.datetime | None = None) -> dict[str, Any]:
     if bak_days > 0 and config.BACKUP_DIR.is_dir():
         cutoff = now.timestamp() - bak_days * 86400
         out["backups"] = sum(1 for p in config.BACKUP_DIR.glob("*.db") if p.is_file() and p.stat().st_mtime < cutoff)
+        out["snapshot_edits"] = len(_snapshot_edit_files(cutoff))
     return out
 
 
 def cleanup(now: datetime.datetime | None = None, dry_run: bool = False) -> dict[str, Any]:
     """执行一次清理；dry_run=True 仅统计不删除。"""
     now = now or datetime.datetime.now()
-    result: dict[str, Any] = {"dry_run": dry_run, "tables": {}, "snapshots": 0, "backups": 0, "errors": []}
+    result: dict[str, Any] = {"dry_run": dry_run, "tables": {}, "snapshots": 0, "backups": 0,
+                              "snapshot_edits": 0, "errors": []}
     for table, col, key in TABLE_RULES:
         days = _days(key)
         if days <= 0:
@@ -146,6 +172,25 @@ def cleanup(now: datetime.datetime | None = None, dry_run: bool = False) -> dict
                 except OSError as exc:
                     result["errors"].append(f"backup {p.name}: {exc}")
             result["backups"] = removed
+        edits = _snapshot_edit_files(cutoff_ts)
+        result["snapshot_edits"] = len(edits)
+        if not dry_run:
+            removed = 0
+            for p in edits:
+                try:
+                    p.unlink()
+                    removed += 1
+                except OSError as exc:
+                    result["errors"].append(f"snapshot_edit {p.name}: {exc}")
+            # 清理变空的日期/子目录，保留 snapshot_edits 根目录
+            edit_root = config.BACKUP_DIR / "snapshot_edits"
+            try:
+                for d in sorted((p for p in edit_root.rglob("*") if p.is_dir()), key=lambda x: len(x.parts), reverse=True):
+                    if d != edit_root and not any(d.iterdir()):
+                        d.rmdir()
+            except OSError:
+                pass
+            result["snapshot_edits"] = removed
     return result
 
 

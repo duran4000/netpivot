@@ -19,9 +19,9 @@
           <span>用户列表</span>
         </template>
         <div class="toolbar-row" style="margin-bottom: 10px">
-          <el-input v-model="userKeyword" placeholder="搜索用户名 / 姓名 / 电话 / 单位" clearable size="small" style="width: 240px">
+          <recent-search-input v-model="userKeyword" history-key="users.keyword" placeholder="搜索用户名 / 姓名 / 电话 / 单位" clearable size="small" style="width: 240px">
             <template #prefix><el-icon><Search /></el-icon></template>
-          </el-input>
+          </recent-search-input>
           <el-select v-model="userRoleFilter" placeholder="全部角色" clearable size="small" style="width: 130px">
             <el-option label="管理员" value="admin" />
             <el-option label="维护人员" value="maintainer" />

@@ -8,7 +8,7 @@ from fastapi.responses import Response
 
 from .auth_api import get_current_user
 from .. import db
-from ..services import audit, ip_user, ipam
+from ..services import arp_binding, audit, ip_user, ipam
 
 router = APIRouter(prefix="/api/ipam")
 
@@ -94,6 +94,22 @@ def resolve_conflict(payload: dict[str, Any] = Body(...), user: dict[str, Any] =
         raise HTTPException(400, str(exc)) from exc
 
 
+# ================= 动态 ARP 绑定 =================
+@router.get("/arp-dynamic")
+def arp_dynamic(network: str = Query(default=""), user: dict[str, Any] = Depends(get_current_user)):
+    return arp_binding.list_dynamic(network)
+
+
+@router.post("/arp-dynamic/bind")
+def arp_dynamic_bind(payload: dict[str, Any] = Body(...), user: dict[str, Any] = Depends(get_current_user)):
+    try:
+        return arp_binding.bind_dynamic(payload.get("ids") or [], user)
+    except PermissionError as exc:
+        raise HTTPException(403, str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+
+
 # ================= IP 台账 =================
 @router.get("/grid")
 def ip_grid(network: str = Query(default=""), subnet_id: int | None = Query(default=None),
@@ -115,6 +131,12 @@ def list_ips(network: str = Query(default=""), subnet_id: int | None = Query(def
         raise HTTPException(400, str(exc)) from exc
 
 
+@router.get("/ips/expiring")
+def expiring_ips(days: int = Query(default=30), network: str = Query(default=""),
+                 user: dict[str, Any] = Depends(get_current_user)):
+    return ipam.expiring_ips(days, network)
+
+
 @router.post("/ips/allocate")
 def allocate_ip(payload: dict[str, Any] = Body(...), user: dict[str, Any] = Depends(get_current_user)):
     try:
@@ -123,7 +145,7 @@ def allocate_ip(payload: dict[str, Any] = Body(...), user: dict[str, Any] = Depe
             mac_address=payload.get("mac_address", ""), hostname=payload.get("hostname", ""),
             owner=payload.get("owner", ""), org=payload.get("org", ""), phone=payload.get("phone", ""),
             purpose=payload.get("purpose", ""), note=payload.get("note", ""),
-            source="manual", operator=_operator(user),
+            source="manual", operator=_operator(user), expires_at=payload.get("expires_at", ""),
         )
         audit.log("分配 IP", payload.get("ip_address", ""), f"使用人 {payload.get('owner', '')}，用途 {payload.get('purpose', '')}", user)
         return res
@@ -138,6 +160,7 @@ def reserve_ip(payload: dict[str, Any] = Body(...), user: dict[str, Any] = Depen
             payload.get("network_name", ""), payload.get("ip_address", ""),
             owner=payload.get("owner", ""), org=payload.get("org", ""),
             purpose=payload.get("purpose", ""), note=payload.get("note", ""), operator=_operator(user),
+            expires_at=payload.get("expires_at", ""),
         )
         audit.log("保留 IP", payload.get("ip_address", ""), payload.get("purpose", ""), user)
         return res

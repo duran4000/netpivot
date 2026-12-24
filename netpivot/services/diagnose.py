@@ -270,6 +270,9 @@ def diagnose(q: str, network: str = "") -> dict[str, Any]:
                 (net,)):
             if normalize_mac(r.get("mac_address") or "") == qmac:
                 arp_rows.append(r)
+    managed_ips = ipam.managed_device_ips(net).get(net) or set()
+    if managed_ips:
+        arp_rows = [r for r in arp_rows if (r.get("device_ip") or "").strip() in managed_ips]
     arp_macs = {normalize_mac(r.get("mac_address") or "") for r in arp_rows if normalize_mac(r.get("mac_address") or "")}
     target_mac = (ledger or {}).get("observed_mac") or (ledger or {}).get("mac_address") or (next(iter(arp_macs)) if len(arp_macs) == 1 else "")
 
@@ -284,11 +287,18 @@ def diagnose(q: str, network: str = "") -> dict[str, Any]:
     # IP 台账步骤
     if ledger:
         status = ledger.get("status") or ""
+        eff_status = ipam.effective_status(
+            ledger, sorted(ipam.observed_bindings(net).get((net, ledger.get("ip_address") or "")) or {}))
         if ip_conflicts:
             st = "fail" if any(c.get("severity") == "error" for c in ip_conflicts) else "warn"
             steps.append(_step("ipam", "IP 地址台账", st, f"台账状态：{ledger.get('status_label') or status}，但检测到冲突/异常",
                                [f"{c.get('label')}：{c.get('message')}" for c in ip_conflicts[:8]],
                                "处理 IP 冲突：核对实际使用人/MAC，修正绑定或释放错误占用"))
+        elif eff_status == ipam.STATUS_DISABLED:
+            steps.append(_step("ipam", "IP 地址台账", "ok",
+                               "该 IP 已绑定到禁用占位 MAC（1111-1111-1111），网络侧处于禁用状态",
+                               [f"台账状态：{ledger.get('status_label') or status or '-'}",
+                                f"观测 MAC：{format_mac(normalize_mac(ledger.get('observed_mac') or '')) or format_mac(ipam.DISABLED_MAC)}"]))
         elif status == "observed" or unregistered:
             steps.append(_step("ipam", "IP 地址台账", "warn",
                                f"{ledger.get('ip_address') or target_ip} 在快照中被观测到在用，但尚未登记归属",

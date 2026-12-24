@@ -1,11 +1,13 @@
 <template>
-  <div class="dt-wrap" @contextmenu.prevent>
+  <div ref="wrapRef" class="dt-wrap" :class="{ 'dt-fs': fsMode }" @contextmenu.prevent>
     <div ref="canvasRef" class="dt-canvas"></div>
     <div class="dt-controls">
-      <button type="button" class="dt-ctl" title="放大" @click="zoomIn">+</button>
-      <button type="button" class="dt-ctl" title="缩小" @click="zoomOut">−</button>
-      <button type="button" class="dt-ctl dt-ctl-text" title="适应画布" @click="fit">适应</button>
-      <button type="button" class="dt-ctl dt-ctl-text" title="重置为 100%" @click="zoomReset">1:1</button>
+      <button type="button" class="dt-ctl" title="放大" aria-label="放大拓扑" @click="zoomIn">+</button>
+      <button type="button" class="dt-ctl" title="缩小" aria-label="缩小拓扑" @click="zoomOut">−</button>
+      <button type="button" class="dt-ctl dt-ctl-text" title="适应画布" aria-label="适应画布" @click="fit">适应</button>
+      <button type="button" class="dt-ctl dt-ctl-text" title="重置为 100%" aria-label="重置为 100%" @click="zoomReset">1:1</button>
+      <button type="button" class="dt-ctl dt-ctl-text" :title="fsMode ? '退出全屏 (Esc)' : '全屏显示拓扑'"
+        :aria-label="fsMode ? '退出全屏' : '全屏显示拓扑'" @click="toggleFullscreen">{{ fsMode ? '退出' : '全屏' }}</button>
     </div>
     <div v-if="showMinimap" ref="minimapRef" class="dt-minimap"></div>
     <div
@@ -39,6 +41,7 @@ import { onMounted, onActivated, onBeforeUnmount, watch, ref, nextTick, reactive
 import { Graph } from '@antv/x6'
 import { Export } from '@antv/x6-plugin-export'
 import { MiniMap } from '@antv/x6-plugin-minimap'
+import { Selection } from '@antv/x6-plugin-selection'
 import '@antv/x6-plugin-minimap/lib/index.css'
 import {
   Monitor, Document, DataAnalysis, Position, FirstAidKit, CopyDocument,
@@ -49,7 +52,7 @@ import '../x6-topology.css'
 
 const props = defineProps({
   graph: { type: Object, default: () => ({ nodes: [], edges: [] }) },
-  layout: { type: String, default: 'TB' },
+  layout: { type: String, default: 'LR' },
   search: { type: String, default: '' },
   showUnmanaged: { type: Boolean, default: false },
   showEdgeLabels: { type: Boolean, default: true },
@@ -60,13 +63,16 @@ const props = defineProps({
   showIds: { type: Array, default: () => [] },
   flow: { type: Boolean, default: false },
   showMinimap: { type: Boolean, default: false },
-  // 连线样式：auto=自动混用（折线+曲线），curve=全部纯曲线，orth=全部折线
-  edgeStyle: { type: String, default: 'auto' },
+  // 连线样式：curve=全部纯曲线（默认），auto=自动混用，orth=全部折线
+  edgeStyle: { type: String, default: 'curve' },
 })
 const emit = defineEmits(['select-node', 'select-edge', 'device-action', 'ready'])
 
 const canvasRef = ref(null)
 const minimapRef = ref(null)
+const wrapRef = ref(null)
+const fsMode = ref(false)
+let usingNativeFs = false
 let graph = null
 let nodeShapeRegistered = false
 let selectedNodeId = ''
@@ -149,10 +155,53 @@ function onDocumentPointerDown(ev) {
 }
 
 function onRadialKeydown(e) {
-  if (e.key === 'Escape' && radial.visible) {
+  if (e.key !== 'Escape') return
+  if (fsMode.value && !document.fullscreenElement) {
+    exitFullscreen()
+    e.preventDefault()
+    return
+  }
+  if (radial.visible) {
     hideRadial()
     e.preventDefault()
   }
+}
+
+function refitAfterFullscreen() {
+  nextTick(() => setTimeout(() => { if (graph) fit() }, 150))
+}
+
+function onFullscreenChange() {
+  // 原生全屏被 Esc 或系统退出时，同步退出画布全屏样式
+  if (!document.fullscreenElement && fsMode.value && usingNativeFs) {
+    usingNativeFs = false
+    fsMode.value = false
+    refitAfterFullscreen()
+  }
+}
+
+function enterFullscreen() {
+  fsMode.value = true
+  usingNativeFs = false
+  document.addEventListener('fullscreenchange', onFullscreenChange)
+  const el = wrapRef.value
+  if (el?.requestFullscreen) {
+    el.requestFullscreen().then(() => { usingNativeFs = true }).catch(() => { usingNativeFs = false })
+  }
+  refitAfterFullscreen()
+}
+
+function exitFullscreen() {
+  if (document.fullscreenElement) document.exitFullscreen?.().catch(() => {})
+  usingNativeFs = false
+  fsMode.value = false
+  document.removeEventListener('fullscreenchange', onFullscreenChange)
+  refitAfterFullscreen()
+}
+
+function toggleFullscreen() {
+  if (fsMode.value) exitFullscreen()
+  else enterFullscreen()
 }
 
 function clearInitTimer() {
@@ -197,7 +246,12 @@ function setupResizeObserver() {
     const wasEmpty = lastCanvasSize.w < 2 || lastCanvasSize.h < 2
     lastCanvasSize = { w, h }
     graph.resize(w, h)
-    if (wasEmpty) requestAnimationFrame(() => { if (graph) fit() })
+    if (wasEmpty) {
+      requestAnimationFrame(() => { if (graph) fit() })
+    } else {
+      // 画布尺寸变化（全屏、侧栏折叠等）后重新居中，避免图形偏向一侧
+      requestAnimationFrame(() => { if (graph) graph.centerContent() })
+    }
   })
   resizeObserver.observe(el)
 }
@@ -216,30 +270,38 @@ const ROLE_FILL = {
 function registerNodeShape() {
   if (nodeShapeRegistered) return
   nodeShapeRegistered = true
-  Graph.registerNode('np-device-rect', {
-    inherit: 'rect',
-    width: 150,
-    height: 54,
-    markup: [
-      { tagName: 'rect', selector: 'body' },
-      { tagName: 'text', selector: 'nameText' },
-      { tagName: 'text', selector: 'ipText' },
-    ],
-    attrs: {
-      body: {
-        refWidth: '100%', refHeight: '100%', rx: 8, ry: 8,
-        fill: '#f1f3f5', stroke: '#adb5bd', strokeWidth: 2,
+  try {
+    Graph.registerNode('np-device-rect', {
+      inherit: 'rect',
+      width: 150,
+      height: 54,
+      markup: [
+        { tagName: 'rect', selector: 'body' },
+        { tagName: 'text', selector: 'nameText' },
+        { tagName: 'text', selector: 'ipText' },
+      ],
+      attrs: {
+        body: {
+          refWidth: '100%', refHeight: '100%', rx: 8, ry: 8,
+          fill: '#f1f3f5', stroke: '#adb5bd', strokeWidth: 2,
+        },
+        nameText: {
+          refX: 0.5, refY: 0.34, textAnchor: 'middle', textVerticalAnchor: 'middle',
+          fontSize: 11.5, fontWeight: 600, fill: '#111827',
+        },
+        ipText: {
+          refX: 0.5, refY: 0.68, textAnchor: 'middle', textVerticalAnchor: 'middle',
+          fontSize: 10, fill: '#475569',
+        },
       },
-      nameText: {
-        refX: 0.5, refY: 0.34, textAnchor: 'middle', textVerticalAnchor: 'middle',
-        fontSize: 11.5, fontWeight: 600, fill: '#111827',
-      },
-      ipText: {
-        refX: 0.5, refY: 0.68, textAnchor: 'middle', textVerticalAnchor: 'middle',
-        fontSize: 10, fill: '#475569',
-      },
-    },
-  })
+    })
+  } catch (e) {
+    // X6 节点注册表是全局的，页面重新挂载后形状已存在，忽略重复注册错误
+    if (!String(e?.message || e).includes('already registered')) {
+      nodeShapeRegistered = false
+      throw e
+    }
+  }
 }
 
 function nodeIpText(n) {
@@ -417,59 +479,139 @@ function computePositions(nodes, edges, layoutName) {
     }
   }
 
-  // TB / LR / cose 统一使用 dagre 分层布局，正交连线更整齐
-  const g = new dagre.graphlib.Graph({ multigraph: false })
-  const rankdir = layoutName === 'LR' ? 'LR' : 'TB'
-  g.setGraph({
-    rankdir,
-    // 增大层间距/节点间距，使用 network-simplex 减少长边交叉，降低节点与连线重叠
-    nodesep: rankdir === 'LR' ? 50 : 54,
-    ranksep: rankdir === 'LR' ? 160 : 150,
-    ranker: 'network-simplex',
-    acyclicer: 'greedy',
-    marginx: 8,
-    marginy: 8,
-  })
-  g.setDefaultEdgeLabel(() => ({}))
-  for (const n of nodes) {
-    const s = sizeOf(n)
-    g.setNode(n.id, { width: s.width, height: s.height })
+  // TB / LR 统一使用 dagre 分层布局；根据整图宽高迭代调整层间距与同层间距，尽量让整体接近正方形
+  const rankdir = layoutName === 'TB' ? 'TB' : 'LR'
+  const dagreEdges = []
+  {
+    const seen = new Set()
+    for (const e of edges) {
+      if (!nodeById.has(e.source) || !nodeById.has(e.target) || e.source === e.target) continue
+      const pair = e.source < e.target ? `${e.source}|${e.target}` : `${e.target}|${e.source}`
+      if (seen.has(pair)) continue
+      seen.add(pair)
+      let source = e.source
+      let target = e.target
+      // 把无向链路统一成从根向外的方向，让根设备处于顶层/最左层
+      if (rootNode && bfsDepth.has(e.source) && bfsDepth.has(e.target)) {
+        if (bfsDepth.get(e.source) > bfsDepth.get(e.target)) {
+          source = e.target
+          target = e.source
+        }
+      }
+      dagreEdges.push([source, target])
+    }
   }
-  const seen = new Set()
-  for (const e of edges) {
-    if (!nodeById.has(e.source) || !nodeById.has(e.target) || e.source === e.target) continue
-    const pair = e.source < e.target ? `${e.source}|${e.target}` : `${e.target}|${e.source}`
-    if (seen.has(pair)) continue
-    seen.add(pair)
-    let source = e.source
-    let target = e.target
-    // 把无向链路统一成从根向外的方向，让根设备处于顶层/最左层
-    if (rootNode && bfsDepth.has(e.source) && bfsDepth.has(e.target)) {
-      if (bfsDepth.get(e.source) > bfsDepth.get(e.target)) {
-        source = e.target
-        target = e.source
+
+  const runDagre = (ranksep, nodesep) => {
+    const g = new dagre.graphlib.Graph({ multigraph: false })
+    g.setGraph({
+      rankdir,
+      nodesep,
+      ranksep,
+      ranker: 'network-simplex',
+      acyclicer: 'greedy',
+      marginx: 16,
+      marginy: 16,
+    })
+    g.setDefaultEdgeLabel(() => ({}))
+    for (const n of nodes) {
+      const s = sizeOf(n)
+      g.setNode(n.id, { width: s.width, height: s.height })
+    }
+    for (const [source, target] of dagreEdges) {
+      g.setEdge(source, target, { minlen: 1, weight: 1 })
+    }
+    dagre.layout(g)
+    const out = {}
+    let minX = Infinity
+    let minY = Infinity
+    let maxX = -Infinity
+    let maxY = -Infinity
+    for (const n of nodes) {
+      const info = g.node(n.id)
+      if (!info) continue
+      const s = sizeOf(n)
+      const x = Math.round(info.x - s.width / 2)
+      const y = Math.round(info.y - s.height / 2)
+      out[n.id] = { x, y }
+      minX = Math.min(minX, x)
+      minY = Math.min(minY, y)
+      maxX = Math.max(maxX, x + s.width)
+      maxY = Math.max(maxY, y + s.height)
+    }
+    return { out, W: Math.max(1, maxX - minX), H: Math.max(1, maxY - minY) }
+  }
+
+  const clamp = (v, lo, hi) => Math.min(hi, Math.max(lo, v))
+  const isLR = rankdir === 'LR'
+  const minRanksep = isLR ? 220 : 200
+  const maxRanksep = 1000
+  const minNodesep = 84
+  const maxNodesep = 720
+  let ranksep = isLR ? 640 : 400
+  let nodesep = 92
+  let result = runDagre(ranksep, nodesep)
+  for (let i = 0; i < 6; i += 1) {
+    const ratio = result.W / result.H
+    if (ratio >= 0.88 && ratio <= 1.14) break
+    const factor = Math.sqrt(ratio)
+    // 横向布局时 ranksep 控制宽度，纵向布局时 ranksep 控制高度，按方向交换调整
+    const nextRanksep = clamp(isLR ? ranksep / factor : ranksep * factor, minRanksep, maxRanksep)
+    const nextNodesep = clamp(isLR ? nodesep * factor : nodesep / factor, minNodesep, maxNodesep)
+    if (Math.abs(nextRanksep - ranksep) < 1 && Math.abs(nextNodesep - nodesep) < 1) break
+    ranksep = nextRanksep
+    nodesep = nextNodesep
+    result = runDagre(ranksep, nodesep)
+  }
+
+  // 每一层设备以整图中心线对齐，避免设备全部偏向一侧，让横向/纵向布局更对称
+  const records = nodes.map((n) => {
+    const s = sizeOf(n)
+    const p = result.out[n.id]
+    return p ? { id: n.id, w: s.width, h: s.height, x: p.x, y: p.y } : null
+  }).filter(Boolean)
+  if (records.length > 1) {
+    const primaryOf = (r) => (isLR ? r.x + r.w / 2 : r.y + r.h / 2)
+    const crossMinOf = (r) => (isLR ? r.y : r.x)
+    const crossMaxOf = (r) => (isLR ? r.y + r.h : r.x + r.w)
+    const globalMin = Math.min(...records.map(crossMinOf))
+    const globalMax = Math.max(...records.map(crossMaxOf))
+    const targetCenter = (globalMin + globalMax) / 2
+    const sorted = [...records].sort((a, b) => primaryOf(a) - primaryOf(b))
+    const clusters = []
+    for (const r of sorted) {
+      const last = clusters[clusters.length - 1]
+      if (last && Math.abs(primaryOf(r) - primaryOf(last[0])) <= 40) last.push(r)
+      else clusters.push([r])
+    }
+    for (const group of clusters) {
+      const lo = Math.min(...group.map(crossMinOf))
+      const hi = Math.max(...group.map(crossMaxOf))
+      const delta = Math.round(targetCenter - (lo + hi) / 2)
+      if (!delta) continue
+      for (const r of group) {
+        result.out[r.id] = isLR
+          ? { x: r.x, y: r.y + delta }
+          : { x: r.x + delta, y: r.y }
       }
     }
-    g.setEdge(source, target, { minlen: 1, weight: 1 })
   }
-  dagre.layout(g)
-  for (const n of nodes) {
-    const info = g.node(n.id)
-    if (!info) continue
-    const s = sizeOf(n)
-    pos[n.id] = { x: Math.round(info.x - s.width / 2), y: Math.round(info.y - s.height / 2) }
-  }
+
+  for (const [id, p] of Object.entries(result.out)) pos[id] = p
   return resolveOverlaps(nodes, pos)
 }
 
 function edgeLabelText(e) {
-  if (e.manual) {
-    return `${e.linkType === 'manual' ? '手工' : '经传输'} · ${e.transportLabel || e.circuitNo || '补充链路'}`
-  }
   const a = shortPort(e.sourcePort)
   const b = shortPort(e.targetPort)
-  if (a && b) return `${a} -- ${b}`
-  return a || b || ''
+  const ports = a && b ? `${a} -- ${b}` : (a || b || '')
+  if (e.manual) {
+    const base = e.autoInferred
+      ? (e.transportLabel || '自推')
+      : `${e.linkType === 'manual' ? '手工' : '经传输'} · ${e.transportLabel || e.circuitNo || '补充链路'}`
+    return ports ? `${base}（${ports}）` : base
+  }
+  return ports
 }
 
 function edgeBaseStroke(e, sourceNode, targetNode) {
@@ -483,9 +625,21 @@ function setEdgeLabels(edge, text, opacity = 1) {
     edge.setLabels([])
     return
   }
+  // 横向布局时标签固定在连线正上方；纵向布局沿用沿法线偏移
+  const horizontal = (props.layout || 'LR') !== 'TB'
   edge.setLabels([{
-    position: 0.5,
+    // 标签随连线切线方向旋转（keepGradient），并偏移离开连线、避免文字压在线上
+    position: {
+      distance: 0.5,
+      offset: horizontal ? { x: 0, y: -11 } : 9,
+      options: { keepGradient: true, ensureLegibility: true },
+    },
     attrs: {
+      // X6 默认标签带白色底框，设为透明避免遮挡连线
+      body: {
+        fill: 'transparent',
+        stroke: 'none',
+      },
       label: {
         text,
         fontSize: 9,
@@ -512,8 +666,8 @@ function classifyEdgeRoutes() {
   if (!graph) return
   const edges = graph.getEdges()
   if (!edges.length) return
-  const horizontal = (props.layout || 'TB') === 'LR'
-  const mode = props.edgeStyle || 'auto'
+  const horizontal = (props.layout || 'LR') !== 'TB'
+  const mode = props.edgeStyle || 'curve'
   const boxOf = (cell) => {
     if (!cell) return null
     const p = cell.position()
@@ -871,7 +1025,8 @@ function initGraph() {
     autoResize: true,
     background: { color: 'transparent' },
     grid: { visible: true, size: 16, type: 'dot', args: { color: 'rgba(148,163,184,0.35)', thickness: 1 } },
-    panning: { enabled: true, modifiers: null, eventTypes: ['leftMouseDown'] },
+    // 空白处左键/中键拖动平移画布；框选设备使用 Shift+左键拖动
+    panning: { enabled: true, modifiers: null, eventTypes: ['leftMouseDown', 'mouseWheelDown'] },
     mousewheel: { enabled: true, modifiers: null, zoomAtMousePosition: true, factor: 1.15, minScale: 0.15, maxScale: 4 },
     interacting: {
       nodeMovable: true,
@@ -887,8 +1042,18 @@ function initGraph() {
     },
   })
   graph.use(new Export())
+  graph.use(new Selection({
+    enabled: true,
+    rubberband: true,
+    modifiers: 'shift',
+    multiple: true,
+    movable: true,
+    showNodeSelectionBox: false,
+    rubberEdge: false,
+    eventTypes: ['leftMouseDown'],
+  }))
 
-  const computedPos = computePositions(allNodes, edges, props.layout || 'TB')
+  const computedPos = computePositions(allNodes, edges, props.layout || 'LR')
   const saved = props.positions || {}
   graph.batchUpdate(() => {
     for (const n of allNodes) {
@@ -1102,13 +1267,14 @@ function applyLayout(name) {
   const edges = graph.getEdges()
   const rawNodes = nodes.map((n) => n.getData()?.raw).filter(Boolean)
   const rawEdges = edges.map((e) => e.getData()?.raw).filter(Boolean)
-  const pos = computePositions(rawNodes, rawEdges, name || props.layout || 'TB')
+  const pos = computePositions(rawNodes, rawEdges, name || props.layout || 'LR')
   graph.batchUpdate(() => {
     for (const n of nodes) {
       const p = pos[n.id]
       if (p) n.position(p.x, p.y)
     }
   })
+  applyVisualState()
   requestAnimationFrame(() => {
     classifyEdgeRoutes()
     fit()
@@ -1224,6 +1390,8 @@ onBeforeUnmount(() => {
   window.removeEventListener('resize', onWindowResize)
   document.removeEventListener('pointerdown', onDocumentPointerDown, true)
   document.removeEventListener('keydown', onRadialKeydown)
+  document.removeEventListener('fullscreenchange', onFullscreenChange)
+  if (document.fullscreenElement) document.exitFullscreen?.().catch(() => {})
   hideRadial()
   disposeGraph()
 })
@@ -1298,6 +1466,13 @@ defineExpose({
   width: 100%;
   height: 100%;
 }
+/* 画布全屏：铺满整个视口（浏览器不支持原生全屏时也可用） */
+.dt-wrap.dt-fs {
+  position: fixed;
+  inset: 0;
+  z-index: 2100;
+  border-radius: 0;
+}
 .dt-controls {
   position: absolute;
   left: 10px;
@@ -1341,5 +1516,18 @@ defineExpose({
 }
 .dt-minimap :deep(.x6-widget-minimap) {
   background: transparent;
+}
+/* 多选（框选）选中态与框选矩形 */
+.dt-wrap :deep(.x6-node.x6-node-selected) {
+  filter: drop-shadow(0 0 5px rgba(37, 99, 235, 0.75));
+}
+.dt-wrap :deep(.x6-node.x6-node-selected rect) {
+  stroke: #2563eb;
+  stroke-width: 2.6px;
+}
+.dt-wrap :deep(.x6-widget-selection-rubberband) {
+  opacity: 0.9;
+  background-color: rgba(37, 99, 235, 0.12);
+  border: 1px dashed #2563eb;
 }
 </style>

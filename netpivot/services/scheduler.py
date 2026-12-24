@@ -5,6 +5,7 @@ import datetime
 import logging
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from typing import Any
 
 from .. import db
@@ -62,16 +63,26 @@ class Scheduler:
         self._running_tasks: set[int] = set()
         # 记录每个定时任务首次被调度器看到的时间（用于判断“新建任务当天不立即补跑”）
         self._seen_at: dict[int, datetime.datetime] = {}
+        # 周期任务放入独立线程池执行，避免主动探测/SNMP/清理等耗时任务阻塞调度循环
+        self._executor: ThreadPoolExecutor | None = None
+        self._running_periodic: set[str] = set()
+        self._periodic_lock = threading.Lock()
 
     def start(self) -> None:
         if self._thread and self._thread.is_alive():
             return
         self._stop.clear()
+        if self._executor is None:
+            self._executor = ThreadPoolExecutor(max_workers=4, thread_name_prefix="netpivot-job")
         self._thread = threading.Thread(target=self._loop, daemon=True, name="netpivot-scheduler")
         self._thread.start()
 
     def stop(self) -> None:
         self._stop.set()
+        executor = self._executor
+        self._executor = None
+        if executor is not None:
+            executor.shutdown(wait=False, cancel_futures=True)
 
     def _loop(self) -> None:
         while not self._stop.is_set():
@@ -80,11 +91,33 @@ class Scheduler:
             except Exception:  # noqa: BLE001
                 logger.exception("定时采集调度检查失败")
             for label, fn in self._periodic_jobs():
-                try:
-                    fn()
-                except Exception:  # noqa: BLE001
-                    logger.exception("定时任务执行失败: %s", label)
+                self._dispatch_periodic(label, fn)
             self._stop.wait(self.interval)
+
+    def _dispatch_periodic(self, label: str, fn) -> None:
+        with self._periodic_lock:
+            if label in self._running_periodic:
+                return
+            self._running_periodic.add(label)
+        executor = self._executor
+        if executor is None:
+            with self._periodic_lock:
+                self._running_periodic.discard(label)
+            return
+        try:
+            executor.submit(self._run_periodic, label, fn)
+        except RuntimeError:
+            with self._periodic_lock:
+                self._running_periodic.discard(label)
+
+    def _run_periodic(self, label: str, fn) -> None:
+        try:
+            fn()
+        except Exception:  # noqa: BLE001
+            logger.exception("定时任务执行失败: %s", label)
+        finally:
+            with self._periodic_lock:
+                self._running_periodic.discard(label)
 
     def _periodic_jobs(self):
         from . import asset_ops, observability, reports, retention

@@ -7,27 +7,28 @@
       </div>
       <div class="page-actions">
         <el-button :icon="Refresh" :loading="loading" @click="load">刷新</el-button>
+        <el-button v-if="isAdmin" :icon="Timer" plain @click="openSilences">维护窗口</el-button>
         <el-button v-if="isAdmin" plain @click="$router.push('/system')">告警通知设置</el-button>
       </div>
     </div>
 
     <div class="stat-grid" style="margin-bottom: 14px">
-      <div class="stat-card clickable" @click="setStatus('active')">
+      <div class="stat-card clickable" role="button" tabindex="0" @click="setStatus('active')" @keydown.enter="setStatus('active')" @keydown.space.prevent="setStatus('active')">
         <div class="stat-label">未关闭告警</div>
         <div class="stat-value" :class="{ danger: summary.active > 0 }">{{ summary.active || 0 }}</div>
         <div class="stat-hint">待确认 {{ summary.open || 0 }} · 已确认 {{ summary.acked || 0 }}</div>
       </div>
-      <div class="stat-card clickable" @click="setSeverity('critical')">
+      <div class="stat-card clickable" role="button" tabindex="0" @click="setSeverity('critical')" @keydown.enter="setSeverity('critical')" @keydown.space.prevent="setSeverity('critical')">
         <div class="stat-label">严重</div>
         <div class="stat-value" :class="{ danger: summary.critical > 0 }">{{ summary.critical || 0 }}</div>
         <div class="stat-hint">需立即处理</div>
       </div>
-      <div class="stat-card clickable" @click="setSeverity('warning')">
+      <div class="stat-card clickable" role="button" tabindex="0" @click="setSeverity('warning')" @keydown.enter="setSeverity('warning')" @keydown.space.prevent="setSeverity('warning')">
         <div class="stat-label">告警</div>
         <div class="stat-value" :class="{ warn: summary.warning > 0 }">{{ summary.warning || 0 }}</div>
         <div class="stat-hint">需要关注</div>
       </div>
-      <div class="stat-card clickable" @click="setStatus('closed')">
+      <div class="stat-card clickable" role="button" tabindex="0" @click="setStatus('closed')" @keydown.enter="setStatus('closed')" @keydown.space.prevent="setStatus('closed')">
         <div class="stat-label">已关闭</div>
         <div class="stat-value">{{ summary.closed || 0 }}</div>
         <div class="stat-hint">历史已处理告警</div>
@@ -50,12 +51,14 @@
         <el-option label="告警" value="warning" />
         <el-option label="提示" value="info" />
       </el-select>
-      <el-input v-model="filters.q" placeholder="搜索标题 / 详情 / 网络" clearable style="width: 220px" @keyup.enter="onFilter" @clear="onFilter">
+      <recent-search-input v-model="filters.q" history-key="alerts.q" placeholder="搜索标题 / 详情 / 网络" clearable style="width: 220px" @keyup.enter="onFilter" @clear="onFilter" @select="onFilter()">
         <template #prefix><el-icon><Search /></el-icon></template>
-      </el-input>
+      </recent-search-input>
       <div class="flex1"></div>
       <span class="muted">共 {{ total }} 条</span>
     </div>
+
+    <load-error :message="loadError" @retry="load" />
 
     <div v-loading="loading" class="alert-list">
       <template v-if="items.length">
@@ -73,6 +76,8 @@
               </el-tag>
               <el-tag v-if="a.network_name" size="small" type="info" effect="plain" class="clickable" @click="goTopology(a)">{{ a.network_name }}</el-tag>
               <el-tag size="small" :type="statusType(a.status)" effect="plain">{{ statusText(a.status) }}</el-tag>
+              <el-tag v-if="a.silenced" size="small" type="info" effect="plain">静默中</el-tag>
+              <el-tag v-if="a.flap" size="small" type="warning" effect="plain">抖动抑制</el-tag>
               <span class="ac-rule muted">{{ a.rule_label }}</span>
             </div>
             <div class="ac-detail">{{ a.detail }}</div>
@@ -85,6 +90,8 @@
             </div>
           </div>
           <div class="ac-actions">
+            <el-button v-if="a.rule_key === 'arp_binding_dynamic'" size="small" type="primary" plain
+                       @click="$router.push({ path: '/ipam', query: { tab: 'arp-dynamic', network: a.network_name } })">处理动态 ARP</el-button>
             <el-button size="small" plain @click="goDiagnose(a)">排障</el-button>
             <el-button v-if="isAdmin" size="small" type="warning" plain @click="toTicket(a)">转工单</el-button>
             <template v-if="isAdmin && a.status !== 'closed'">
@@ -108,6 +115,54 @@
         <el-empty description="当前没有符合条件的告警" :image-size="72" />
       </div>
     </div>
+
+    <el-dialog v-model="silenceDialog.visible" title="告警维护窗口 / 静默" width="820px" top="6vh">
+      <div class="hint" style="margin-bottom: 10px">
+        静默期间仍会记录告警与计数，只是不再推送企业微信 / Webhook 通知，适合机房割接、计划维护等场景。
+        频繁恢复后立刻重现的告警会被自动标记为“抖动抑制”，同样不再重复通知。
+      </div>
+      <div class="toolbar-row" style="flex-wrap: wrap; gap: 8px">
+        <el-select v-model="silenceForm.network_name" placeholder="全部网络" clearable size="small" style="width: 150px">
+          <el-option v-for="n in alertNetworks" :key="n" :label="n" :value="n" />
+        </el-select>
+        <el-select v-model="silenceForm.rule_key" placeholder="全部规则" clearable size="small" style="width: 190px">
+          <el-option v-for="r in silenceRules" :key="r.value" :label="r.label" :value="r.value" />
+        </el-select>
+        <el-select v-model="silenceForm.severity" placeholder="全部级别" clearable size="small" style="width: 110px">
+          <el-option label="严重" value="critical" />
+          <el-option label="告警" value="warning" />
+          <el-option label="提示" value="info" />
+        </el-select>
+        <el-input v-model="silenceForm.reason" placeholder="静默原因（如：机房割接）" size="small" style="width: 220px" />
+        <span class="muted">持续</span>
+        <el-input-number v-model="silenceForm.hours" :min="0.5" :max="720" :step="1" size="small" style="width: 110px" />
+        <span class="muted">小时</span>
+        <el-button type="primary" size="small" :loading="silenceSaving" @click="addSilence">新增静默</el-button>
+      </div>
+      <el-table :data="silences" size="small" style="margin-top: 12px" empty-text="暂无静默规则">
+        <el-table-column label="网络" width="120">
+          <template #default="{ row }">{{ row.network_name || '全部' }}</template>
+        </el-table-column>
+        <el-table-column label="规则" width="150">
+          <template #default="{ row }">{{ row.rule_label }}</template>
+        </el-table-column>
+        <el-table-column label="对象" min-width="110" show-overflow-tooltip>
+          <template #default="{ row }">{{ row.object_id || '全部' }}</template>
+        </el-table-column>
+        <el-table-column label="结束时间" width="150" prop="ends_at" />
+        <el-table-column label="状态" width="92">
+          <template #default="{ row }">
+            <el-tag size="small" :type="row.expired ? 'info' : 'success'" effect="plain">{{ row.expired ? '已过期' : '生效中' }}</el-tag>
+          </template>
+        </el-table-column>
+        <el-table-column label="原因" min-width="130" prop="reason" show-overflow-tooltip />
+        <el-table-column label="操作" width="76">
+          <template #default="{ row }">
+            <el-button link size="small" type="danger" @click="removeSilence(row)">删除</el-button>
+          </template>
+        </el-table-column>
+      </el-table>
+    </el-dialog>
   </div>
 </template>
 
@@ -115,8 +170,8 @@
 import { computed, onMounted, reactive, ref } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { ElMessage } from 'element-plus'
-import { Refresh, Search, CircleCloseFilled, WarningFilled, InfoFilled } from '@element-plus/icons-vue'
-import { get, post, qs } from '../api'
+import { Refresh, Search, CircleCloseFilled, WarningFilled, InfoFilled, Timer } from '@element-plus/icons-vue'
+import { del, get, post, qs } from '../api'
 import { appState, refreshOverview } from '../store'
 
 const route = useRoute()
@@ -129,6 +184,7 @@ const total = ref(0)
 const page = ref(1)
 const pageSize = 20
 const loading = ref(false)
+const loadError = ref('')
 const filters = reactive({ status: 'active', network: '', severity: '', q: '' })
 
 function statusType(s) {
@@ -140,6 +196,7 @@ function statusText(s) {
 
 async function load() {
   loading.value = true
+  loadError.value = ''
   try {
     const res = await get(`/api/alerts${qs({ ...filters, page: page.value, page_size: pageSize })}`)
     items.value = res.items || []
@@ -147,7 +204,7 @@ async function load() {
     summary.value = res.summary || {}
     alertNetworks.value = res.networks || []
   } catch (e) {
-    ElMessage.error(e.message)
+    loadError.value = e.message || '加载失败'
   } finally {
     loading.value = false
   }
@@ -197,6 +254,50 @@ function goTopology(a) {
   if (!a.network_name) return
   router.push({ path: '/topology', query: { network: a.network_name } })
 }
+// ===== 维护窗口 / 静默 =====
+const silenceDialog = reactive({ visible: false })
+const silences = ref([])
+const silenceRules = ref([])
+const silenceSaving = ref(false)
+const silenceForm = reactive({ network_name: '', rule_key: '', severity: '', reason: '', hours: 4 })
+
+async function openSilences() {
+  silenceDialog.visible = true
+  await loadSilences()
+}
+async function loadSilences() {
+  try {
+    const res = await get('/api/alerts/silences')
+    silences.value = res.items || []
+    silenceRules.value = res.rules || []
+  } catch (e) {
+    ElMessage.error(e.message)
+  }
+}
+async function addSilence() {
+  silenceSaving.value = true
+  try {
+    await post('/api/alerts/silences', { ...silenceForm })
+    ElMessage.success(`已新增静默窗口，持续 ${silenceForm.hours} 小时`)
+    await loadSilences()
+    await load()
+  } catch (e) {
+    ElMessage.error(e.message)
+  } finally {
+    silenceSaving.value = false
+  }
+}
+async function removeSilence(row) {
+  try {
+    await del(`/api/alerts/silences/${row.id}`)
+    ElMessage.success('已删除静默规则')
+    await loadSilences()
+    await load()
+  } catch (e) {
+    ElMessage.error(e.message)
+  }
+}
+
 function goDiagnose(a) {
   const detail = String(a.detail || '')
   const m = detail.match(/\b(?:\d{1,3}\.){3}\d{1,3}\b/)

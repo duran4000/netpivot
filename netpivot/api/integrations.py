@@ -10,7 +10,7 @@ from fastapi import APIRouter, Body, HTTPException, Query, Request
 from fastapi.responses import PlainTextResponse
 
 from .. import db
-from ..services import remote, sms, wecom
+from ..services import audit, crypto, remote, sms, wecom
 
 logger = logging.getLogger("netpivot.wecom")
 
@@ -21,8 +21,8 @@ router = APIRouter(prefix="/api")
 @router.get("/settings/wecom")
 def get_wecom():
     cfg = wecom.get_config()
-    cfg["callback_token"] = db.get_setting("wecom_callback_token", "")
-    cfg["callback_aes_key"] = db.get_setting("wecom_callback_aes_key", "")
+    cfg["callback_token"] = crypto.decrypt(db.get_setting("wecom_callback_token", ""))
+    cfg["callback_aes_key"] = crypto.decrypt(db.get_setting("wecom_callback_aes_key", ""))
     return cfg
 
 
@@ -35,9 +35,12 @@ def save_wecom(payload: dict = Body(...)):
         bool(payload.get("enabled")),
     )
     if "callback_token" in payload:
-        db.set_setting("wecom_callback_token", (payload.get("callback_token") or "").strip())
+        token = (payload.get("callback_token") or "").strip()
+        db.set_setting("wecom_callback_token", crypto.encrypt(token) if token else "")
     if "callback_aes_key" in payload:
-        db.set_setting("wecom_callback_aes_key", (payload.get("callback_aes_key") or "").strip())
+        aes_key = (payload.get("callback_aes_key") or "").strip()
+        db.set_setting("wecom_callback_aes_key", crypto.encrypt(aes_key) if aes_key else "")
+    audit.log("修改企业微信设置", "通知集成", f"启用={bool(payload.get('enabled'))}")
     return get_wecom()
 
 
@@ -63,7 +66,9 @@ def get_sms():
 
 @router.put("/settings/sms")
 def save_sms(payload: dict = Body(...)):
-    return sms.save_config(payload)
+    res = sms.save_config(payload)
+    audit.log("修改短信网关设置", "通知集成", f"启用={bool((payload or {}).get('enabled'))}")
+    return res
 
 
 @router.post("/settings/sms/test")
@@ -84,6 +89,7 @@ def get_remote():
 @router.put("/settings/remote")
 def save_remote(payload: dict = Body(...)):
     remote.save_config(payload)
+    audit.log("修改远程服务器设置", "通知集成", f"主机={str((payload or {}).get('host') or '')[:80]}")
     return remote.get_config()
 
 
@@ -124,8 +130,8 @@ class _PKCS7:
 
 
 def _get_crypto():
-    token = db.get_setting("wecom_callback_token", "")
-    aes_key = db.get_setting("wecom_callback_aes_key", "")
+    token = crypto.decrypt(db.get_setting("wecom_callback_token", ""))
+    aes_key = crypto.decrypt(db.get_setting("wecom_callback_aes_key", ""))
     corp_id = wecom.get_config().get("company_id", "")
     if not token or not aes_key:
         raise HTTPException(503, "未配置企业微信回调 Token / EncodingAESKey")

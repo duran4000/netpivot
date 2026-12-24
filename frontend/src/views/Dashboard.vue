@@ -14,6 +14,13 @@
       </div>
     </div>
 
+    <el-alert v-if="loadError" type="error" :closable="false" show-icon class="load-error" style="margin-bottom: 12px">
+      <template #title>
+        总览数据加载失败：{{ loadError }}
+        <el-button link type="primary" size="small" style="margin-left: 8px" @click="load">重试</el-button>
+      </template>
+    </el-alert>
+
     <!-- 新手管理员引导入口 -->
     <div v-if="isAdmin && onboarding && !onboarding.initialized" class="card onboard-banner">
       <div class="ob-icon"><el-icon :size="22"><Compass /></el-icon></div>
@@ -29,7 +36,10 @@
 
     <!-- 管理员待办提醒 -->
     <div v-if="isAdmin && (pending.registrations > 0 || pending.requests > 0)" class="pending-row">
-      <div v-if="pending.registrations > 0" class="pending-card" @click="$router.push({ path: '/users', query: { tab: 'registrations' } })">
+      <div v-if="pending.registrations > 0" class="pending-card" role="button" tabindex="0"
+        @click="$router.push({ path: '/users', query: { tab: 'registrations' } })"
+        @keydown.enter="$router.push({ path: '/users', query: { tab: 'registrations' } })"
+        @keydown.space.prevent="$router.push({ path: '/users', query: { tab: 'registrations' } })">
         <div class="pending-icon warn"><el-icon :size="18"><UserFilled /></el-icon></div>
         <div class="pending-info">
           <div class="pending-title">有 {{ pending.registrations }} 条注册申请待审批</div>
@@ -37,7 +47,10 @@
         </div>
         <el-button size="small" type="primary" plain>去审批</el-button>
       </div>
-      <div v-if="pending.requests > 0" class="pending-card" @click="$router.push('/requests')">
+      <div v-if="pending.requests > 0" class="pending-card" role="button" tabindex="0"
+        @click="$router.push('/requests')"
+        @keydown.enter="$router.push('/requests')"
+        @keydown.space.prevent="$router.push('/requests')">
         <div class="pending-icon"><el-icon :size="18"><DocumentAdd /></el-icon></div>
         <div class="pending-info">
           <div class="pending-title">有 {{ pending.requests }} 条网络使用申请待审批</div>
@@ -81,7 +94,9 @@
           </div>
         </div>
         <div class="hh-dims">
-          <div v-for="d in health?.dimensions || []" :key="d.key" class="dim-card" :class="'st-' + d.status" @click="goDim(d)">
+          <div v-for="d in health?.dimensions || []" :key="d.key" class="dim-card" :class="'st-' + d.status"
+            role="button" tabindex="0" @click="goDim(d)"
+            @keydown.enter="goDim(d)" @keydown.space.prevent="goDim(d)">
             <div class="dim-head">
               <span class="dim-label">{{ d.label }}</span>
               <span class="dim-value">{{ d.value }}</span>
@@ -303,6 +318,7 @@
 <script setup>
 import { computed, onMounted, ref, watch } from 'vue'
 import { useRouter } from 'vue-router'
+import { ElMessage } from 'element-plus'
 import { Refresh, Share, Download, UserFilled, DocumentAdd, MapLocation, FirstAidKit, FullScreen, Odometer, Compass } from '@element-plus/icons-vue'
 import { get, qs } from '../api'
 import { appState, refreshOverview, setCurrentNetwork } from '../store'
@@ -314,6 +330,7 @@ const health = ref(null)
 const healthLoading = ref(false)
 const healthScope = ref('__all__')
 const loading = ref(false)
+const loadError = ref('')
 const tasks = computed(() => overview.value?.tasks || [])
 const networkList = computed(() => appState.networks || [])
 const isAdmin = computed(() => appState.auth.user?.role === 'admin')
@@ -360,8 +377,8 @@ async function loadHealth() {
   try {
     const net = healthScope.value === '__all__' ? '' : healthScope.value
     health.value = await get(`/api/health/overview${qs({ network: net })}`)
-  } catch {
-    /* ignore */
+  } catch (e) {
+    loadError.value = e.message || '健康数据获取失败'
   } finally {
     healthLoading.value = false
   }
@@ -378,11 +395,13 @@ async function loadOnboarding() {
 
 async function load() {
   loading.value = true
+  loadError.value = ''
   try {
     const [ov] = await Promise.all([refreshOverview(), loadHealth(), loadOnboarding()])
     overview.value = ov || appState.overview
-  } catch {
-    /* ignore */
+  } catch (e) {
+    loadError.value = e.message || '加载失败'
+    ElMessage.error(loadError.value)
   } finally {
     loading.value = false
   }

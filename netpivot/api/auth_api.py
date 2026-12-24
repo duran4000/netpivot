@@ -51,7 +51,8 @@ def login(request: Request, payload: dict[str, Any] = Body(...)):
     username = payload.get("username", "")
     try:
         res = auth_service.login_and_issue(username, payload.get("password", ""), client_key,
-                                           otp_code=str(payload.get("otp_code") or ""))
+                                           otp_code=str(payload.get("otp_code") or ""),
+                                           user_agent=request.headers.get("user-agent", ""))
     except ValueError as exc:
         audit.log("登录失败", username, str(exc), {"username": username, "role": ""}, ip=client_key)
         guard.note_login_failure(client_key)
@@ -74,6 +75,28 @@ def register(payload: dict[str, Any] = Body(...)):
 @router.get("/me")
 def me(user: dict[str, Any] = Depends(get_current_user)):
     return {k: v for k, v in user.items() if k != "token"}
+
+
+# ================= 登录会话管理 =================
+@router.get("/sessions")
+def my_sessions(user: dict[str, Any] = Depends(get_current_user)):
+    return {"items": auth_service.list_sessions(int(user["id"]), user.get("token", ""))}
+
+
+@router.delete("/sessions")
+def revoke_other_sessions(user: dict[str, Any] = Depends(get_current_user)):
+    count = auth_service.revoke_other_sessions(int(user["id"]), user.get("token", ""))
+    audit.log("下线其他登录会话", user.get("username", ""), f"共 {count} 个", user)
+    return {"ok": True, "revoked": count}
+
+
+@router.delete("/sessions/{sid}")
+def revoke_session(sid: int, user: dict[str, Any] = Depends(get_current_user)):
+    count = auth_service.revoke_session(int(user["id"]), sid)
+    if not count:
+        raise HTTPException(404, "会话不存在或已下线")
+    audit.log("下线登录会话", user.get("username", ""), f"会话 #{sid}", user)
+    return {"ok": True, "revoked": count}
 
 
 @router.post("/logout")

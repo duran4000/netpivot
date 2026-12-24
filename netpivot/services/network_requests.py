@@ -146,6 +146,7 @@ def suggest_free_ips(network: str, subnet: str = "", count: int = 5) -> dict[str
     return ipam.suggest_free_ips(network, subnet, count)
 
 
+@ipam.serialized
 def review_request(reviewer: dict[str, Any], req_id: int, action: str, note: str = "",
                    assigned_ip: str = "") -> dict[str, Any]:
     row = db.query_one("SELECT * FROM network_requests WHERE id = ?", (req_id,))
@@ -206,11 +207,13 @@ def review_request(reviewer: dict[str, Any], req_id: int, action: str, note: str
                 request_id=req_id, operator=reviewer_name,
             )
     with db.session() as conn:
-        conn.execute(
+        cur = conn.execute(
             """UPDATE network_requests SET status = ?, ip_address = ?, review_note = ?,
-               reviewed_by = ?, reviewed_at = ? WHERE id = ?""",
+               reviewed_by = ?, reviewed_at = ? WHERE id = ? AND status = 'pending'""",
             (status, ip_value, (note or "").strip()[:500], reviewer_name, now, req_id),
         )
+        if cur.rowcount == 0:
+            raise ValueError("该申请已处理，不能重复审批")
     updated = db.query_one("SELECT * FROM network_requests WHERE id = ?", (req_id,))
     notify_result: dict[str, Any] = {}
     try:

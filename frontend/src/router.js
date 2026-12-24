@@ -4,6 +4,13 @@ const MAINTAINER = ['admin', 'maintainer']
 const ADMIN = ['admin']
 const REQUESTER = ['admin', 'requester']
 
+// 导航顺序 & 分组：按业务流程从“看”到“做”再到“管”；侧栏与命令面板共用
+export const MENU_ORDER = [
+  '/dashboard', '/topology', '/ports', '/terminal', '/diagnose', '/ipam', '/analysis', '/observability', '/alerts', '/changes', '/inventory',
+  '/config', '/snapshots', '/collect', '/devices', '/exec',
+  '/requests', '/tickets', '/users', '/onboarding', '/audit', '/system', '/settings',
+]
+
 const routes = [
   { path: '/', redirect: '/dashboard' },
   { path: '/login', name: 'login', component: () => import('./views/Login.vue'), meta: { public: true } },
@@ -14,7 +21,8 @@ const routes = [
   { path: '/topology-tools', redirect: (to) => ({ path: '/analysis', query: { ...to.query, tab: 'vlan' } }) },
   { path: '/ports', name: 'ports', component: () => import('./views/Ports.vue'), meta: { title: '端口面板', icon: 'Grid', group: '监控与排障', roles: MAINTAINER, usesNetwork: true } },
   { path: '/terminal', name: 'terminal', component: () => import('./views/Terminal.vue'), meta: { title: '终端追踪', icon: 'Position', group: '监控与排障', roles: MAINTAINER } },
-  { path: '/terminals', name: 'terminals', component: () => import('./views/Terminals.vue'), meta: { title: '终端画像', icon: 'UserFilled', group: '监控与排障', roles: MAINTAINER } },
+  // 旧路由兼容：终端画像并入「终端追踪」的终端画像台账视图
+  { path: '/terminals', redirect: (to) => ({ path: '/terminal', query: { ...to.query, view: 'ledger' } }) },
   { path: '/observability', name: 'observability', component: () => import('./views/Observability.vue'), meta: { title: '可观测性', icon: 'Odometer', group: '监控与排障', roles: MAINTAINER, usesNetwork: true } },
   { path: '/diagnose', name: 'diagnose', component: () => import('./views/Diagnose.vue'), meta: { title: '排障向导', icon: 'FirstAidKit', group: '监控与排障', roles: MAINTAINER, usesNetwork: true } },
   { path: '/ipam', name: 'ipam', component: () => import('./views/Ipam.vue'), meta: { title: 'IP 地址管理', icon: 'MapLocation', group: '监控与排障', roles: MAINTAINER, usesNetwork: true } },

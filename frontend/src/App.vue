@@ -1,4 +1,5 @@
 <template>
+  <el-config-provider :locale="zhCn">
   <div v-if="isBarePage" class="bare-shell">
     <router-view />
   </div>
@@ -44,7 +45,7 @@
             class="nav-item"
             active-class="active"
           >
-            <el-icon :size="17"><component :is="item.meta.icon" /></el-icon>
+            <el-icon :size="17"><component :is="menuIcon(item.meta.icon)" /></el-icon>
             <span class="nav-label">{{ item.meta.title }}</span>
             <el-badge v-if="badgeFor(item.path)" :value="badgeFor(item.path)" :max="99" class="nav-badge" />
           </router-link>
@@ -199,25 +200,23 @@
       </template>
     </el-dialog>
   </div>
+  </el-config-provider>
 </template>
 
 <script setup>
 import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { ElMessage } from 'element-plus'
+import zhCn from 'element-plus/es/locale/lang/zh-cn'
 import { Lock, SwitchButton, CaretTop, Search, Bell, Moon, Sunny, FullScreen, Fold, Expand } from '@element-plus/icons-vue'
 import { get, post } from './api'
+import { MENU_ORDER } from './router'
+import { menuIcon } from './icons'
 import { applyTheme, appState, clearAuth, openCommandPalette, refreshOverview, setCurrentNetwork, toggleTheme } from './store'
 import TaskDrawer from './components/TaskDrawer.vue'
 import CommandPalette from './components/CommandPalette.vue'
 
 const ROLE_NAMES = { admin: '管理员', maintainer: '维护人员', requester: '网络申请人员' }
-// 导航顺序 & 分组：按业务流程从“看”到“做”再到“管”
-const MENU_ORDER = [
-  '/dashboard', '/topology', '/ports', '/terminal', '/terminals', '/diagnose', '/ipam', '/analysis', '/observability', '/alerts', '/changes', '/inventory',
-  '/config', '/snapshots', '/collect', '/devices', '/exec',
-  '/requests', '/tickets', '/users', '/onboarding', '/audit', '/system', '/settings',
-]
 
 const route = useRoute()
 const router = useRouter()
@@ -318,7 +317,7 @@ watch(
 // ===== 命令面板快捷键 =====
 function onKeydown(e) {
   if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') {
-    if (isLoginPage.value) return
+    if (isLoginPage.value || !canQuickSearch.value) return
     e.preventDefault()
     appState.commandOpen = !appState.commandOpen
   } else if (e.key === 'Escape' && appState.commandOpen) {

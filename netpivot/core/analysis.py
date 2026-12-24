@@ -77,11 +77,70 @@ def known_ips(network: str | None = None) -> list[str]:
 
 # ============ 终端追踪 ============
 _AGG_PORT_RE = re.compile(r"^(eth-trunk|port-channel|bridge-aggregation|ae|po)\d+", re.I)
+# 网络侧禁用占位 MAC：绑定到该 MAC 的 IP 不应被当作真实终端定位
+_DISABLED_MAC = "111111111111"
+_ROLE_LABELS = {"core": "核心", "aggregation": "汇聚", "access": "接入", "router": "路由", "firewall": "防火墙"}
 
 
 def _canon_port(name: str) -> str:
     """接口名归一化：统一委托 normalizer，保证与拓扑/端口面板的口径一致。"""
     return normalize_interface(name or "")
+
+
+def _confidence(item: dict[str, Any]) -> tuple[int, str]:
+    """根据定位依据给出可信度评分（0-99）与中文等级，帮助使用者判断结果可靠性。"""
+    t = item.get("type")
+    if t == "Disabled":
+        return 0, "无（已禁用）"
+    if t == "Mapping_Only":
+        return 25, "低（仅使用者登记）"
+    if t == "Managed_Device":
+        return 90, "高（纳管网络设备）"
+    if t == "L3_Gateway":
+        return 45, "中（仅网关 ARP）"
+    score = 50
+    kind = item.get("edge_kind")
+    if kind == "access":
+        score += 25
+    elif kind == "unmanaged":
+        score += 10
+    if item.get("is_edge"):
+        score += 5
+    if item.get("gateway_port_match"):
+        score += 15
+    if any(str(x).lower() == "dynamic" for x in (item.get("mac_types") or [])):
+        score += 5
+    if item.get("is_uplink"):
+        score -= 15
+    score = max(5, min(score, 99))
+    label = "高" if score >= 80 else ("中" if score >= 60 else "较低")
+    return score, label
+
+
+def _fresh_label(value: str) -> str:
+    """把最近观测时间转换为“3 小时前”这类易读描述。"""
+    import datetime
+
+    text = (value or "").strip()
+    if not text:
+        return ""
+    try:
+        dt = datetime.datetime.strptime(text[:19], "%Y-%m-%d %H:%M:%S")
+    except ValueError:
+        return text
+    delta = datetime.datetime.now() - dt
+    seconds = delta.total_seconds()
+    if seconds < 0:
+        return text
+    if seconds < 300:
+        return "刚刚"
+    if seconds < 3600:
+        return f"{int(seconds // 60)} 分钟前"
+    if seconds < 86400:
+        return f"{int(seconds // 3600)} 小时前"
+    if seconds < 86400 * 30:
+        return f"{int(seconds // 86400)} 天前"
+    return text
 
 
 def find_terminal(query: str, network: str | None = None) -> list[dict[str, Any]]:
@@ -156,7 +215,8 @@ def find_terminal(query: str, network: str | None = None) -> list[dict[str, Any]
                 if (m.get("ip_address") or "").strip():
                     target_ips.add(m["ip_address"].strip())
                 mac_m = normalize_mac(m.get("mac_address") or "")
-                if mac_m:
+                # 禁用占位 MAC 不是真实终端标识，不能作为检索条件去匹配全部禁用 IP
+                if mac_m and mac_m != _DISABLED_MAC:
                     target_macs.add(mac_m)
         for lr in ledger_rows:
             if network and (lr.get("network_name") or "") != network:
@@ -167,7 +227,7 @@ def find_terminal(query: str, network: str | None = None) -> list[dict[str, Any]
                 if (lr.get("ip_address") or "").strip():
                     target_ips.add(lr["ip_address"].strip())
                 mac_l = normalize_mac(lr.get("mac_address") or "")
-                if mac_l:
+                if mac_l and mac_l != _DISABLED_MAC:
                     target_macs.add(mac_l)
         # 限制追踪目标数量，避免宽泛关键字导致查询过慢
         target_ips = set(sorted(target_ips)[:50])
@@ -343,14 +403,44 @@ def find_terminal(query: str, network: str | None = None) -> list[dict[str, Any]
     for r in iface_rows:
         iface_map[(r.get("network_name", ""), r["device_ip"], _canon_port(r.get("name") or ""))] = r
 
+    # 识别被禁用占位 MAC 绑定的 IP：台账绑定占位 MAC，或快照仅观测到占位 MAC，且没有真实 MAC
+    def _scoped_ledger(ip: str) -> list[dict[str, Any]]:
+        return [l for l in ledger_rows
+                if (l.get("ip_address") or "") == ip
+                and (not network or (l.get("network_name") or "") in (network, ""))]
+
+    disabled_ips: set[str] = set()
+    for ip in target_ips:
+        if not ip:
+            continue
+        bound_disabled = any(normalize_mac(l.get("mac_address") or "") == _DISABLED_MAC
+                             for l in _scoped_ledger(ip))
+        observed = {normalize_mac(r.get("mac_address") or "") for r in arp_rows
+                    if (r.get("ip_address") or "") == ip}
+        real_observed = {m for m in observed if m and m != _DISABLED_MAC}
+        if not real_observed and (bound_disabled or _DISABLED_MAC in observed):
+            disabled_ips.add(ip)
+
+    # 目标 IP 属于纳管网络设备时，不按终端 MAC 泛洪结果定位，改走 LLDP 上联关系
+    managed_target_ips = {ip for ip in target_ips if ip in assets}
+
     matched_arp = []
     for r in arp_rows:
+        # 占位 MAC 是禁用标记，不是在线终端，不参与任何接入定位匹配
+        if normalize_mac(r.get("mac_address") or "") == _DISABLED_MAC:
+            continue
         if is_ip and r["ip_address"] in target_ips:
+            if r["ip_address"] in managed_target_ips:
+                continue
+            if r["ip_address"] in disabled_ips:
+                continue
             matched_arp.append(r)
         elif qmac and normalize_mac(r["mac_address"]) == qmac:
             matched_arp.append(r)
         elif user_search and (r["ip_address"] in target_ips
                               or normalize_mac(r["mac_address"] or "") in target_macs):
+            if r["ip_address"] in disabled_ips or r["ip_address"] in managed_target_ips:
+                continue
             matched_arp.append(r)
 
     results: list[dict[str, Any]] = []
@@ -362,6 +452,79 @@ def find_terminal(query: str, network: str | None = None) -> list[dict[str, Any]
         if key not in seen:
             seen.add(key)
             results.append(item)
+
+    # 纳管网络设备：用 LLDP 上联关系给出真实的互联端口，避免被 MAC 表泛洪误判为终端
+    for ip in sorted(managed_target_ips):
+        dev = assets.get(ip, {})
+        host = (dev.get("hostname") or ip).strip()
+        net_val = dev.get("network_name") or (network or "")
+        role_code = dev_roles.get((net_val, ip), "")
+        role = _ROLE_LABELS.get(role_code, role_code or "网络设备")
+        tmac = ""
+        for r in arp_rows:
+            if (r.get("ip_address") or "") != ip:
+                continue
+            m = normalize_mac(r.get("mac_address") or "")
+            if m and m != _DISABLED_MAC:
+                tmac = m
+                break
+        host_key = normalize_device_name(host)
+        uplinks: list[dict[str, Any]] = []
+        seen_up: set[tuple] = set()
+        for r in lldp_rows:
+            sw_ip = (r.get("device_ip") or "").strip()
+            if not sw_ip or sw_ip == ip:
+                continue
+            rip = (r.get("remote_ip") or "").strip()
+            rname = normalize_device_name(r.get("remote_device_name") or "")
+            if rip != ip and (rip or not host_key or rname != host_key):
+                continue
+            key = (sw_ip, _canon_port(r.get("local_interface") or ""), (r.get("remote_interface") or "").strip())
+            if key in seen_up:
+                continue
+            seen_up.add(key)
+            uplinks.append(r)
+        if not uplinks:
+            add_result({
+                "network": net_val, "target_ip": ip,
+                "target_mac": format_mac(tmac) if tmac else "",
+                "switch_ip": "", "switch_name": "-", "interface": "", "vlan": "",
+                "last_seen": dev.get("updated_at", ""), "type": "Managed_Device", "edge_kind": "device",
+                "hop_distance": None, "topology_depth": None,
+                "is_edge": False, "is_uplink": False, "gateway_port_match": False,
+                "mac_types": [],
+                "neighbor_device": "", "neighbor_interface": "", "neighbor_ip": "", "neighbor_managed": False,
+                "gateway_ip": "", "gateway_name": "",
+                "port_desc": "", "port_status": "", "port_speed": "", "port_mode": "",
+                "extra": f"该 IP 属于纳管网络设备 {host}（{role}），未找到上联 LLDP 记录，不能按终端接入端口定位",
+            })
+            continue
+        for r in uplinks:
+            sw_ip = (r.get("device_ip") or "").strip()
+            sw_asset = assets.get(sw_ip, {})
+            sw_net = sw_asset.get("network_name") or net_val
+            iface = (r.get("local_interface") or "").strip()
+            remote_iface = (r.get("remote_interface") or "").strip()
+            info = iface_map.get((sw_net, sw_ip, _canon_port(iface)), {})
+            add_result({
+                "network": sw_net, "target_ip": ip,
+                "target_mac": format_mac(tmac) if tmac else "",
+                "switch_ip": sw_ip, "switch_name": _disp(sw_ip, sw_asset.get("hostname") or sw_ip),
+                "interface": iface, "vlan": str(info.get("vlan") or ""),
+                "last_seen": sw_asset.get("updated_at", ""), "type": "Managed_Device", "edge_kind": "device",
+                "hop_distance": None, "topology_depth": None,
+                "is_edge": False, "is_uplink": True, "gateway_port_match": False,
+                "mac_types": [],
+                "neighbor_device": host, "neighbor_interface": remote_iface, "neighbor_ip": ip,
+                "neighbor_managed": True,
+                "gateway_ip": "", "gateway_name": "",
+                "port_desc": str(info.get("description") or ""),
+                "port_status": " / ".join(x for x in (info.get("phy_status"), info.get("proto_status")) if x),
+                "port_speed": str(info.get("speed") or ""),
+                "port_mode": str(info.get("mode") or ""),
+                "extra": (f"该 IP 属于纳管网络设备 {host}（{role}），"
+                          f"{iface or '-'} ⇄ {remote_iface or '-'} 为其上联/互联端口，不是终端接入端口"),
+            })
 
     def mac_hits(mac: str) -> list[dict[str, Any]]:
         """按交换机+端口聚合 MAC 表命中，合并同一端口上的多个 VLAN。"""
@@ -492,6 +655,23 @@ def find_terminal(query: str, network: str | None = None) -> list[dict[str, Any]
                 "port_desc": "", "port_status": "", "port_speed": "", "port_mode": "",
                 "extra": f"ARP 类型: {arp.get('type','')}",
             })
+    # 被禁用占位 MAC 绑定的 IP：明确标记为已禁用，不伪造网关/接入端口定位
+    for ip in sorted(disabled_ips):
+        led = next(iter(_scoped_ledger(ip)), {}) or {}
+        net_val = (led.get("network_name") or "") or (network or "")
+        results.append({
+            "network": net_val, "target_ip": ip, "target_mac": "",
+            "switch_ip": "", "switch_name": "-", "interface": "", "vlan": "",
+            "last_seen": "", "type": "Disabled", "edge_kind": "disabled",
+            "hop_distance": None, "topology_depth": None,
+            "is_edge": False, "is_uplink": False, "gateway_port_match": False,
+            "mac_types": [],
+            "neighbor_device": "", "neighbor_interface": "", "neighbor_ip": "", "neighbor_managed": False,
+            "gateway_ip": "", "gateway_name": "",
+            "port_desc": "", "port_status": "", "port_speed": "", "port_mode": "",
+            "extra": "该 IP 已绑定禁用占位 MAC（1111-1111-1111），网络侧处于禁用状态，不作为在线终端定位",
+        })
+
     # 按 MAC 查询（或按使用者检索得到 MAC）且 ARP 无命中：直接用 MAC 表查
     if not matched_arp and target_macs:
         for tmac in sorted(target_macs):
@@ -499,6 +679,10 @@ def find_terminal(query: str, network: str | None = None) -> list[dict[str, Any]
                 add_l2(h, "", q if qmac else tmac, "", "", "", network or "")
 
     def _rank(r: dict[str, Any]) -> tuple:
+        if r["type"] == "Managed_Device":
+            return (0, 0, 0, 0, 0, r.get("network", ""), r.get("target_ip", ""), r.get("interface", ""))
+        if r["type"] == "Disabled":
+            return (0, 0, 1, 1, 1, r.get("network", ""), r.get("target_ip", ""), "")
         if r["type"] == "Mapping_Only":
             return (3, 0, 1, 1, 1, r.get("network", ""), r.get("target_ip", ""), r.get("interface", ""))
         if r["type"] == "L3_Gateway":
@@ -593,6 +777,10 @@ def find_terminal(query: str, network: str | None = None) -> list[dict[str, Any]
     for r in results:
         r.update(_lookup_user(r.get("network") or "", r.get("target_ip") or "", r.get("target_mac") or ""))
         r["root_ip"] = root_by_network.get(r.get("network") or "", "")
+        score, label = _confidence(r)
+        r["confidence"] = score
+        r["confidence_label"] = label
+        r["last_seen_label"] = _fresh_label(r.get("last_seen"))
 
     results.sort(key=_rank)
     return results

@@ -1168,6 +1168,119 @@ def parse_linux(sections: dict[str, str], file_text: str) -> dict:
             "interfaces": interfaces, "stp": [], "issues": []}
 
 
+# ============ Raisecom（瑞斯康达 ROS） ============
+def parse_lldp_raisecom(text: str) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """解析 Raisecom `show lldp remote` 固定列宽表格。
+
+    返回 (网络设备邻居, 终端类邻居)：只有同时带 SysName 和合法管理 IP 的条目才作为网络邻居进入拓扑；
+    SysName 为空、PortId 为 MAC、管理地址为 N/A 的条目是接入终端（用于终端追踪，不画入拓扑）。
+    """
+    rows: list[dict[str, Any]] = []
+    terminals: list[dict[str, Any]] = []
+    starts: list[tuple[str, int]] = []
+    in_table = False
+    names = ["Port", "ChassisId", "PortId", "SysName", "MgtAddress", "ExpiredTime"]
+    for raw in (text or "").split("\n"):
+        line = raw.rstrip()
+        if "ChassisId" in line and "PortId" in line and "Port" in line:
+            pos: list[tuple[str, int]] = []
+            for nm in names:
+                m = re.search(rf"(?<!\S){nm}(?!\S)", line)
+                if m:
+                    pos.append((nm, m.start()))
+            pos.sort(key=lambda x: x[1])
+            starts = pos
+            in_table = bool(starts)
+            continue
+        if not in_table:
+            continue
+        stripped = line.strip()
+        if not stripped or set(stripped) <= set("-"):
+            continue
+        cells: dict[str, str] = {}
+        for i, (nm, start) in enumerate(starts):
+            end = starts[i + 1][1] if i + 1 < len(starts) else None
+            cells[nm] = (line[start:end] if end is not None else line[start:]).strip()
+        port = cells.get("Port", "")
+        chassis = cells.get("ChassisId", "")
+        portid = cells.get("PortId", "")
+        sysname = cells.get("SysName", "")
+        mgt = cells.get("MgtAddress", "")
+        if not port or not (chassis or sysname or portid):
+            continue
+        if port.lower() == "port":
+            continue
+        name = sysname or chassis or portid
+        chassis_norm = normalize_mac(chassis)
+        rec = {
+            "local_interface": port,
+            "remote_device_name": name,
+            "remote_interface": portid,
+            "remote_ip": mgt if is_valid_ipv4(mgt) else "",
+            "remote_chassis": (f"{chassis_norm[0:4]}-{chassis_norm[4:8]}-{chassis_norm[8:12]}"
+                               if len(chassis_norm) == 12 else chassis),
+            "remote_vendor_hint": "", "remote_model_hint": "",
+        }
+        if sysname and is_valid_ipv4(mgt):
+            rows.append(rec)
+        else:
+            terminals.append(rec)
+    return rows, terminals
+
+
+def parse_arp_raisecom(text: str) -> list[dict[str, Any]]:
+    """解析 Raisecom `show arp` 表格。"""
+    out: list[dict[str, Any]] = []
+    for raw in (text or "").split("\n"):
+        line = raw.strip()
+        m = re.match(
+            r"^(\d{1,3}(?:\.\d{1,3}){3})\s+([0-9a-fA-F]{4}[-.][0-9a-fA-F]{4}[-.][0-9a-fA-F]{4})\s+(\S+)(?:\s+(.+))?$",
+            line,
+        )
+        if not m:
+            continue
+        ip, mac, typ, rest = m.groups()
+        nm = normalize_mac(mac)
+        if not is_valid_ipv4(ip) or not nm or nm == "0" * 12:
+            continue
+        low = (typ or "").strip().lower()
+        if low.startswith("d"):
+            norm_type = "Dynamic"
+        elif low.startswith("s"):
+            norm_type = "Static"
+        else:
+            norm_type = (typ or "").strip().capitalize() or "Dynamic"
+        out.append({
+            "ip_address": ip, "mac_address": mac, "vlan": "",
+            "interface": (rest or "").strip(), "type": norm_type, "vpn_instance": "",
+        })
+    return out
+
+
+def parse_raisecom(sections: dict[str, str], file_text: str) -> dict:
+    ver = sections.get("get_version", "")
+    m_host = re.search(r"^([A-Za-z0-9][A-Za-z0-9_.\-]*)[#>]\s*(?:show|display)\b", file_text, re.M)
+    hostname = m_host.group(1) if m_host else "Unknown"
+    m_model = re.search(r"Product name:\s*(\S+)", ver)
+    m_prodver = re.search(r"Product Version:\s*(.+)", ver)
+    model = m_model.group(1).strip() if m_model else (
+        m_prodver.group(1).strip().split()[0] if m_prodver and m_prodver.group(1).strip() else "Unknown")
+    m_sw = re.search(r"Software Version:\s*(\S+)", ver)
+    m_sn = re.search(r"Serial number:\s*(\S+)", ver)
+    m_up = re.search(r"uptime is\s*([^\n]+)", ver, re.I)
+    asset = {
+        "hostname": hostname, "vendor": "Raisecom", "model": model,
+        "serial_number": m_sn.group(1) if m_sn else "",
+        "software_version": m_sw.group(1) if m_sw else "Unknown",
+        "uptime": m_up.group(1).strip() if m_up else "",
+    }
+    lldp_text = sections.get("get_lldp_detail", "") or sections.get("get_lldp_brief", "")
+    lldp, terminal_lldp = parse_lldp_raisecom(lldp_text)
+    arp = parse_arp_raisecom(sections.get("get_arp", ""))
+    return {"asset": asset, "lldp": lldp, "arp": arp, "mac": [], "route": [],
+            "interfaces": [], "stp": [], "terminal_lldp": terminal_lldp, "issues": []}
+
+
 def parse_snapshot_text(content: str, device_ip: str, network_name: str, vendor: str | None = None) -> dict:
     """解析一份快照文本，返回结构化结果。"""
     text = clean_output(content)
@@ -1185,6 +1298,8 @@ def parse_snapshot_text(content: str, device_ip: str, network_name: str, vendor:
             result = parse_zte(sections, text)
         elif vendor == "tplink":
             result = parse_tplink(sections, text)
+        elif vendor == "raisecom":
+            result = parse_raisecom(sections, text)
         elif vendor == "linux":
             result = parse_linux(sections, text)
         else:

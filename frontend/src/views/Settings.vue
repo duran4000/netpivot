@@ -226,6 +226,13 @@
               <el-button type="primary" plain :loading="platform.webhook.saving" @click="saveWebhook">保存</el-button>
               <el-button :loading="platform.webhook.testing" @click="testWebhook">测试</el-button>
             </div>
+            <div class="toolbar-row" style="margin-top: 8px">
+              <span class="muted">推送事件</span>
+              <el-checkbox-group v-model="platform.webhook.events">
+                <el-checkbox v-for="e in webhookEventOptions" :key="e.value" :value="e.value">{{ e.label }}</el-checkbox>
+              </el-checkbox-group>
+            </div>
+            <div class="hint">可同时订阅多类事件；勾选后保存即生效。测试按钮不受事件订阅限制。</div>
             <div class="hint" v-if="platform.webhook.testResult">{{ platform.webhook.testResult }}</div>
           </div>
           <div class="maint-card">
@@ -264,6 +271,35 @@
               <el-input v-model="platform.totp.disablePassword" type="password" show-password placeholder="输入登录密码以关闭" style="width: 260px" />
               <el-button type="danger" plain @click="disableTotp">关闭双因子</el-button>
             </div>
+          </div>
+          <div class="maint-card">
+            <div class="maint-title">登录会话</div>
+            <div class="hint">查看当前账号的登录设备与来源 IP，发现异常可远程下线；下线后对应浏览器需重新登录。</div>
+            <div class="toolbar-row" style="margin-top: 10px">
+              <el-button size="small" :loading="platform.sessions.loading" @click="loadSessions">刷新会话</el-button>
+              <el-button size="small" type="danger" plain :loading="platform.sessions.revoking" @click="revokeOthers">下线其他设备</el-button>
+            </div>
+            <el-table :data="platform.sessions.items" size="small" style="margin-top: 8px" empty-text="暂无会话记录">
+              <el-table-column label="登录时间" width="160" prop="created_at" />
+              <el-table-column label="来源 IP" width="140">
+                <template #default="{ row }">{{ row.ip || '-' }}</template>
+              </el-table-column>
+              <el-table-column label="客户端" min-width="220" show-overflow-tooltip>
+                <template #default="{ row }">{{ row.user_agent || '-' }}</template>
+              </el-table-column>
+              <el-table-column label="状态" width="110">
+                <template #default="{ row }">
+                  <el-tag size="small" effect="plain" :type="row.current ? 'success' : row.active ? 'info' : 'warning'">
+                    {{ row.current ? '当前会话' : row.active ? '在线' : '已过期' }}
+                  </el-tag>
+                </template>
+              </el-table-column>
+              <el-table-column label="操作" width="80">
+                <template #default="{ row }">
+                  <el-button v-if="!row.current" link size="small" type="danger" @click="revokeSession(row)">下线</el-button>
+                </template>
+              </el-table-column>
+            </el-table>
           </div>
           <div class="maint-card">
             <div class="maint-title">API 令牌（集成 / 只读抓取）</div>
@@ -328,17 +364,59 @@ const maint = reactive({
   legacyDir: '', importing: false,
 })
 const platform = reactive({
-  webhook: { enabled: false, url: '', saving: false, testing: false, testResult: '' },
+  webhook: { enabled: false, url: '', events: ['alert'], saving: false, testing: false, testResult: '' },
   retention: {
     enabled: false, retention_snapshot_days: 90, retention_log_days: 180, retention_session_days: 180,
     retention_audit_days: 365, retention_metric_days: 30, retention_backup_days: 30,
     saving: false, previewing: false, cleaning: false, previewText: '',
   },
   totp: { secret: '', code: '', disablePassword: '' },
+  sessions: { items: [], loading: false, revoking: false },
   tokenForm: { name: '', role: 'maintainer', days: 90, saving: false },
   tokens: [],
   newToken: '',
 })
+
+const webhookEventOptions = [
+  { value: 'alert', label: '告警事件' },
+  { value: 'device', label: '设备变更' },
+  { value: 'ip', label: 'IP 分配/回收' },
+  { value: 'ticket', label: '工单流转' },
+  { value: 'report', label: '巡检报告' },
+]
+
+async function loadSessions() {
+  platform.sessions.loading = true
+  try {
+    const res = await get('/api/auth/sessions')
+    platform.sessions.items = res.items || []
+  } catch (e) {
+    ElMessage.error(e.message)
+  } finally {
+    platform.sessions.loading = false
+  }
+}
+async function revokeSession(row) {
+  try {
+    await del(`/api/auth/sessions/${row.sid}`)
+    ElMessage.success('已下线该会话')
+    await loadSessions()
+  } catch (e) {
+    ElMessage.error(e.message)
+  }
+}
+async function revokeOthers() {
+  platform.sessions.revoking = true
+  try {
+    const res = await del('/api/auth/sessions')
+    ElMessage.success(`已下线 ${res.revoked || 0} 个其他会话`)
+    await loadSessions()
+  } catch (e) {
+    ElMessage.error(e.message)
+  } finally {
+    platform.sessions.revoking = false
+  }
+}
 
 async function loadPlatform() {
   try {
@@ -349,6 +427,7 @@ async function loadPlatform() {
     ])
     platform.webhook.enabled = !!wh.enabled
     platform.webhook.url = wh.url || ''
+    platform.webhook.events = Array.isArray(wh.events) && wh.events.length ? wh.events : ['alert']
     Object.assign(platform.retention, ret || {})
     platform.tokens = tok.items || []
   } catch (e) {
@@ -358,9 +437,14 @@ async function loadPlatform() {
 async function saveWebhook() {
   platform.webhook.saving = true
   try {
-    const res = await put('/api/observability/webhook', { enabled: platform.webhook.enabled, url: platform.webhook.url })
+    const res = await put('/api/observability/webhook', {
+      enabled: platform.webhook.enabled,
+      url: platform.webhook.url,
+      events: platform.webhook.events,
+    })
     platform.webhook.enabled = !!res.enabled
     platform.webhook.url = res.url || ''
+    platform.webhook.events = Array.isArray(res.events) && res.events.length ? res.events : ['alert']
     ElMessage.success('Webhook 设置已保存')
   } catch (e) {
     ElMessage.error(e.message)
@@ -511,6 +595,7 @@ async function loadAll() {
     if (!wecom.network) wecom.network = appState.currentNetwork || appState.networks[0]?.network || ''
     if (!remote.network) remote.network = appState.currentNetwork || appState.networks[0]?.network || ''
     loadPlatform()
+    loadSessions()
   } catch (e) {
     ElMessage.error(e.message)
   }

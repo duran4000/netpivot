@@ -8,6 +8,7 @@ from urllib.parse import quote_plus
 import httpx
 
 from .. import db
+from . import crypto
 
 DEFAULT_CONFIG: dict[str, Any] = {
     "enabled": False,
@@ -22,6 +23,7 @@ def get_config() -> dict[str, Any]:
     cfg = db.get_json_setting("sms_config", {}) or {}
     merged = dict(DEFAULT_CONFIG)
     merged.update(cfg)
+    merged["headers"] = crypto.decrypt(merged.get("headers") or "")
     return merged
 
 
@@ -33,7 +35,10 @@ def save_config(data: dict[str, Any]) -> dict[str, Any]:
     cfg["enabled"] = bool(cfg["enabled"])
     cfg["method"] = "POST" if str(cfg.get("method", "GET")).upper() == "POST" else "GET"
     cfg["api_url"] = (cfg.get("api_url") or "").strip()
-    db.set_json_setting("sms_config", cfg)
+    cfg["headers"] = str(cfg.get("headers") or "")
+    stored = dict(cfg)
+    stored["headers"] = crypto.encrypt(cfg["headers"]) if cfg["headers"] else ""
+    db.set_json_setting("sms_config", stored)
     return cfg
 
 
