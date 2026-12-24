@@ -1,14 +1,26 @@
 <template>
   <el-dialog v-model="visible" title="自动发现未纳管设备" width="720px">
     <div class="toolbar-row" style="margin-bottom: 10px">
-      <el-select v-model="networkId" placeholder="选择所属网络（必选）" style="width: 200px">
+      <el-select v-model="networkId" placeholder="选择所属网络（必选）" style="width: 200px" @change="onNetworkChange">
         <el-option v-for="n in networks" :key="n.id" :label="n.name" :value="n.id" />
       </el-select>
-      <el-input v-model="cidr" placeholder="CIDR 网段，例如 172.31.9.0/24（留空则使用所选网络唯一的 IPAM 子网）" style="width: 380px" />
       <el-input v-model="timeout" placeholder="超时秒" style="width: 90px" />
       <el-button type="primary" :loading="scanning" @click="runDiscover">开始扫描</el-button>
     </div>
-    <div class="muted" style="margin-bottom: 8px">扫描方式：对网段内主机并发探测 TCP 22/23/80/443/161 端口，并与设备台账比对；不会对设备做登录或修改。</div>
+    <div v-if="subnets.length" style="margin-bottom: 8px; display: flex; flex-wrap: wrap; align-items: center; gap: 6px">
+      <span class="muted">IPAM 子网（可多选）：</span>
+      <el-checkbox-group v-model="selectedSubnetCidrs" style="display: inline-flex; flex-wrap: wrap; gap: 4px 14px">
+        <el-checkbox v-for="s in subnets" :key="s.cidr" :value="s.cidr" :disabled="s.enabled === false">{{ s.cidr }}</el-checkbox>
+      </el-checkbox-group>
+    </div>
+    <el-input
+      v-model="cidr"
+      type="textarea"
+      :rows="2"
+      style="margin-bottom: 8px"
+      placeholder="也可手动填写 CIDR 网段，多个用逗号/空格/换行分隔，例如 172.31.9.0/24, 172.31.10.0/24；全部留空则扫描所选网络下全部启用的 IPAM 子网"
+    />
+    <div class="muted" style="margin-bottom: 8px">扫描方式：对每个网段内主机并发探测 TCP 22/23/80/443/161 端口，并与设备台账比对；不会对设备做登录或修改。</div>
     <template v-if="result">
       <div class="toolbar-row" style="margin-bottom: 8px">
         <span>
@@ -39,7 +51,7 @@
 <script setup>
 import { computed, ref, watch } from 'vue'
 import { ElMessage } from 'element-plus'
-import { post } from '../../api'
+import { get, post, qs } from '../../api'
 
 const props = defineProps({
   modelValue: { type: Boolean, default: false },
@@ -58,6 +70,8 @@ const timeout = ref('0.6')
 const networkId = ref(null)
 const scanning = ref(false)
 const result = ref(null)
+const subnets = ref([])
+const selectedSubnetCidrs = ref([])
 
 function networkName() {
   return props.networks.find((n) => n.id === networkId.value)?.name || ''
@@ -69,14 +83,37 @@ function managedCount() {
   return (result.value?.items || []).filter((x) => x.managed).length
 }
 
+function parseCidrs(text) {
+  return [...new Set(String(text || '').split(/[,，;；\s]+/).map((x) => x.trim()).filter(Boolean))]
+}
+
+async function loadSubnets() {
+  const net = networkName()
+  subnets.value = []
+  selectedSubnetCidrs.value = []
+  if (!net) return
+  try {
+    const res = await get('/api/ipam/subnets' + qs({ network: net }))
+    subnets.value = (res.subnets || []).filter((s) => s.cidr)
+  } catch (e) {
+    subnets.value = []
+  }
+}
+
+function onNetworkChange() {
+  result.value = null
+  loadSubnets()
+}
+
 async function runDiscover() {
   const net = networkName()
   if (!net) return ElMessage.warning('请先选择设备所属网络')
+  const cidrs = [...new Set([...selectedSubnetCidrs.value, ...parseCidrs(cidr.value)])]
   scanning.value = true
   result.value = null
   try {
     result.value = await post('/api/discovery/scan', {
-      network: net, cidr: cidr.value.trim(), timeout: Number(timeout.value) || 0.6,
+      network: net, cidr: '', cidrs, timeout: Number(timeout.value) || 0.6,
     })
     if (!result.value.found) ElMessage.info('扫描完成，未发现存活主机')
   } catch (e) {
@@ -126,7 +163,9 @@ watch(
       result.value = null
       cidr.value = ''
       timeout.value = '0.6'
+      selectedSubnetCidrs.value = []
       networkId.value = props.defaultNetworkId || (props.networks[0] ? props.networks[0].id : null)
+      loadSubnets()
     }
   },
 )

@@ -410,6 +410,8 @@ def discovery_scan(payload: dict[str, Any] = Body(...), user: dict[str, Any] = D
             ports=payload.get("ports"),
             timeout=float(payload.get("timeout") or 0.6),
             max_hosts=int(payload.get("max_hosts") or 512),
+            cidrs=payload.get("cidrs"),
+            subnet_ids=payload.get("subnet_ids"),
         )
     except ValueError as exc:
         raise HTTPException(400, str(exc)) from exc

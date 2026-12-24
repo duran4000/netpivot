@@ -3503,6 +3503,25 @@ class PlatformFeatureTests(unittest.TestCase):
                 scans = c.get("/api/discovery/scans", headers=ah).json()
                 self.assertGreaterEqual(len(scans["items"]), 1)
                 self.assertEqual(c.post("/api/discovery/scan", json={"cidr": "999.1.1.0/24"}, headers=ah).status_code, 400)
+                # 多网段扫描：cidrs 列表 / cidr 文本混合分隔，结果按 IP 去重
+                from netpivot.services import discovery as discovery_svc
+                self.assertEqual(discovery_svc.parse_cidrs("10.0.0.0/30, 10.0.0.4/30；10.0.0.0/30"), ["10.0.0.0/30", "10.0.0.4/30"])
+                with mock.patch("netpivot.services.discovery.scan_cidr",
+                                return_value=[{"ip": "10.74.0.1", "ports": [22]}, {"ip": "10.74.8.1", "ports": [80]}]) as m:
+                    sc2 = c.post("/api/discovery/scan", json={
+                        "network": net, "cidr": "10.74.8.0/29", "cidrs": ["10.74.0.0/29", "10.74.8.0/29"],
+                    }, headers=ah)
+                    self.assertEqual(sc2.status_code, 200, sc2.text)
+                    sd2 = sc2.json()
+                    self.assertEqual(m.call_count, 2)
+                self.assertEqual(sd2["cidrs"], ["10.74.0.0/29", "10.74.8.0/29"])
+                self.assertEqual(sd2["cidr"], "10.74.0.0/29, 10.74.8.0/29")
+                self.assertEqual(sd2["found"], 2)
+                # 多网段总地址数超过上限时报错
+                big = c.post("/api/discovery/scan", json={
+                    "network": net, "cidrs": ["10.74.0.0/24", "10.74.1.0/24", "10.74.2.0/24"],
+                }, headers=ah)
+                self.assertEqual(big.status_code, 400, big.text)
             finally:
                 db.execute("DELETE FROM device_assets WHERE network_name = ?", (net,))
                 db.execute("DELETE FROM asset_lifecycle WHERE network_name = ?", (net,))

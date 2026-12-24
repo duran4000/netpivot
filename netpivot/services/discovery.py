@@ -45,6 +45,31 @@ def expand_hosts(cidr: str, max_hosts: int = 512) -> list[str]:
     return [str(h) for h in hosts]
 
 
+def parse_cidrs(raw: Any) -> list[str]:
+    """解析单个或多个 CIDR（支持逗号/分号/空白/换行分隔，或字符串列表），返回规范化去重后的网段列表。"""
+    if raw is None:
+        return []
+    if isinstance(raw, (list, tuple, set)):
+        out: list[str] = []
+        for x in raw:
+            for c in parse_cidrs(x):
+                if c not in out:
+                    out.append(c)
+        return out
+    out = []
+    for piece in re.split(r"[,，;；\s]+", str(raw)):
+        piece = piece.strip()
+        if not piece:
+            continue
+        net = ipaddress.ip_network(piece, strict=False)
+        if net.version != 4:
+            raise ValueError("当前仅支持 IPv4 网段")
+        cidr = str(net)
+        if cidr not in out:
+            out.append(cidr)
+    return out
+
+
 def _probe_host(ip: str, ports: list[int], timeout: float) -> list[int]:
     open_ports: list[int] = []
     for port in ports:
@@ -86,20 +111,64 @@ def _enrich_mac(network: str, ip: str) -> tuple[str, str]:
     return mac, oui_vendor(mac)
 
 
-def discover(network: str = "", cidr: str = "", subnet_id: int | None = None,
-             ports: Any = None, timeout: float = 0.6, max_hosts: int = 512) -> dict[str, Any]:
-    target_cidr = (cidr or "").strip()
-    if not target_cidr and subnet_id:
-        row = db.query_one("SELECT cidr FROM ip_subnets WHERE id = ?", (int(subnet_id),))
-        if row:
-            target_cidr = row["cidr"]
-    if not target_cidr and network:
-        rows = db.query("SELECT cidr FROM ip_subnets WHERE network_name = ? AND enabled = 1 ORDER BY id", (network,))
-        if len(rows) == 1:
-            target_cidr = rows[0]["cidr"]
-    if not target_cidr:
-        raise ValueError("请填写要扫描的 CIDR 网段，或在目标网络下配置唯一的 IPAM 子网")
-    alive = scan_cidr(target_cidr, ports=ports, timeout=timeout, max_hosts=max_hosts)
+def discover(network: str = "", cidr: Any = "", subnet_id: int | None = None,
+             ports: Any = None, timeout: float = 0.6, max_hosts: int = 512,
+             cidrs: Any = None, subnet_ids: Any = None) -> dict[str, Any]:
+    # 显式传入的网段（支持多个）：cidrs 列表 + cidr 字符串（可用逗号/空格/换行分隔多个）
+    targets = parse_cidrs(cidrs)
+    for c in parse_cidrs(cidr):
+        if c not in targets:
+            targets.append(c)
+
+    # 未显式指定时，按子网 ID 或所选网络下全部启用的 IPAM 子网补齐
+    if not targets:
+        ids: list[int] = []
+        if subnet_ids:
+            seq = subnet_ids if isinstance(subnet_ids, (list, tuple, set)) else [subnet_ids]
+            for x in seq:
+                try:
+                    ids.append(int(x))
+                except (TypeError, ValueError):
+                    continue
+        if subnet_id:
+            try:
+                ids.append(int(subnet_id))
+            except (TypeError, ValueError):
+                pass
+        for sid in ids:
+            row = db.query_one("SELECT cidr FROM ip_subnets WHERE id = ?", (sid,))
+            if row:
+                for c in parse_cidrs(row["cidr"]):
+                    if c not in targets:
+                        targets.append(c)
+        if not targets and network:
+            rows = db.query("SELECT cidr FROM ip_subnets WHERE network_name = ? AND enabled = 1 ORDER BY id", (network,))
+            targets = parse_cidrs([r["cidr"] for r in rows])
+
+    if not targets:
+        raise ValueError("请填写要扫描的 CIDR 网段，或在目标网络下配置 IPAM 子网")
+
+    # 统计总地址数（跨网段去重）并限制上限，避免误填大网段拖慢或压垮网络
+    all_hosts: list[str] = []
+    seen_host: set[str] = set()
+    for t in targets:
+        for h in expand_hosts(t, max_hosts=max_hosts):
+            if h not in seen_host:
+                seen_host.add(h)
+                all_hosts.append(h)
+    if len(all_hosts) > max_hosts:
+        raise ValueError(f"网段地址总数（{len(all_hosts)} 个）超过上限 {max_hosts}，请缩小 CIDR 范围或减少网段数")
+
+    alive: list[dict[str, Any]] = []
+    seen_ip: set[str] = set()
+    for t in targets:
+        for a in scan_cidr(t, ports=ports, timeout=timeout, max_hosts=max_hosts):
+            if a["ip"] in seen_ip:
+                continue
+            seen_ip.add(a["ip"])
+            alive.append(a)
+    alive.sort(key=lambda x: tuple(int(p) for p in x["ip"].split(".")))
+    target_cidr = ", ".join(targets)
     known_rows = db.query("SELECT ip, COALESCE(parent_ip, '') AS parent_ip FROM devices")
     known = {r["ip"] for r in known_rows}
     attached_map = {r["ip"]: r["parent_ip"] for r in known_rows if (r.get("parent_ip") or "").strip()}
@@ -128,7 +197,7 @@ def discover(network: str = "", cidr: str = "", subnet_id: int | None = None,
         )
     except Exception:  # noqa: BLE001
         pass
-    return {"network": network or "", "cidr": target_cidr, "scanned_at": now,
+    return {"network": network or "", "cidr": target_cidr, "cidrs": targets, "scanned_at": now,
             "found": len(items), "unknown": unknown, "items": items}
 
 
