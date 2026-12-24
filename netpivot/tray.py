@@ -35,6 +35,7 @@ ICON_PATH = config.DATA_DIR / "netpivot.ico"
 
 RUN_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
 VALUE_NAME = "NetPivot"
+TRAY_CONFIG_PATH = config.DATA_DIR / "tray_config.json"
 
 logger = logging.getLogger("netpivot.tray")
 
@@ -70,12 +71,16 @@ def python_launcher_exe() -> Path:
     return cand if cand.exists() else exe
 
 
-def autostart_command(host: str = "", port: int | None = None) -> str:
+def autostart_command(host: str = "", port: int | None = None,
+                      extra_hosts: list[str] | None = None) -> str:
     cmd = f'"{python_launcher_exe()}" "{launcher_path()}" --autostart'
     if host:
         cmd += f' --host {host}'
     if port:
         cmd += f' --port {int(port)}'
+    for extra in extra_hosts or []:
+        if extra:
+            cmd += f' --extra-host {extra}'
     return cmd
 
 
@@ -105,12 +110,13 @@ def get_autostart_command() -> str:
         return ""
 
 
-def install_autostart(host: str = "", port: int | None = None) -> str:
+def install_autostart(host: str = "", port: int | None = None,
+                      extra_hosts: list[str] | None = None) -> str:
     if os.name != "nt":
         raise RuntimeError("开机自启动仅支持 Windows")
     import winreg
 
-    cmd = autostart_command(host, port)
+    cmd = autostart_command(host, port, extra_hosts)
     with winreg.CreateKey(winreg.HKEY_CURRENT_USER, RUN_KEY) as key:
         winreg.SetValueEx(key, VALUE_NAME, 0, winreg.REG_SZ, cmd)
     logger.info("已开启开机自启动: %s", cmd)
@@ -128,6 +134,45 @@ def uninstall_autostart() -> None:
     except FileNotFoundError:
         pass
     logger.info("已关闭开机自启动")
+
+
+# ================= 额外监听地址（托盘菜单可配置） =================
+def load_extra_hosts() -> list[str]:
+    """读取 data/tray_config.json 中配置的额外监听地址（重启服务后生效）。"""
+    try:
+        data = json.loads(TRAY_CONFIG_PATH.read_text(encoding="utf-8"))
+        items = data.get("extra_hosts") if isinstance(data, dict) else None
+        return [str(x).strip() for x in (items or []) if str(x).strip()]
+    except Exception:  # noqa: BLE001
+        return []
+
+
+def save_extra_hosts(hosts: list[str]) -> list[str]:
+    cleaned: list[str] = []
+    for h in hosts:
+        h = (h or "").strip()
+        if h and h not in cleaned:
+            cleaned.append(h)
+    try:
+        config.DATA_DIR.mkdir(parents=True, exist_ok=True)
+        TRAY_CONFIG_PATH.write_text(
+            json.dumps({"extra_hosts": cleaned}, ensure_ascii=False, indent=2), encoding="utf-8")
+    except OSError as exc:
+        logger.warning("保存监听地址配置失败: %s", exc)
+    return cleaned
+
+
+def valid_listen_host(value: str) -> bool:
+    import ipaddress
+
+    text = (value or "").strip()
+    if not text:
+        return False
+    try:
+        ipaddress.ip_address(text)
+        return True
+    except ValueError:
+        return False
 
 
 # ================= 单实例互斥 =================
@@ -153,9 +198,11 @@ class ServerSupervisor:
     """负责启动 FastAPI 子进程并在异常时自动重启。"""
 
     def __init__(self, host: str = "127.0.0.1", port: int = 8800,
-                 check_interval: float = 8.0, health_fail_threshold: int = 3) -> None:
+                 check_interval: float = 8.0, health_fail_threshold: int = 3,
+                 extra_hosts: list[str] | None = None) -> None:
         self.host = host
         self.port = port
+        self.cli_extra_hosts = [h for h in (extra_hosts or []) if h]
         self.check_host = "127.0.0.1" if host in ("0.0.0.0", "::", "") else host
         self.check_interval = check_interval
         self.health_fail_threshold = health_fail_threshold
@@ -170,6 +217,15 @@ class ServerSupervisor:
         self.restart_count = 0
         self.started_at = 0.0
         self._lock = threading.RLock()
+
+    def effective_extra_hosts(self) -> list[str]:
+        """命令行参数 + 托盘配置文件中配置的额外监听地址（每次启动服务时重新读取）。"""
+        out: list[str] = []
+        for h in list(self.cli_extra_hosts) + load_extra_hosts():
+            h = (h or "").strip()
+            if h and h != self.host and h not in out:
+                out.append(h)
+        return out
 
     # ---- 健康检查 ----
     def is_healthy(self) -> bool:
@@ -204,6 +260,8 @@ class ServerSupervisor:
         env["NETPIVOT_HOST"] = self.host
         env["NETPIVOT_PORT"] = str(self.port)
         cmd = [sys.executable, "-m", "netpivot", "--host", self.host, "--port", str(self.port)]
+        for extra in self.effective_extra_hosts():
+            cmd.extend(["--extra-host", extra])
         creationflags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
         try:
             self._log_fp = open(SERVER_LOG, "ab", buffering=0)
@@ -367,7 +425,28 @@ def _message_box(text: str, title: str = "NetPivot") -> None:
             pass
 
 
-def run_tray(host: str, port: int, interval: float) -> int:
+def _ask_text(prompt: str, title: str = "NetPivot") -> str | None:
+    """弹出输入框（tkinter），取消或不可用时返回 None。"""
+    try:
+        import tkinter as tk
+        from tkinter import simpledialog
+
+        root = tk.Tk()
+        root.withdraw()
+        try:
+            root.attributes("-topmost", True)
+        except Exception:  # noqa: BLE001
+            pass
+        value = simpledialog.askstring(title, prompt, parent=root)
+        root.destroy()
+        return value
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("打开输入对话框失败: %s", exc)
+        _message_box("无法打开输入框，可手动编辑 data/tray_config.json 的 extra_hosts 后重启服务")
+        return None
+
+
+def run_tray(host: str, port: int, interval: float, extra_hosts: list[str] | None = None) -> int:
     if not acquire_single_instance():
         logger.info("已有 NetPivot 托盘实例在运行，本次启动退出")
         _message_box("NetPivot 已在系统托盘运行。\n可在任务栏通知区域找到它。")
@@ -382,7 +461,8 @@ def run_tray(host: str, port: int, interval: float) -> int:
         return 1
 
     ensure_icon_file()
-    supervisor = ServerSupervisor(host=host, port=port, check_interval=interval)
+    supervisor = ServerSupervisor(host=host, port=port, check_interval=interval,
+                                  extra_hosts=extra_hosts)
     supervisor.start()
     stop_event = threading.Event()
     state: dict[str, Any] = {"icon": None}
@@ -488,6 +568,48 @@ def run_tray(host: str, port: int, interval: float) -> int:
         for name in names:
             yield MenuItem(name, start_collect(name))
 
+    def add_listen_host(icon=None, item=None) -> None:
+        value = _ask_text("新增监听 IP 地址（例如 10.29.219.207）：\n保存后点击「重启服务」即可生效。")
+        if value is None:
+            return
+        target = value.strip()
+        if not valid_listen_host(target):
+            _message_box("请输入合法的 IP 地址，例如 10.29.219.207")
+            return
+        if target == supervisor.host or target in supervisor.effective_extra_hosts():
+            _message_box(f"{target} 已在监听地址中")
+            return
+        hosts = load_extra_hosts()
+        if target not in hosts:
+            hosts.append(target)
+        save_extra_hosts(hosts)
+        if icon:
+            icon.notify(f"已添加监听地址 {target}，请点击「重启服务」生效", "NetPivot")
+            icon.update_menu()
+
+    def remove_listen_host(host: str):
+        def handler(icon=None, item=None) -> None:
+            hosts = [h for h in load_extra_hosts() if h != host]
+            save_extra_hosts(hosts)
+            if icon:
+                icon.notify(f"已移除监听地址 {host}，请点击「重启服务」生效", "NetPivot")
+                icon.update_menu()
+        return handler
+
+    def listen_menu_items():
+        yield MenuItem(f"主地址 {supervisor.host}:{port}", lambda icon, item: None, enabled=False)
+        yield MenuItem("自动：本机 Tailscale 地址", lambda icon, item: None, enabled=False)
+        extras = supervisor.effective_extra_hosts()
+        for h in extras:
+            if h in load_extra_hosts():
+                yield MenuItem(f"移除 {h}", remove_listen_host(h))
+            else:
+                yield MenuItem(f"{h}（启动参数）", lambda icon, item: None, enabled=False)
+        if not extras:
+            yield MenuItem("（暂无额外监听地址）", lambda icon, item: None, enabled=False)
+        yield Menu.SEPARATOR
+        yield MenuItem("新增监听 IP…", add_listen_host)
+
     menu = Menu(
         MenuItem(status_text, lambda icon, item: None, enabled=False),
         Menu.SEPARATOR,
@@ -495,6 +617,7 @@ def run_tray(host: str, port: int, interval: float) -> int:
         MenuItem("采集快照", Menu(collect_menu_items)),
         MenuItem("打开采集中心", open_collect),
         MenuItem("重启服务", restart_service),
+        MenuItem("监听地址（新增 / 移除）", Menu(listen_menu_items)),
         Menu.SEPARATOR,
         MenuItem("打开数据目录", open_data_dir),
         MenuItem("打开日志目录", open_log_dir),
@@ -529,6 +652,8 @@ def run_tray(host: str, port: int, interval: float) -> int:
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="NetPivot 系统托盘 + Watchdog")
     parser.add_argument("--host", default=os.environ.get("NETPIVOT_HOST", "127.0.0.1"))
+    parser.add_argument("--extra-host", action="append", default=[],
+                        help="额外监听地址（可多次指定，例如局域网 IP 10.29.219.207）")
     parser.add_argument("--port", type=int, default=int(os.environ.get("NETPIVOT_PORT", "8800")))
     parser.add_argument("--interval", type=float, default=8.0, help="Watchdog 健康检查间隔（秒）")
     parser.add_argument("--autostart", action="store_true", help="由开机自启动拉起（不以控制台方式显示）")
@@ -545,7 +670,7 @@ def main(argv: list[str] | None = None) -> int:
     setup_logging(verbose=args.verbose and not args.autostart)
 
     if args.install_autostart:
-        cmd = install_autostart(args.host, args.port)
+        cmd = install_autostart(args.host, args.port, args.extra_host)
         print(f"已开启开机自启动: {cmd}")
         return 0
     if args.uninstall_autostart:
@@ -560,7 +685,8 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     # 双击直接启动（非自启动）时默认开启自启动开关？保持显式：仅通过菜单/CLI 控制
-    return run_tray(host=args.host, port=args.port, interval=args.interval)
+    return run_tray(host=args.host, port=args.port, interval=args.interval,
+                    extra_hosts=args.extra_host)
 
 
 if __name__ == "__main__":

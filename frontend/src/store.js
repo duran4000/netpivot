@@ -63,11 +63,13 @@ export async function refreshOverview() {
     appState.overview = data
     appState.networks = data.networks || []
     appState.openAlerts = data.alerts?.active || 0
-    // 默认选中一个网络
-    if (!appState.currentNetwork || !appState.networks.some((n) => n.network === appState.currentNetwork)) {
+    // 默认选中一个网络；没有任何网络时清空，避免残留已删除网络（如旧 OA）的选中状态
+    if (!appState.networks.length) {
+      if (appState.currentNetwork) setCurrentNetwork('')
+    } else if (!appState.currentNetwork || !appState.networks.some((n) => n.network === appState.currentNetwork)) {
       const withData = [...appState.networks].filter((n) => n.devices > 0).sort((a, b) => b.devices - a.devices)[0]
         || appState.networks[0]
-      if (withData) setCurrentNetwork(withData.network)
+      setCurrentNetwork(withData ? withData.network : '')
     }
     return data
   })()
@@ -81,6 +83,7 @@ export async function refreshOverview() {
 export function setCurrentNetwork(name) {
   appState.currentNetwork = name || ''
   if (name) localStorage.setItem('netpivot.network', name)
+  else localStorage.removeItem('netpivot.network')
 }
 
 export function openTask(taskId) {

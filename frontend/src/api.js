@@ -24,6 +24,20 @@ export async function api(path, options = {}) {
     } catch {
       /* ignore */
     }
+    // 来源 IP 被白名单/封禁拦截：先退出登录（清理本地会话与页面状态）再回到登录页提示，避免原页面继续可见可操作
+    if (res.status === 403 && /来源 IP 不在允许访问的网段内|来源 IP 已被临时封禁/.test(msg)) {
+      localStorage.removeItem('netpivot.token')
+      localStorage.removeItem('netpivot.user')
+      window.dispatchEvent(new CustomEvent('netpivot:unauthorized'))
+      window.dispatchEvent(new CustomEvent('netpivot:blocked', { detail: { message: msg, status: res.status } }))
+      if (!window.location.hash.startsWith('#/login')) {
+        window.location.hash = '#/login'
+      }
+      const blockedErr = new Error(msg)
+      blockedErr.status = res.status
+      blockedErr.blocked = true
+      throw blockedErr
+    }
     if (res.status === 401 && !path.startsWith('/api/auth/login') && !path.startsWith('/api/auth/register')) {
       localStorage.removeItem('netpivot.token')
       localStorage.removeItem('netpivot.user')

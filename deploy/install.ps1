@@ -17,6 +17,7 @@
 param(
   [int]$Port = 8800,
   [string]$BindHost = '127.0.0.1',
+  [string[]]$ExtraHost = @(),
   [switch]$SkipDeps,
   [switch]$NoAutostart,
   [switch]$NoStart
@@ -63,7 +64,9 @@ if ($LASTEXITCODE -ne 0) { throw '初始化失败' }
 # ---------- 4) 开机自启动 ----------
 if (-not $NoAutostart) {
   Write-Step '注册开机自启动（当前用户登录时自动拉起托盘）'
-  & $pyExe @pyArgs -m netpivot.tray --install-autostart --host $BindHost --port $Port
+  $extraArgs = @()
+  foreach ($h in $ExtraHost) { if ($h) { $extraArgs += @('--extra-host', $h) } }
+  & $pyExe @pyArgs -m netpivot.tray --install-autostart --host $BindHost --port $Port @extraArgs
   if ($LASTEXITCODE -ne 0) { throw '注册开机自启动失败' }
   Write-Ok '已写入 HKCU\Software\Microsoft\Windows\CurrentVersion\Run\NetPivot'
 } else {
@@ -75,9 +78,9 @@ if (-not $NoStart) {
   Write-Step '启动托盘与后台服务'
   $pythonw = Join-Path (Split-Path $pyExe -Parent) 'pythonw.exe'
   if (-not (Test-Path $pythonw)) { $pythonw = $pyExe }
-  Start-Process -FilePath $pythonw -WorkingDirectory $Root -ArgumentList @(
-    (Join-Path $Root 'netpivot_tray.py'), '--autostart', '--host', $BindHost, '--port', "$Port"
-  )
+  $trayArgs = @((Join-Path $Root 'netpivot_tray.py'), '--autostart', '--host', $BindHost, '--port', "$Port")
+  foreach ($h in $ExtraHost) { if ($h) { $trayArgs += @('--extra-host', $h) } }
+  Start-Process -FilePath $pythonw -WorkingDirectory $Root -ArgumentList $trayArgs
   $deadline = (Get-Date).AddSeconds(60)
   $healthy = $false
   while ((Get-Date) -lt $deadline) {

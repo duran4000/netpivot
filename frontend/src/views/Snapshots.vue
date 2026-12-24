@@ -10,6 +10,7 @@
           <el-option v-for="n in tree" :key="n.network" :label="n.network" :value="n.network" />
         </el-select>
         <el-button :icon="Refresh" @click="load">刷新</el-button>
+        <el-button v-if="canManage && tree.length" type="danger" plain :icon="Delete" :loading="deleting" @click="clearAllSnapshots">一键清空快照</el-button>
         <el-button v-if="canManage" type="primary" :icon="MagicStick" :loading="parsing" @click="parseLatest()">解析全部最新快照</el-button>
       </div>
     </div>
@@ -58,6 +59,7 @@
             <template v-if="canManage">
               <el-button size="small" type="primary" plain :loading="parsing" @click.stop="parseLatest(net.network)">解析最新</el-button>
               <el-button size="small" :loading="parsing" @click.stop="parseAllHistory(net.network)">解析全部批次</el-button>
+              <el-button size="small" type="danger" plain :loading="deleting" @click.stop="clearNetworkSnapshots(net.network)">清空本网络</el-button>
             </template>
           </div>
         </template>
@@ -85,6 +87,9 @@
               <el-button v-if="canManage && bi === 0" link type="primary" size="small" :loading="parsing" @click.stop="parseLatest(net.network)">
                 解析本批
               </el-button>
+              <el-button v-if="canManage" link type="danger" size="small" :loading="deleting" @click.stop="deleteBatch(net, batch)">
+                删除本批
+              </el-button>
             </div>
           </div>
         </div>
@@ -103,8 +108,16 @@
             <el-button v-if="canManage && activeBatch(net).name === net.batches[0]?.name" link type="primary" size="small" :loading="parsing" @click="parseLatest(net.network)">
               解析本批
             </el-button>
+            <el-button v-if="canManage && selectedPaths.length" link type="danger" size="small" :loading="deleting" @click="deleteSelected">
+              删除所选 ({{ selectedPaths.length }})
+            </el-button>
           </div>
           <el-table :data="activeBatch(net).devices" size="small">
+            <el-table-column width="42">
+              <template #default="{ row }">
+                <el-checkbox :model-value="selectedPaths.includes(row.path)" @change="(v) => togglePath(row.path, v)" />
+              </template>
+            </el-table-column>
             <el-table-column prop="ip" label="设备 IP" width="140" />
             <el-table-column prop="file" label="文件名" min-width="160" show-overflow-tooltip />
             <el-table-column label="大小" width="80">
@@ -119,9 +132,10 @@
             <el-table-column label="厂商 / 型号" min-width="160" show-overflow-tooltip>
               <template #default="{ row }">{{ row.vendor ? `${row.vendor} ${row.model || ''}` : '-' }}</template>
             </el-table-column>
-            <el-table-column label="操作" width="76" fixed="right">
+            <el-table-column label="操作" width="116" fixed="right">
               <template #default="{ row }">
                 <el-button size="small" link type="primary" @click="preview(row)">查看</el-button>
+                <el-button v-if="canManage" size="small" link type="danger" @click="deleteSingle(row)">删除</el-button>
               </template>
             </el-table-column>
           </el-table>
@@ -148,9 +162,9 @@
 <script setup>
 import { computed, onMounted, reactive, ref, watch } from 'vue'
 import { useRoute } from 'vue-router'
-import { ElMessage } from 'element-plus'
-import { Refresh, MagicStick, CopyDocument, FolderOpened, Tickets } from '@element-plus/icons-vue'
-import { get, post, put, qs } from '../api'
+import { ElMessage, ElMessageBox } from 'element-plus'
+import { Refresh, MagicStick, CopyDocument, FolderOpened, Tickets, Delete } from '@element-plus/icons-vue'
+import { del, get, post, put, qs } from '../api'
 import { appState, openTask, setCurrentNetwork } from '../store'
 
 const route = useRoute()
@@ -165,6 +179,116 @@ const activeNames = ref([])
 const previewVisible = ref(false)
 const previewData = ref(null)
 const previewEdit = ref(false)
+const deleting = ref(false)
+const selectedPaths = ref([])
+
+const DELETE_HINT = '删除仅移除快照目录中的原始文件（已解析入库的数据不受影响），文件会先移入 data/backups/snapshot_trash/ 备份。'
+
+function togglePath(path, checked) {
+  if (checked) {
+    if (!selectedPaths.value.includes(path)) selectedPaths.value = [...selectedPaths.value, path]
+  } else {
+    selectedPaths.value = selectedPaths.value.filter((p) => p !== path)
+  }
+}
+
+async function confirmDelete(text) {
+  try {
+    await ElMessageBox.confirm(text, '删除快照确认', {
+      type: 'warning', confirmButtonText: '确认删除', cancelButtonText: '取消',
+    })
+    return true
+  } catch {
+    return false
+  }
+}
+
+async function deleteSingle(row) {
+  if (!(await confirmDelete(`确定删除快照文件「${row.file}」？${DELETE_HINT}`))) return
+  deleting.value = true
+  try {
+    await del(`/api/snapshots/file${qs({ path: row.path })}`)
+    ElMessage.success('已删除快照文件')
+    selectedPaths.value = selectedPaths.value.filter((p) => p !== row.path)
+    if (previewData.value?.path === row.path) previewVisible.value = false
+    await load()
+  } catch (e) {
+    ElMessage.error(e.message)
+  } finally {
+    deleting.value = false
+  }
+}
+
+async function deleteSelected() {
+  const paths = [...selectedPaths.value]
+  if (!paths.length) {
+    ElMessage.warning('请先勾选要删除的快照文件')
+    return
+  }
+  if (!(await confirmDelete(`确定删除所选共 ${paths.length} 个快照文件？${DELETE_HINT}`))) return
+  deleting.value = true
+  try {
+    const res = await post('/api/snapshots/delete', { paths })
+    ElMessage.success(`已删除 ${res.deleted || paths.length} 个快照文件`)
+    selectedPaths.value = []
+    await load()
+  } catch (e) {
+    ElMessage.error(e.message)
+  } finally {
+    deleting.value = false
+  }
+}
+
+async function deleteBatch(net, batch) {
+  const paths = (batch.devices || []).map((d) => d.path)
+  if (!paths.length) {
+    ElMessage.warning('该批次没有可删除的快照文件')
+    return
+  }
+  if (!(await confirmDelete(`确定删除「${net.network} / ${batch.name}」批次的 ${paths.length} 个快照文件？${DELETE_HINT}`))) return
+  deleting.value = true
+  try {
+    const res = await post('/api/snapshots/delete', { paths })
+    ElMessage.success(`已删除批次，共 ${res.deleted || paths.length} 个文件`)
+    selectedPaths.value = []
+    await load()
+  } catch (e) {
+    ElMessage.error(e.message)
+  } finally {
+    deleting.value = false
+  }
+}
+
+async function clearNetworkSnapshots(network) {
+  if (!(await confirmDelete(`确定清空网络「${network}」的全部快照文件？${DELETE_HINT}`))) return
+  deleting.value = true
+  try {
+    const res = await post('/api/snapshots/clear', { network })
+    ElMessage.success(`已清空该网络快照，共删除 ${res.deleted || 0} 个文件`)
+    selectedPaths.value = []
+    await load()
+  } catch (e) {
+    ElMessage.error(e.message)
+  } finally {
+    deleting.value = false
+  }
+}
+
+async function clearAllSnapshots() {
+  if (!(await confirmDelete(`确定一键清空全部网络的快照文件？${DELETE_HINT}`))) return
+  deleting.value = true
+  try {
+    const res = await post('/api/snapshots/clear', {})
+    ElMessage.success(`已清空全部快照，共删除 ${res.deleted || 0} 个文件`)
+    selectedPaths.value = []
+    activeNames.value = []
+    await load()
+  } catch (e) {
+    ElMessage.error(e.message)
+  } finally {
+    deleting.value = false
+  }
+}
 
 const filteredTree = computed(() => {
   return tree.value.filter((n) => !filterNetwork.value || n.network === filterNetwork.value)
@@ -206,6 +330,7 @@ async function load() {
     const res = await get('/api/snapshots/tree')
     root.value = res.root
     tree.value = res.tree || []
+    selectedPaths.value = []
     if (route.query.network && tree.value.some((t) => t.network === route.query.network)) {
       filterNetwork.value = route.query.network
     }

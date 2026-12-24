@@ -828,6 +828,84 @@ def delete_snapshot_file(path: str = Query(...)):
     return {"ok": True}
 
 
+def _trash_snapshot_files(root: Path, targets: list[Path]) -> tuple[int, str]:
+    """批量删除快照前先整体移入备份目录（保留相对路径），便于误删后找回。"""
+    stamp = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
+    trash_root = config.BACKUP_DIR / "snapshot_trash" / stamp
+    moved = 0
+    for p in targets:
+        if not p.exists() or not p.is_file():
+            continue
+        try:
+            rel = p.relative_to(root)
+        except ValueError:
+            continue
+        dst = trash_root / rel
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        if dst.exists():
+            dst = dst.with_name(f"{dst.stem}_{moved}{dst.suffix}")
+        shutil.move(str(p), str(dst))
+        moved += 1
+    return moved, str(trash_root) if moved else ""
+
+
+def _prune_empty_dirs(base: Path, keep_base: bool = True) -> None:
+    if not base.exists():
+        return
+    dirs = [p for p in base.rglob("*") if p.is_dir()]
+    for d in sorted(dirs, key=lambda x: len(x.parts), reverse=True):
+        try:
+            d.rmdir()
+        except OSError:
+            pass
+    if not keep_base:
+        try:
+            base.rmdir()
+        except OSError:
+            pass
+
+
+@router.post("/snapshots/delete")
+def delete_snapshot_files(payload: dict[str, Any] = Body(...)):
+    """批量删除指定快照文件（单个删除也走此接口）。"""
+    root = sync.get_snapshot_root()
+    raw_paths = payload.get("paths") or []
+    if not isinstance(raw_paths, list) or not raw_paths:
+        raise HTTPException(400, "请选择要删除的快照文件")
+    targets: list[Path] = []
+    for item in raw_paths[:2000]:
+        try:
+            p = _safe_under(root, str(item or ""))
+        except HTTPException:
+            continue
+        if p.exists() and p.is_file() and p.suffix.lower() == ".txt":
+            targets.append(p)
+    if not targets:
+        raise HTTPException(404, "未找到可删除的快照文件")
+    moved, trash = _trash_snapshot_files(root, targets)
+    # 删除后清理空的批次目录
+    for parent in {p.parent for p in targets}:
+        if parent.exists() and parent != root:
+            _prune_empty_dirs(parent, keep_base=False)
+    audit.log("批量删除快照", f"{moved} 个文件", f"备份目录={trash or '无'}")
+    return {"ok": True, "deleted": moved, "backup_dir": trash}
+
+
+@router.post("/snapshots/clear")
+def clear_snapshot_files(payload: dict[str, Any] = Body(default={})):
+    """清空快照文件：指定 network 清空该网络，留空则一键清空全部网络。"""
+    root = sync.get_snapshot_root()
+    network = str((payload or {}).get("network") or "").strip()
+    base = _safe_under(root, str(root / network)) if network else root
+    if not base.exists():
+        return {"ok": True, "deleted": 0, "backup_dir": ""}
+    targets = [p for p in base.rglob("*.txt") if p.is_file()]
+    moved, trash = _trash_snapshot_files(root, targets)
+    _prune_empty_dirs(base, keep_base=not network)
+    audit.log("清空快照", network or "全部网络", f"删除 {moved} 个文件，备份目录={trash or '无'}")
+    return {"ok": True, "deleted": moved, "backup_dir": trash}
+
+
 # ================= 拓扑 =================
 @router.get("/topology/{network}")
 def get_topology(network: str):

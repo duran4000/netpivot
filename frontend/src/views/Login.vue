@@ -14,6 +14,10 @@
         <button class="tab-btn" :class="{ active: mode === 'register' }" @click="mode = 'register'">注册申请</button>
       </div>
 
+      <el-alert v-if="blockedMsg" type="error" :closable="false" show-icon style="margin-bottom: 12px"
+        :title="blockedMsg"
+        description="已自动退出当前登录会话。如需访问，请使用允许访问的网段/终端，或联系管理员调整 IP 白名单。" />
+
       <el-form v-if="mode === 'login'" @submit.prevent="doLogin">
         <el-form-item>
           <el-input v-model="loginForm.username" size="large" placeholder="用户名" autocomplete="username" :prefix-icon="User" />
@@ -86,7 +90,7 @@
 </template>
 
 <script setup>
-import { reactive, ref } from 'vue'
+import { onBeforeUnmount, onMounted, reactive, ref } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { ElMessage } from 'element-plus'
 import {
@@ -104,6 +108,13 @@ const submittedId = ref(null)
 const loginForm = reactive({ username: '', password: '' })
 const otpRequired = ref(false)
 const otpCode = ref('')
+const blockedMsg = ref('')
+
+function onBlocked(ev) {
+  blockedMsg.value = ev?.detail?.message || '来源 IP 不在允许访问的网段内'
+}
+onMounted(() => window.addEventListener('netpivot:blocked', onBlocked))
+onBeforeUnmount(() => window.removeEventListener('netpivot:blocked', onBlocked))
 const regForm = reactive({
   username: '', name: '', phone: '', org: '', role: 'maintainer', wecom_account: '', reason: '',
 })
@@ -136,6 +147,7 @@ async function doLogin() {
     })
     otpRequired.value = false
     otpCode.value = ''
+    blockedMsg.value = ''
     await enterApp(res.token, res.user)
     ElMessage.success(`欢迎回来，${res.user.name || res.user.username}`)
   } catch (e) {

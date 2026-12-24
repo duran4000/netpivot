@@ -1552,6 +1552,59 @@ class OpsFeatureTests(unittest.TestCase):
         except OSError:
             pass
 
+    def test_snapshot_delete_batch_and_clear(self):
+        """快照单个删除、批量删除、按网络清空：文件移入备份目录并清理空目录，维护人员无权限。"""
+        import shutil
+
+        from fastapi.testclient import TestClient
+        from netpivot.app import app
+        from netpivot.core import sync
+
+        with TestClient(app) as c:
+            ah = self._admin(c)
+            root = sync.get_snapshot_root()
+            net = f"UTSNAP_{self._suffix()}"
+            b1 = root / net / "20261224_000001_full_snapshot"
+            b2 = root / net / "20261224_000002_full_snapshot"
+            b1.mkdir(parents=True, exist_ok=True)
+            b2.mkdir(parents=True, exist_ok=True)
+            f1, f2, f3 = b1 / "10.9.0.1.txt", b1 / "10.9.0.2.txt", b2 / "10.9.0.1.txt"
+            for p in (f1, f2, f3):
+                p.write_text("dummy", encoding="utf-8")
+            uid = None
+            try:
+                # 单个删除
+                r = c.delete("/api/snapshots/file", params={"path": str(f1)}, headers=ah)
+                self.assertEqual(r.status_code, 200, r.text)
+                self.assertFalse(f1.exists())
+                # 批量删除
+                r2 = c.post("/api/snapshots/delete", json={"paths": [str(f2), str(f3)]}, headers=ah)
+                self.assertEqual(r2.status_code, 200, r2.text)
+                self.assertEqual(r2.json()["deleted"], 2)
+                self.assertTrue(r2.json()["backup_dir"])
+                self.assertFalse(f2.exists() or f3.exists())
+                # 按网络清空
+                b1.mkdir(parents=True, exist_ok=True)
+                (b1 / "10.9.0.3.txt").write_text("dummy", encoding="utf-8")
+                r3 = c.post("/api/snapshots/clear", json={"network": net}, headers=ah)
+                self.assertEqual(r3.status_code, 200, r3.text)
+                self.assertEqual(r3.json()["deleted"], 1)
+                self.assertFalse((root / net).exists())
+                # 维护人员无权删除
+                mu = c.post("/api/auth/users",
+                            json={"username": f"ut_snap_m_{self._suffix()}", "role": "maintainer", "enabled": True},
+                            headers=ah).json()
+                uid = mu["user"]["id"]
+                mh = login_ready_user(c, mu["user"]["username"], mu["generated_password"])
+                b1.mkdir(parents=True, exist_ok=True)
+                (b1 / "10.9.0.4.txt").write_text("dummy", encoding="utf-8")
+                self.assertEqual(c.post("/api/snapshots/clear", json={"network": net}, headers=mh).status_code, 403)
+                self.assertEqual(c.post("/api/snapshots/delete", json={"paths": [str(b1 / "10.9.0.4.txt")]}, headers=mh).status_code, 403)
+            finally:
+                shutil.rmtree(root / net, ignore_errors=True)
+                if uid:
+                    c.delete(f"/api/auth/users/{uid}", headers=ah)
+
     def test_oui_vendor_lookup(self):
         """内置 IEEE OUI 数据库应识别常见厂商，并排除 1111-1111-1111 占位 MAC。"""
         from netpivot.services import terminals

@@ -114,9 +114,7 @@
             </template>
           </el-table-column>
         </el-table>
-        <el-empty v-else-if="!loading" description="暂无设备，添加设备后即可执行采集" :image-size="68">
-          <el-button type="primary" :icon="Plus" @click="openDeviceDialog()">新建设备</el-button>
-        </el-empty>
+        <el-empty v-else-if="!loading" description="暂无设备，点击上方「新建设备」或「批量添加」即可开始" :image-size="68" />
       </el-tab-pane>
 
       <!-- 网络 -->
@@ -156,9 +154,7 @@
             </template>
           </el-table-column>
         </el-table>
-        <el-empty v-else-if="!loading" description="暂无网络分组" :image-size="68">
-          <el-button type="primary" :icon="Plus" @click="openNetDialog()">新建网络</el-button>
-        </el-empty>
+        <el-empty v-else-if="!loading" description="暂无网络分组，点击上方「新建网络」创建" :image-size="68" />
       </el-tab-pane>
 
       <!-- 凭证 -->
