@@ -57,9 +57,7 @@
           </template>
         </el-table-column>
       </el-table>
-      <el-empty v-else-if="!loading" description="暂无采集任务，可新建定时任务，或使用右上角「立即采集」" :image-size="64">
-        <el-button type="primary" :icon="Plus" @click="openTaskDialog()">新建采集任务</el-button>
-      </el-empty>
+      <el-empty v-else-if="!loading" description="暂无采集任务，可通过右上角「新建采集任务」或「立即采集」开始" :image-size="64" />
     </div>
 
     <div class="card card-pad" style="margin-bottom: 14px">
