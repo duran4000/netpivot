@@ -3490,7 +3490,7 @@ class PlatformFeatureTests(unittest.TestCase):
                 a = db.query_one("SELECT * FROM alerts WHERE rule_key = 'asset_eol' AND object_id = ? AND status = 'open'", (ip,))
                 self.assertIsNotNone(a)
                 self.assertEqual(c.put("/api/assets/lifecycle", json={"network_name": net, "device_ip": ip, "eol_date": "2026/01/01"}, headers=ah).status_code, 400)
-                with mock.patch("netpivot.services.discovery.scan_cidr",
+                with mock.patch("netpivot.services.discovery.scan_hosts",
                                 return_value=[{"ip": "10.74.0.1", "ports": [22, 23]}, {"ip": "10.74.0.2", "ports": [80]}]):
                     sc = c.post("/api/discovery/scan", json={"network": net, "cidr": "10.74.0.0/29"}, headers=ah)
                     self.assertEqual(sc.status_code, 200, sc.text)
@@ -3506,22 +3506,100 @@ class PlatformFeatureTests(unittest.TestCase):
                 # 多网段扫描：cidrs 列表 / cidr 文本混合分隔，结果按 IP 去重
                 from netpivot.services import discovery as discovery_svc
                 self.assertEqual(discovery_svc.parse_cidrs("10.0.0.0/30, 10.0.0.4/30；10.0.0.0/30"), ["10.0.0.0/30", "10.0.0.4/30"])
-                with mock.patch("netpivot.services.discovery.scan_cidr",
+                with mock.patch("netpivot.services.discovery.scan_hosts",
                                 return_value=[{"ip": "10.74.0.1", "ports": [22]}, {"ip": "10.74.8.1", "ports": [80]}]) as m:
                     sc2 = c.post("/api/discovery/scan", json={
                         "network": net, "cidr": "10.74.8.0/29", "cidrs": ["10.74.0.0/29", "10.74.8.0/29"],
                     }, headers=ah)
                     self.assertEqual(sc2.status_code, 200, sc2.text)
                     sd2 = sc2.json()
-                    self.assertEqual(m.call_count, 2)
+                    self.assertEqual(m.call_count, 1)
+                    self.assertEqual(len(m.call_args[0][0]), 12)
                 self.assertEqual(sd2["cidrs"], ["10.74.0.0/29", "10.74.8.0/29"])
                 self.assertEqual(sd2["cidr"], "10.74.0.0/29, 10.74.8.0/29")
                 self.assertEqual(sd2["found"], 2)
-                # 多网段总地址数超过上限时报错
+                self.assertEqual(sd2["per_cidr"], {"10.74.0.0/29": 1, "10.74.8.0/29": 1})
+                # 默认端口为 22,23；支持范围写法
+                self.assertEqual(discovery_svc.parse_ports(""), [22, 23])
+                self.assertEqual(discovery_svc.parse_ports("22, 8000-8002"), [22, 8000, 8001, 8002])
+                self.assertEqual(len(discovery_svc.resolve_ports("full", "")), 65535)
+                # 单端口未命中时补扫一次，避免高并发下偶发漏报
+                calls = {"n": 0}
+
+                def flaky_port(ip, port, timeout):
+                    calls["n"] += 1
+                    return None if calls["n"] == 1 else port
+
+                with mock.patch("netpivot.services.discovery._probe_port", side_effect=flaky_port):
+                    res_retry = discovery_svc.scan_hosts(["10.74.0.9"], ports=[22], timeout=0.1, workers=1)
+                self.assertEqual(res_retry, [{"ip": "10.74.0.9", "ports": [22]}])
+                self.assertEqual(calls["n"], 2)
+                # Ping 探测：无开放端口的主机 ICMP 可达时也会列出
+                with mock.patch("netpivot.services.discovery._probe_port", return_value=None), \
+                        mock.patch("netpivot.services.discovery._ping_alive", side_effect=lambda ip, t: ip == "10.74.0.8"):
+                    res_ping = discovery_svc.scan_hosts(["10.74.0.8", "10.74.0.9"], ports=[22], timeout=0.1,
+                                                        workers=2, retries=0, ping=True)
+                self.assertEqual(res_ping, [{"ip": "10.74.0.8", "ports": [], "ping": True}])
+                # 全端口扫描限制主机数量，避免长时间占用
+                with self.assertRaises(ValueError):
+                    discovery_svc.prepare_scan(network=net, cidrs=["10.74.0.0/24"], ports_mode="full")
+                # 多网段总地址数超过上限（4096）时报错
                 big = c.post("/api/discovery/scan", json={
-                    "network": net, "cidrs": ["10.74.0.0/24", "10.74.1.0/24", "10.74.2.0/24"],
+                    "network": net, "cidrs": ["10.74.0.0/20", "10.74.16.0/20"],
                 }, headers=ah)
                 self.assertEqual(big.status_code, 400, big.text)
+                # 4 个 /24 合计 1016 个地址，在新上限内可正常扫描
+                with mock.patch("netpivot.services.discovery.scan_hosts", return_value=[]) as m2:
+                    ok4 = c.post("/api/discovery/scan", json={
+                        "network": net,
+                        "cidr": "172.31.7.0/24,172.31.8.0/24,172.31.9.0/24,10.29.255.0/24",
+                    }, headers=ah)
+                    self.assertEqual(ok4.status_code, 200, ok4.text)
+                    self.assertEqual(len(m2.call_args[0][0]), 1016)
+                # 异步扫描：立即返回任务，轮询进度直至完成
+                import time
+                with mock.patch("netpivot.services.discovery.scan_hosts",
+                                return_value=[{"ip": "10.74.0.5", "ports": [22]}]) as mh:
+                    st = c.post("/api/discovery/scan/start", json={"network": net, "cidrs": ["10.74.0.0/29"]}, headers=ah)
+                    self.assertEqual(st.status_code, 200, st.text)
+                    jid = st.json()["job_id"]
+                    self.assertEqual(st.json()["total"], 6)
+                    pr = {}
+                    for _ in range(50):
+                        pr = c.get("/api/discovery/scan/progress", params={"job_id": jid}, headers=ah).json()
+                        if pr["state"] != "running":
+                            break
+                        time.sleep(0.1)
+                    self.assertEqual(pr["state"], "done", pr)
+                    self.assertEqual(pr["result"]["found"], 1)
+                    self.assertTrue(mh.called)
+                # 停止任务：扫描进行中请求取消，最终状态为 cancelled 且无结果
+                def slow_scan(hosts, ports=None, timeout=1.0, workers=256, on_progress=None,
+                              should_cancel=None, retries=1, ping=False, on_probes=None, on_stage=None):
+                    for idx, _ in enumerate(hosts):
+                        if should_cancel and should_cancel():
+                            break
+                        if on_progress:
+                            on_progress(idx + 1, 0)
+                        time.sleep(0.05)
+                    return []
+
+                with mock.patch("netpivot.services.discovery.scan_hosts", side_effect=slow_scan):
+                    st2 = c.post("/api/discovery/scan/start", json={"network": net, "cidrs": ["10.74.0.0/24"]}, headers=ah)
+                    jid2 = st2.json()["job_id"]
+                    time.sleep(0.2)
+                    cn = c.post("/api/discovery/scan/cancel", json={"job_id": jid2}, headers=ah)
+                    self.assertEqual(cn.status_code, 200, cn.text)
+                    pr2 = {}
+                    for _ in range(80):
+                        pr2 = c.get("/api/discovery/scan/progress", params={"job_id": jid2}, headers=ah).json()
+                        if pr2["state"] != "running":
+                            break
+                        time.sleep(0.1)
+                    self.assertEqual(pr2["state"], "cancelled", pr2)
+                    self.assertIsNone(pr2["result"])
+                    self.assertLess(pr2["scanned"], pr2["total"])
+                self.assertEqual(c.get("/api/discovery/scan/progress", params={"job_id": "nope"}, headers=ah).status_code, 404)
             finally:
                 db.execute("DELETE FROM device_assets WHERE network_name = ?", (net,))
                 db.execute("DELETE FROM asset_lifecycle WHERE network_name = ?", (net,))
@@ -3772,16 +3850,19 @@ class DeviceIdentityTests(unittest.TestCase):
                 self.assertEqual(pair["confidence"], "high")
                 alert = db.query_one("SELECT * FROM alerts WHERE rule_key = 'device_duplicate' AND object_id = '10.82.0.2' AND status = 'open'")
                 self.assertIsNotNone(alert)
-                # 合并：保留旧设备标识，IP / 名称更新为新设备的值
+                # 标记为附属 IP：两台设备都保留，仅建立归属关系
                 merged = c.post("/api/devices/merge", json={"keep_id": old_id, "drop_id": new_id}, headers=ah)
                 self.assertEqual(merged.status_code, 200, merged.text)
                 self.assertTrue(merged.json()["ok"])
                 kept = db.query_one("SELECT * FROM devices WHERE id = ?", (old_id,))
                 self.assertEqual(kept["device_uid"], old_uid)
-                self.assertEqual(kept["ip"], "10.82.0.2")
-                self.assertEqual(kept["name"], "NEW-SW")
-                self.assertIsNone(db.query_one("SELECT 1 AS x FROM devices WHERE id = ?", (new_id,)))
-                new_id = None
+                self.assertEqual(kept["ip"], "10.82.0.1")
+                self.assertEqual(kept["name"], "OLD-SW")
+                self.assertEqual((kept.get("parent_ip") or ""), "")
+                attached = db.query_one("SELECT * FROM devices WHERE id = ?", (new_id,))
+                self.assertIsNotNone(attached)
+                self.assertEqual(attached["ip"], "10.82.0.2")
+                self.assertEqual(attached["parent_ip"], "10.82.0.1")
                 after = c.get(f"/api/devices/duplicates?network={net}", headers=ah).json()
                 self.assertEqual(after["total"], 0)
             finally:
@@ -3798,6 +3879,39 @@ class DeviceIdentityTests(unittest.TestCase):
                 if n:
                     db.execute("DELETE FROM network_devices WHERE network_id = ?", (n["id"],))
                     db.execute("DELETE FROM networks WHERE id = ?", (n["id"],))
+
+
+class MergeNameTests(unittest.TestCase):
+    """合并重复设备改为“标记附属 IP”：两台设备都保留，不改名、不改 IP。"""
+
+    def test_merge_marks_attached_and_keeps_both_devices(self):
+        from netpivot import db
+        from netpivot.services import device_identity
+
+        keep_id = drop_id = None
+        try:
+            keep_id = db.execute(
+                "INSERT INTO devices(name, ip, vendor, device_type) VALUES (?,?,?,?)",
+                ("UBXG-OA-HJ01&02-BJL4F-HW-CE6881", "10.83.0.1", "huawei", "core"))
+            drop_id = db.execute(
+                "INSERT INTO devices(name, ip, vendor, device_type) VALUES (?,?,?,?)",
+                ("10.83.0.2", "10.83.0.2", "huawei", "unknown"))
+            res = device_identity.merge_devices(keep_id, drop_id)
+            self.assertTrue(res["ok"])
+            kept = db.query_one("SELECT ip, name, COALESCE(parent_ip,'') AS parent_ip FROM devices WHERE id = ?", (keep_id,))
+            self.assertEqual(kept["ip"], "10.83.0.1")
+            self.assertEqual(kept["name"], "UBXG-OA-HJ01&02-BJL4F-HW-CE6881")
+            self.assertEqual(kept["parent_ip"], "")
+            attached = db.query_one("SELECT ip, name, parent_ip FROM devices WHERE id = ?", (drop_id,))
+            self.assertIsNotNone(attached)
+            self.assertEqual(attached["ip"], "10.83.0.2")
+            self.assertEqual(attached["parent_ip"], "10.83.0.1")
+        finally:
+            for did in (keep_id, drop_id):
+                if did:
+                    db.execute("DELETE FROM network_devices WHERE device_id = ?", (did,))
+                    db.execute("DELETE FROM device_fingerprints WHERE device_id = ?", (did,))
+                    db.execute("DELETE FROM devices WHERE id = ?", (did,))
 
 
 class BatchDeviceTests(unittest.TestCase):
@@ -4211,6 +4325,8 @@ class AttachedIpTests(unittest.TestCase):
                 self.assertEqual(r.status_code, 200, r.text)
                 devs = {d["ip"]: d for d in c.get("/api/devices", headers=ah).json()}
                 self.assertEqual(devs["10.97.0.2"]["parent_ip"], "10.97.0.1")
+                self.assertIn("collected", devs["10.97.0.1"])
+                self.assertTrue(devs["10.97.0.1"]["collected"])  # 用例已写入 device_assets，视为已采集
                 # 已是附属 IP 的主 IP 不能再作为主 IP；已有附属 IP 的设备不能再设为附属
                 did_edge = devs["10.97.0.3"]["id"]
                 self.assertEqual(c.post("/api/devices/batch", headers=ah, json={
@@ -4256,6 +4372,15 @@ class AttachedIpTests(unittest.TestCase):
                 self.assertIn("parent_ip", csv_text.splitlines()[0])
                 child_line = next(ln for ln in csv_text.splitlines() if "10.97.0.2" in ln)
                 self.assertTrue(child_line.endswith(",10.97.0.1"), child_line)
+
+                # 单个设备编辑时把“所属主设备”清空（传空串）应能置空
+                self.assertEqual(c.put(f"/api/devices/{did_child}", headers=ah, json={
+                    "ip": "10.97.0.2", "parent_ip": ""}).status_code, 200)
+                devs_clear = {d["ip"]: d for d in c.get("/api/devices", headers=ah).json()}
+                self.assertEqual(devs_clear["10.97.0.2"]["parent_ip"], "")
+                # 重新标记为附属，继续验证批量取消
+                self.assertEqual(c.put(f"/api/devices/{did_child}", headers=ah, json={
+                    "ip": "10.97.0.2", "parent_ip": "10.97.0.1"}).status_code, 200)
 
                 # 取消附属标记后恢复为独立设备
                 self.assertEqual(c.post("/api/devices/batch", headers=ah, json={

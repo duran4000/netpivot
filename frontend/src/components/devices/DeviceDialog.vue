@@ -110,10 +110,12 @@ async function saveDevice() {
     ElMessage.warning('请填写设备 IP')
     return
   }
+  // 所属主设备清空时 el-select 会给出 undefined，需显式转成空串，确保后端能收到“置空”而不是沿用旧值
+  const payload = { ...f, parent_ip: String(f.parent_ip || '').trim() }
   saving.value = true
   try {
-    if (f.id) await put(`/api/devices/${f.id}`, f)
-    else await post('/api/devices', f)
+    if (f.id) await put(`/api/devices/${f.id}`, payload)
+    else await post('/api/devices', payload)
     ElMessage.success('已保存')
     visible.value = false
     emit('saved')

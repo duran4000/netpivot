@@ -349,6 +349,20 @@ def list_devices(network_id: int | None = None, q: str = ""):
         sql += " WHERE " + " AND ".join(where)
     sql += " ORDER BY d.ip"
     rows = db.query(sql, params)
+    # 已采集标记：有解析入库的资产记录，或该网络快照目录下存在对应 IP 的快照文件
+    asset_ips = {r["device_ip"] for r in db.query("SELECT DISTINCT device_ip FROM device_assets")}
+    snap_ips: set[str] = set()
+    try:
+        from ..core.sync import get_snapshot_root
+
+        root = get_snapshot_root()
+        if root.exists():
+            for f in root.glob("*/*.txt"):
+                snap_ips.add(f.stem)
+    except Exception:  # noqa: BLE001
+        pass
+    for r in rows:
+        r["collected"] = bool(r["ip"] in asset_ips or r["ip"] in snap_ips)
     for r in rows:
         nets = db.query(
             """SELECT n.id, n.name FROM networks n JOIN network_devices nd ON nd.network_id = n.id
@@ -698,8 +712,9 @@ def device_merge(payload: dict[str, Any] = Body(...)):
     except (ValueError, TypeError) as exc:
         raise HTTPException(400, str(exc)) from exc
     dev = res.get("device") or {}
-    audit.log("合并重复设备", f"保留 {dev.get('name')}（{dev.get('device_uid')}）",
-              f"合并设备 #{drop_id}，IP 更新为 {dev.get('ip')}")
+    attached = res.get("attached") or {}
+    audit.log("标记重复设备为附属 IP", f"{attached.get('ip')} → 主设备 {dev.get('ip')}",
+              f"两台设备均保留；{attached.get('name') or ''}（{attached.get('device_uid') or ''}）不再参与采集与分析")
     return res
 
 

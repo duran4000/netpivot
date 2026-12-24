@@ -3,7 +3,7 @@
     <div class="page-header">
       <div>
         <h2 class="page-title">采集中心</h2>
-        <div class="page-subtitle">通过 SSH / Telnet 并发采集设备快照（需安装 netmiko），支持手动、每日定时与周期任务；采集完成后可一键解析入库</div>
+        <div class="page-subtitle">通过 SSH / Telnet 并发采集设备快照（需安装 netmiko），支持手动、每日定时与周期任务；采集完成后可一键解析入库。已锁定设备与附属 IP 不参与采集</div>
       </div>
       <div class="page-actions">
         <el-button :icon="Refresh" @click="loadAll">刷新</el-button>
@@ -141,7 +141,7 @@
               v-model="taskDialog.form.device_ips"
               multiple filterable collapse-tags collapse-tags-tooltip
               :loading="taskDialog.loadingDevices"
-              placeholder="不选 = 采集该网络全部设备（自动跳过已锁定设备）"
+              placeholder="不选 = 采集该网络全部设备（自动跳过已锁定设备与附属 IP）"
               style="width: 100%"
             >
               <el-option v-for="d in taskDialog.devices" :key="d.ip" :label="deviceOptionLabel(d)" :value="d.ip">
@@ -208,7 +208,7 @@
               v-model="runDialog.device_ips"
               multiple filterable collapse-tags collapse-tags-tooltip
               :loading="runDialog.loadingDevices"
-              placeholder="不选 = 采集该网络全部设备（自动跳过已锁定设备）"
+              placeholder="不选 = 采集该网络全部设备（自动跳过已锁定设备与附属 IP）"
               style="width: 100%"
             >
               <el-option v-for="d in runDialog.devices" :key="d.ip" :label="deviceOptionLabel(d)" :value="d.ip">
@@ -298,8 +298,8 @@ function deviceOptionLabel(d) {
   return `${d.name || d.ip} · ${d.ip} · ${tags.join(' / ')}`
 }
 function devicePickHint(devs, selected) {
-  if (!devs || !devs.length) return '该网络下暂无设备'
-  if (!selected || !selected.length) return `未选择 = 采集全部 ${devs.length} 台设备`
+  if (!devs || !devs.length) return '该网络下暂无可采集设备（附属 IP 不参与采集）'
+  if (!selected || !selected.length) return `未选择 = 采集全部 ${devs.length} 台设备（自动跳过已锁定与附属 IP）`
   const pending = selected.filter((ip) => {
     const d = devs.find((x) => x.ip === ip)
     return d && !d.collected

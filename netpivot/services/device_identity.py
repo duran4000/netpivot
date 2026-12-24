@@ -102,7 +102,8 @@ def detect_duplicates(network: str = "", *, refresh: bool = True) -> dict[str, A
     """检测疑似重复设备（不同设备记录共享硬件指纹）；network 为空时检测全部网络。"""
     if refresh:
         refresh_fingerprints(network)
-    devices = db.query("SELECT id, name, ip, device_uid, created_at FROM devices")
+    devices = db.query(
+        "SELECT id, name, ip, device_uid, created_at, COALESCE(parent_ip, '') AS parent_ip FROM devices")
     dev_by_id = {d["id"]: d for d in devices}
     links = db.query(
         """SELECT nd.device_id, n.name AS network_name FROM network_devices nd
@@ -142,6 +143,9 @@ def detect_duplicates(network: str = "", *, refresh: bool = True) -> dict[str, A
     active_fps: set[str] = set()
     for (older_id, newer_id), matches in pair_matches.items():
         old, new = dev_by_id[older_id], dev_by_id[newer_id]
+        # 已人工确认过归属关系（一方是另一方的附属 IP）时，不再重复提示
+        if (old.get("parent_ip") or "") == new.get("ip") or (new.get("parent_ip") or "") == old.get("ip"):
+            continue
         matched = [
             {"kind": k, "value": v, "label": KIND_LABELS.get(k, k)}
             for k, v in sorted(matches, key=lambda kv: (-KIND_WEIGHT.get(kv[0], 0), kv[1]))
@@ -170,7 +174,7 @@ def detect_duplicates(network: str = "", *, refresh: bool = True) -> dict[str, A
                 f"新设备：{new['name']}（IP {new['ip']}，标识 {new['device_uid']}）\n"
                 f"匹配硬件指纹：\n{matched_text}\n"
                 f"判定强度：{'高（序列号/机箱 ID 一致）' if it['confidence'] == 'high' else '中（仅 MAC 一致）'}\n"
-                f"可在「网络与设备 → 设备管理 → 重复检测」中确认并合并为同一台设备。",
+                f"可在「网络与设备 → 设备管理 → 重复检测」中确认，并把其中一台标记为另一台的附属 IP（两台设备均保留）。",
                 severity="warning", object_type="device", object_id=new["ip"],
                 fingerprint=it["fingerprint"],
             )
@@ -187,50 +191,36 @@ def detect_duplicates(network: str = "", *, refresh: bool = True) -> dict[str, A
 
 
 def merge_devices(keep_id: int, drop_id: int) -> dict[str, Any]:
-    """把重复的新设备合并进已有设备：保留旧设备（device_uid 不变），IP/名称更新为新设备的值。"""
+    """把重复设备标记为附属 IP：两台设备都保留，drop 的 parent_ip 指向 keep 的 IP。
+
+    不删除、不改名、不改 IP；仅建立“附属 IP → 主设备”的归属关系，之后该 IP 不参与采集与分析。
+    """
     keep_id, drop_id = int(keep_id), int(drop_id)
     if keep_id == drop_id:
-        raise ValueError("不能将设备合并到自身")
+        raise ValueError("不能把设备设为自身的附属 IP")
     keep = db.query_one("SELECT * FROM devices WHERE id = ?", (keep_id,))
     drop = db.query_one("SELECT * FROM devices WHERE id = ?", (drop_id,))
     if not keep:
-        raise ValueError("待保留的设备不存在")
+        raise ValueError("主设备不存在")
     if not drop:
-        raise ValueError("待合并的重复设备不存在")
-    conflict = db.query_one("SELECT id, name FROM devices WHERE ip = ? AND id NOT IN (?,?)",
-                            (drop["ip"], keep_id, drop_id))
-    if conflict:
-        raise ValueError(f"目标 IP {drop['ip']} 已被其他设备「{conflict.get('name') or conflict['id']}」占用，无法合并")
-    new_ip = drop["ip"] or keep["ip"]
-    old_keep_ip = keep["ip"] or ""
-    new_name = (drop.get("name") or "").strip() or (keep.get("name") or "")
+        raise ValueError("待标记的设备不存在")
+    if (keep.get("parent_ip") or "").strip():
+        raise ValueError(f"主设备 {keep['ip']} 本身是附属 IP，请先解除其附属关系")
+    if (drop.get("parent_ip") or "").strip():
+        raise ValueError(f"{drop['ip']} 已经是附属 IP（主 IP {drop['parent_ip']}）")
+    if db.query_one("SELECT 1 AS x FROM devices WHERE parent_ip = ? LIMIT 1", (drop["ip"],)):
+        raise ValueError(f"{drop['ip']} 已有自己的附属 IP，不支持多级附属")
     with db.session() as conn:
-        # 迁移网络归属与硬件指纹
-        conn.execute(
-            "INSERT OR IGNORE INTO network_devices(network_id, device_id) SELECT network_id, ? FROM network_devices WHERE device_id = ?",
-            (keep_id, drop_id),
-        )
-        conn.execute("DELETE FROM network_devices WHERE device_id = ?", (drop_id,))
-        conn.execute(
-            """INSERT OR IGNORE INTO device_fingerprints(device_id, kind, value, source, network_name, first_seen, last_seen)
-               SELECT ?, kind, value, source, network_name, first_seen, last_seen FROM device_fingerprints WHERE device_id = ?""",
-            (keep_id, drop_id),
-        )
-        conn.execute("DELETE FROM device_fingerprints WHERE device_id = ?", (drop_id,))
-        if not keep.get("credential_id") and drop.get("credential_id"):
-            conn.execute("UPDATE devices SET credential_id = ? WHERE id = ?", (drop["credential_id"], keep_id))
-        # 先删除重复设备行（释放 IP 唯一约束），再把旧设备的 IP / 名称更新为最新值
-        conn.execute("DELETE FROM devices WHERE id = ?", (drop_id,))
-        conn.execute("UPDATE devices SET ip = ?, name = ? WHERE id = ?", (new_ip, new_name, keep_id))
-        # 主设备 IP 变化后，附属 IP 的指向保持有效；合并后的设备自身作为主设备
-        if old_keep_ip and old_keep_ip != new_ip:
-            conn.execute("UPDATE devices SET parent_ip = ? WHERE parent_ip = ?", (new_ip, old_keep_ip))
-        conn.execute("UPDATE devices SET parent_ip = '' WHERE ip = ?", (new_ip,))
+        conn.execute("UPDATE devices SET parent_ip = ? WHERE id = ?", (keep["ip"], drop_id))
+        # 附属 IP 不再作为所在网络的根设备
+        conn.execute("UPDATE networks SET root_ip = '' WHERE root_ip = ?", (drop["ip"],))
     from . import alerts as alerts_svc
 
     try:
         alerts_svc.resolve(fingerprint=f"dup|{min(keep_id, drop_id)}|{max(keep_id, drop_id)}")
     except Exception:  # noqa: BLE001
         pass
-    dev = db.query_one("SELECT id, name, ip, device_uid FROM devices WHERE id = ?", (keep_id,))
-    return {"ok": True, "device": dev, "merged": {"id": drop_id, "name": drop.get("name"), "ip": drop.get("ip")}}
+    dev = db.query_one("SELECT id, name, ip, device_uid, parent_ip FROM devices WHERE id = ?", (keep_id,))
+    attached = db.query_one("SELECT id, name, ip, device_uid, parent_ip FROM devices WHERE id = ?", (drop_id,))
+    return {"ok": True, "device": dev, "attached": attached,
+            "merged": {"id": drop_id, "name": drop.get("name"), "ip": drop.get("ip")}}

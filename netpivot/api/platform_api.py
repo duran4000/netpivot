@@ -408,15 +408,64 @@ def discovery_scan(payload: dict[str, Any] = Body(...), user: dict[str, Any] = D
             cidr=str(payload.get("cidr") or ""),
             subnet_id=payload.get("subnet_id"),
             ports=payload.get("ports"),
-            timeout=float(payload.get("timeout") or 0.6),
-            max_hosts=int(payload.get("max_hosts") or 512),
+            timeout=float(payload.get("timeout") or 1.0),
+            max_hosts=int(payload.get("max_hosts") or 4096),
             cidrs=payload.get("cidrs"),
             subnet_ids=payload.get("subnet_ids"),
+            ports_mode=str(payload.get("ports_mode") or ""),
+            workers=int(payload.get("workers") or discovery.DEFAULT_WORKERS),
+            retries=int(payload.get("retries") if payload.get("retries") is not None else 1),
+            ping=bool(payload.get("ping")),
         )
     except ValueError as exc:
         raise HTTPException(400, str(exc)) from exc
     audit.log("自动发现扫描", res["cidr"], f"存活 {res['found']}，未纳管 {res['unknown']}", user)
     return res
+
+
+@router.post("/discovery/scan/start")
+def discovery_scan_start(payload: dict[str, Any] = Body(...), user: dict[str, Any] = Depends(get_current_user)):
+    """异步扫描：立即返回任务信息，扫描进度与结果通过 /discovery/scan/progress 查询。"""
+    try:
+        job = discovery.start_scan_job(
+            network=str(payload.get("network") or ""),
+            cidr=str(payload.get("cidr") or ""),
+            subnet_id=payload.get("subnet_id"),
+            ports=payload.get("ports"),
+            timeout=float(payload.get("timeout") or 1.0),
+            max_hosts=int(payload.get("max_hosts") or 4096),
+            cidrs=payload.get("cidrs"),
+            subnet_ids=payload.get("subnet_ids"),
+            ports_mode=str(payload.get("ports_mode") or ""),
+            workers=int(payload.get("workers") or discovery.DEFAULT_WORKERS),
+            retries=int(payload.get("retries") if payload.get("retries") is not None else 1),
+            ping=bool(payload.get("ping")),
+        )
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    audit.log("自动发现扫描", job.get("cidrs") and ", ".join(job["cidrs"]) or "",
+              f"任务 {job['job_id']}，{job['total']} 个地址 × {job['port_count']} 个端口"
+              f"（{job.get('ports_mode')}），Ping={'是' if job.get('ping') else '否'}", user)
+    return job
+
+
+@router.get("/discovery/scan/progress")
+def discovery_scan_progress(job_id: str = Query(...), user: dict[str, Any] = Depends(get_current_user)):
+    job = discovery.get_scan_job(job_id)
+    if not job:
+        raise HTTPException(404, "扫描任务不存在或已过期")
+    return job
+
+
+@router.post("/discovery/scan/cancel")
+def discovery_scan_cancel(payload: dict[str, Any] = Body(...), user: dict[str, Any] = Depends(get_current_user)):
+    job = discovery.cancel_scan_job(str(payload.get("job_id") or ""))
+    if not job:
+        raise HTTPException(404, "扫描任务不存在或已过期")
+    if job.get("state") == "running":
+        audit.log("停止自动发现扫描", job.get("cidrs") and ", ".join(job["cidrs"]) or "",
+                  f"任务 {job['job_id']}，已探测 {job['scanned']}/{job['total']}", user)
+    return job
 
 
 @router.get("/discovery/scans")

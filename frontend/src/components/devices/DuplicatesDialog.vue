@@ -1,7 +1,7 @@
 <template>
   <el-dialog v-model="visible" title="疑似重复设备（硬件指纹匹配）" width="860px">
     <div class="muted" style="margin-bottom: 10px">
-      系统通过序列号 / LLDP 机箱 ID / ARP 管理 MAC 判断不同设备记录是否属于同一台硬件（IP 与 sysname 同时变化也能识别）。合并后保留旧设备的唯一标识，并将其 IP、名称更新为新设备的最新值。
+      系统通过序列号 / LLDP 机箱 ID / ARP 管理 MAC 判断不同设备记录是否属于同一台硬件（IP 与 sysname 同时变化也能识别）。确认重复时不会删除任何设备：把其中一台标记为另一台的附属 IP 即可（两台设备都保留，附属 IP 不参与采集与分析）。
     </div>
     <div v-if="loading" class="muted" style="padding: 12px 0">正在检测...</div>
     <el-empty v-else-if="!items.length" description="未检测到重复设备" :image-size="60" />
@@ -20,8 +20,13 @@
         匹配指纹：
         <el-tag v-for="m in it.matched" :key="m.kind + m.value" size="small" effect="plain" style="margin-right: 6px">{{ m.label }}: {{ m.value }}</el-tag>
       </div>
-      <el-button size="small" type="primary" plain :loading="merging === it.duplicate.id" @click="mergeDup(it)">
-        合并到旧设备（保留 {{ it.existing.name }} 的设备标识）
+      <el-button size="small" type="primary" plain :loading="merging === it.duplicate.id"
+                 @click="attachDup(it.existing, it.duplicate)">
+        把「{{ it.duplicate.ip }}」设为附属（主：{{ it.existing.ip }}）
+      </el-button>
+      <el-button size="small" plain :loading="merging === it.existing.id"
+                 @click="attachDup(it.duplicate, it.existing)">
+        把「{{ it.existing.ip }}」设为附属（主：{{ it.duplicate.ip }}）
       </el-button>
     </div>
     <template #footer><el-button @click="visible = false">关闭</el-button></template>
@@ -61,19 +66,19 @@ async function loadDuplicates() {
   }
 }
 
-async function mergeDup(it) {
+async function attachDup(parent, child) {
   try {
     await ElMessageBox.confirm(
-      `确定将「${it.duplicate.name}」（${it.duplicate.ip}）合并到「${it.existing.name}」吗？将保留旧设备标识 ${it.existing.device_uid}，并把旧设备的 IP/名称更新为最新值。`,
-      '合并重复设备', { type: 'warning', confirmButtonText: '确认合并', cancelButtonText: '取消' },
+      `确定把「${child.name}」（${child.ip}）标记为「${parent.name}」（${parent.ip}）的附属 IP 吗？两台设备都会保留，仅建立归属关系；附属 IP 不参与采集与分析。`,
+      '标记为附属 IP', { type: 'warning', confirmButtonText: '确认标记', cancelButtonText: '取消' },
     )
   } catch {
     return
   }
-  merging.value = it.duplicate.id
+  merging.value = child.id
   try {
-    await post('/api/devices/merge', { keep_id: it.existing.id, drop_id: it.duplicate.id })
-    ElMessage.success('已合并为同一台设备')
+    await post('/api/devices/merge', { keep_id: parent.id, drop_id: child.id })
+    ElMessage.success('已标记为附属 IP（两台设备均保留）')
     emit('saved')
     await loadDuplicates()
   } catch (e) {

@@ -96,7 +96,7 @@ if ($Push) {
 Write-Step "远端拉取 $Branch（代理 $Proxy）"
 $updateCmd = 'cd /d "' + $RepoPath + '" && ' +
   'git remote set-url origin https://github.com/duran4000/netpivot.git && ' +
-  "git -c http.proxy=$Proxy fetch origin $Branch --prune && " +
+  "git -c http.proxy=$Proxy -c http.schannelCheckRevoke=false fetch origin $Branch --prune && " +
   "git reset --hard origin/$Branch && " +
   'git rev-parse --short HEAD && git log --oneline -1 && git status --short'
 $update = Invoke-Remote $updateCmd 600

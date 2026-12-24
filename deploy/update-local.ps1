@@ -56,7 +56,9 @@ Write-Step "拉取 $Branch（目录 $RepoPath，代理 $Proxy）"
 $fix = Invoke-Native @('git', 'remote', 'set-url', 'origin', 'https://github.com/duran4000/netpivot.git')
 if ($fix.Code -ne 0) { Write-Warn2 "修正 origin 失败（忽略）：$($fix.Output)" }
 
-$fetchArgs = @('fetch', 'origin', $Branch, '--prune')
+# schannelCheckRevoke=false：Git for Windows 默认联网校验证书吊销（CRL/OCSP），
+# 主机不能直连公网（需走代理）时会报 CRYPT_E_REVOCATION_OFFLINE 或卡住，故关闭吊销检查
+$fetchArgs = @('-c', 'http.schannelCheckRevoke=false', 'fetch', 'origin', $Branch, '--prune')
 if ($Proxy) { $fetchArgs = @('-c', "http.proxy=$Proxy") + $fetchArgs }
 $fetch = Invoke-Native (@('git') + $fetchArgs)
 if ($fetch.Code -ne 0) {

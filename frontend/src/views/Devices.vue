@@ -58,58 +58,65 @@
         </div>
         <el-table v-if="devices.length" :data="devices" size="small" v-loading="loading" @selection-change="(rows) => (selectedDevices = rows)">
           <el-table-column type="selection" width="42" />
-          <el-table-column label="别名（友好名称）" width="160" show-overflow-tooltip>
+          <el-table-column type="index" label="序号" width="60" />
+          <el-table-column label="别名" min-width="100" show-overflow-tooltip>
             <template #default="{ row }">
               <span v-if="row.alias" class="alias-text">{{ row.alias }}</span>
               <span v-else class="muted">-</span>
             </template>
           </el-table-column>
-          <el-table-column prop="name" label="名称" min-width="150" show-overflow-tooltip />
-          <el-table-column prop="ip" label="IP 地址" width="130" />
-          <el-table-column label="所属主设备" width="136">
+          <el-table-column prop="name" label="名称" min-width="180" show-overflow-tooltip />
+          <el-table-column prop="ip" label="IP 地址" width="120" />
+          <el-table-column label="所属主设备" min-width="110">
             <template #default="{ row }">
               <el-tag v-if="row.parent_ip" size="small" type="warning" effect="plain" class="mono" title="该 IP 是主设备的附属 IP：不参与采集与分析，拓扑中挂在该主设备节点上展示">→ {{ row.parent_ip }}</el-tag>
               <span v-else class="muted">-</span>
             </template>
           </el-table-column>
-          <el-table-column label="设备标识（唯一）" width="160">
+          <el-table-column label="设备标识（唯一）" min-width="130" show-overflow-tooltip>
             <template #default="{ row }">
               <span v-if="row.device_uid" class="mono uid-text" title="设备唯一标识，IP / 名称变化不改变；点击复制" @click="copyUid(row.device_uid)">{{ row.device_uid }}</span>
               <span v-else class="muted">-</span>
             </template>
           </el-table-column>
-          <el-table-column prop="vendor" label="厂商" width="90" />
-          <el-table-column label="角色" width="96">
+          <el-table-column prop="vendor" label="厂商" width="84" />
+          <el-table-column label="角色" width="90">
             <template #default="{ row }">
               <el-tag size="small" :color="roleColors[row.device_type] || '#dee2e6'" effect="dark" style="border: none; color: #111">
                 {{ roleLabels[row.device_type] || row.device_type }}
               </el-tag>
             </template>
           </el-table-column>
-          <el-table-column label="凭证" width="104">
+          <el-table-column label="凭证" width="96" show-overflow-tooltip>
             <template #default="{ row }">{{ row.credential_name || 'default' }}</template>
           </el-table-column>
-          <el-table-column label="所属网络" min-width="140">
+          <el-table-column label="所属网络" min-width="100">
             <template #default="{ row }">
               <el-tag v-for="n in row.network_names" :key="n" size="small" style="margin-right: 4px">{{ n }}</el-tag>
             </template>
           </el-table-column>
-          <el-table-column label="锁定" width="64">
+          <el-table-column label="锁定" width="60">
             <template #default="{ row }">
               <el-tag size="small" :type="row.is_locked ? 'danger' : 'info'">{{ row.is_locked ? '是' : '否' }}</el-tag>
             </template>
           </el-table-column>
-          <el-table-column label="绑定生效" width="84">
+          <el-table-column label="绑定生效" width="78">
             <template #default="{ row }">
               <el-tag v-if="row.arp_bind_enforce" size="small" type="warning"
                       title="IP-MAC 绑定生效设备：解析其 ARP 表时若存在动态 ARP 表项将产生告警">是</el-tag>
               <span v-else class="muted">-</span>
             </template>
           </el-table-column>
-          <el-table-column prop="description" label="描述" min-width="110" show-overflow-tooltip />
-          <el-table-column label="操作" width="112" fixed="right">
+          <el-table-column label="已采集" width="72">
+            <template #default="{ row }">
+              <el-tag size="small" :type="row.collected ? 'success' : 'info'" :title="row.collected ? '已有快照文件或解析入库的资产数据' : '尚无快照与解析数据'">{{ row.collected ? '是' : '否' }}</el-tag>
+            </template>
+          </el-table-column>
+          <el-table-column prop="description" label="描述" min-width="100" show-overflow-tooltip />
+          <el-table-column label="操作" width="150" fixed="right">
             <template #default="{ row }">
               <el-button link size="small" type="primary" @click="openDeviceDialog(row)">编辑</el-button>
+              <el-button link size="small" type="success" :loading="collectingIp === row.ip" :disabled="!canCollect(row)" :title="collectHint(row)" @click="collectDevice(row)">采集</el-button>
               <el-button link size="small" type="danger" @click="removeDevice(row)">删除</el-button>
             </template>
           </el-table-column>
@@ -375,6 +382,53 @@ async function loadDevices() {
     devices.value = await get(`/api/devices${qs({ network_id: deviceFilter.network_id, q: deviceFilter.q })}`)
   } catch (e) {
     loadError.value = e.message || '加载失败'
+  }
+}
+
+const collectingIp = ref('')
+
+function canCollect(row) {
+  return !row.parent_ip && !row.is_locked && (row.network_names || []).length > 0 && collectingIp.value !== row.ip
+}
+
+function collectHint(row) {
+  if (row.parent_ip) return '附属 IP 不参与采集'
+  if (row.is_locked) return '设备已锁定，不参与采集'
+  if (!(row.network_names || []).length) return '该设备未归属网络'
+  return `立即采集 ${row.ip}（网络 ${(row.network_names || [])[0]}）`
+}
+
+async function waitTask(taskId) {
+  for (let i = 0; i < 200; i += 1) {
+    try {
+      const t = await get(`/api/tasks/${taskId}`)
+      if (t.status !== 'running') return t
+    } catch (e) {
+      return null
+    }
+    await new Promise((resolve) => setTimeout(resolve, 3000))
+  }
+  return null
+}
+
+async function collectDevice(row) {
+  const net = (row.network_names || [])[0]
+  if (!net) return ElMessage.warning('该设备未归属网络')
+  collectingIp.value = row.ip
+  try {
+    const res = await post('/api/backups/run', { network: net, ips: [row.ip], profile: 'full_snapshot' })
+    ElMessage.success(`已启动采集：${row.ip}（${net}）`)
+    const task = await waitTask(res.task_id)
+    if (task && task.status === 'failed') {
+      ElMessage.error(`采集失败：${task.message || '请到「采集中心」查看日志'}`)
+    } else if (task) {
+      ElMessage.success(`采集完成：${row.ip}`)
+    }
+    await loadDevices()
+  } catch (e) {
+    ElMessage.error(e.message)
+  } finally {
+    collectingIp.value = ''
   }
 }
 
